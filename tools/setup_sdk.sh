@@ -8,9 +8,8 @@
 #
 # DEST=<dir> unpacks somewhere else (then build with SDK_ROOT=<dir>, tools/verify.sh too).
 set -euo pipefail
-cd "$(dirname "$0")/.."
 [ $# -eq 2 ] || { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2; }
-DEST=${DEST:-$PWD/sdk/dialog-6.0.12}
+DEST=${DEST:-$(cd "$(dirname "$0")/.." && pwd)/sdk/dialog-6.0.12}
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 check() {

@@ -301,6 +301,7 @@ $(VER): $(MAKEFILE_LIST) | $(OUT_DIR)
 
 $(IMG): $(BIN) $(VER)
 	$(MKIMAGE) single $(BIN) $(VER) $@
+	@chmod 644 $@   # mkimage creates it 0600: unreadable outside a container that runs as root
 
 size: $(ELF)
 	@$(SIZE) -A -x $< | awk '$$2 != "0x0" || NR<3'

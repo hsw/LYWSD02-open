@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  # The QA image. fw/qa/Dockerfile pins package versions too: a new base image may need them bumped.
+  - package-ecosystem: docker
+    directory: /fw/qa
+    schedule:
+      interval: weekly

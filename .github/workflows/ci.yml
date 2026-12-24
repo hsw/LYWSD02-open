@@ -1,0 +1,142 @@
+# tests:    everything that needs no Dialog SDK; runs for every pull request.
+# firmware: all image variants, their checks and the emulator. It needs the SDK, which is not public,
+#           so it runs for main and for pull requests from branches of this repository, not from forks.
+#           Dependabot's pull requests get no secrets either.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: 0.14.0
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Repository contents
+        run: bash fw/tools/check_publishable.sh
+      - name: Firmware logic, drivers, rendering
+        run: |
+          make -C fw/app/test test
+          make -C fw/tests test
+          make -C fw eink-test
+      - name: Python tools
+        run: |
+          pipx install "uv==$UV_VERSION"
+          for d in tools/ble tools/eink-test; do
+            (cd "$d" && uv run --quiet --with bleak --with pytest python -I -m pytest -q -p no:cacheprovider)
+          done
+      - name: Build the QA image
+        run: docker build --quiet -t lywsd02-qa fw/qa
+      # Fuzzing goes on from the inputs that earlier runs on main found. Never cache anything of the
+      # SDK: pull requests from forks can read the caches of main.
+      - name: Restore the fuzzing corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fw/qa/out/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzzing and CBMC proofs
+        run: |
+          docker run --rm -v "$PWD":/work lywsd02-qa make -s -C /work/fw/qa fuzz cbmc check \
+            FUZZERS="boot_guard gatt_write bthome eink" FUZZ_SECONDS=30
+      - name: Coverage summary
+        run: |
+          docker run --rm -v "$PWD":/work lywsd02-qa make -s -C /work/fw/qa coverage \
+            FUZZERS="boot_guard gatt_write bthome eink" >/dev/null
+          {
+            echo "### Coverage of the firmware logic"
+            echo "Host tests and the fuzzing corpus. Code that touches the chip or the SDK is not counted."
+            echo
+            python3 -I tools/coverage_summary.py fw/qa/reports/coverage.txt
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save the fuzzing corpus
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: fw/qa/out/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+
+  firmware:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch the private inputs
+        env:
+          SDK_REPO: ${{ secrets.SDK_REPO }}
+          SDK_DEPLOY_KEY: ${{ secrets.SDK_DEPLOY_KEY }}
+        run: |
+          key=$RUNNER_TEMP/key
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$SDK_DEPLOY_KEY" >"$key")
+          GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone --quiet --depth 1 "$SDK_REPO" "$RUNNER_TEMP/inputs"
+          cp -R "$RUNNER_TEMP/inputs/overlay/." .
+      - name: Prepare the tools
+        run: |
+          docker build --quiet -t lywsd02-build build
+          pipx install "uv==$UV_VERSION"
+          command -v parallel || sudo apt-get install -y --no-install-recommends parallel
+      - name: Unpack the SDK
+        run: |
+          cd "$RUNNER_TEMP/inputs"
+          DEST=$RUNNER_TEMP/sdk "$GITHUB_WORKSPACE/tools/setup_sdk.sh" \
+            6.0.12.1020.2.zip SDK_6.0.12.1020.2_hotfix_001.zip >"$RUNNER_TEMP/setup.log" 2>&1 \
+            || { grep -E 'SHA-256 differs|not empty|^hotfix:|was not built' "$RUNNER_TEMP/setup.log"; exit 1; }
+      # The log of a public repository is public: verify.sh prints one line per check, and on a
+      # failure only the messages are added, without the source lines the compiler quotes.
+      - name: Build and verify
+        run: |
+          SDK_ROOT=$RUNNER_TEMP/sdk tools/verify.sh --no-qa --no-cbmc && exit 0
+          grep -hE '^(/work/)?[^ ]+:[0-9]+(:[0-9]+)?: (fatal )?(error|warning): |^make.*\*\*\*|will not fit|overflowed by|^ *(FAIL|FINDING)' \
+            fw/out-verify-*/logs/*.log | sort -u | head -60
+          exit 1
+      - name: Upload the clock image
+        id: open
+        uses: actions/upload-artifact@v7
+        with:
+          path: fw/out-verify-*/full/lywsd02-open.img
+          archive: false
+          if-no-files-found: error
+      - name: Upload the recovery image
+        id: rec
+        uses: actions/upload-artifact@v7
+        with:
+          path: fw/out-verify-*/min/lywsd02-rec.img
+          archive: false
+          if-no-files-found: error
+      - name: Image summary
+        env:
+          OPEN_URL: ${{ steps.open.outputs.artifact-url }}
+          REC_URL: ${{ steps.rec.outputs.artifact-url }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          out=$(echo fw/out-verify-*)
+          {
+            echo "### Images of ${COMMIT:0:7}"
+            echo
+            python3 -I tools/image_summary.py "$out/full/lywsd02-open.img=$OPEN_URL" \
+              "$out/min/lywsd02-rec.img=$REC_URL"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

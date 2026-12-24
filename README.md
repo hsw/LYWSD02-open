@@ -1,5 +1,7 @@
 # LYWSD02-open
 
+[![ci](https://github.com/hsw/LYWSD02-open/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hsw/LYWSD02-open/actions/workflows/ci.yml)
+
 <p align="center">
   <img src="docs/images/lywsd02.svg" width="560" alt="The front of the LYWSD02: a white case with an e-ink screen showing 12:34, 45 % humidity, 21.5 °C and a smiling face">
 </p>
@@ -97,6 +99,9 @@ rollback to stock to prove the way back, and only then the clock firmware.
 | [`docs/`](docs) | [behaviour](docs/behaviour.md), [stock BLE API](docs/ble-api.md), [hardware](docs/hardware.md), [e-ink controller](docs/eink-controller.md), [segment map](docs/eink-segment-map.md) |
 
 `tools/verify.sh` builds every variant and runs all the tests.
+
+Pull requests from forks are tested without the SDK: host tests, fuzzing, proofs, Python tools. They
+neither build the firmware nor run the emulator; a maintainer does that before merging.
 
 ## Licence
 

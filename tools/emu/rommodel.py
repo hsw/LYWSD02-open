@@ -228,7 +228,7 @@ def rom_config() -> tuple[str, RomImage | None, str]:
     _decode_trampolines(img)
     _find_hooks(img)
     _overlay_windows(img)
-    _ROM_CFG = ("rom", img, f"ROM mode: native ({img.path}, md5 {img.md5}, 6 SWD words ok; "
+    _ROM_CFG = ("rom", img, f"ROM mode: native ({img.path}, md5 {img.md5}, contents ok; "
                 f"{len(img.syms)} code symbols, {len(img.tramps)} trampolines, "
                 f"{len(img.hooks)} patch-unit windows, {img.windows_note})")
     return _ROM_CFG

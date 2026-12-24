@@ -35,7 +35,7 @@ uv run --script tools/emu/bootloader_model.py <flash.bin>   # which bank would b
 `LYWSD02_ROM=<path>|off` selects how the mask ROM is handled. Unset: the dump
 `dumps/rom_00000000_00020000.bin` when it exists (git-ignored, never committed),
 else off. Each test prints one line naming the mode, e.g.
-`emu: ROM mode: native (…/rom_00000000_00020000.bin, md5 …, 6 SWD words ok; …)` or
+`emu: ROM mode: native (…/rom_00000000_00020000.bin, md5 …, contents ok; …)` or
 `emu: ROM mode: off (…)`.
 
 - **native**: the 128 KB dump is mapped read-only + exec at `0x07F00000`. Before use,
