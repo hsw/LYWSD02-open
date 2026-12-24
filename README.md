@@ -21,7 +21,7 @@ Two different devices are sold as "LYWSD02" / "LYWSD02MMC". Go by the chip, not 
 | miio model | Chip | This project |
 |---|---|---|
 | `miaomiaoce.sensor_ht.t1` | **Dialog DA14585** | **yes** |
-| `miaomiaoce.sensor_ht.t8` | Telink TLSR825x | **no**: see [pvvx's page](https://pvvx.github.io/LYWSD02MMC/) (wired programmer only) |
+| `miaomiaoce.sensor_ht.o2`, `miaomiaoce.sensor_ht.t8` | Telink TLSR825x | **no**: see [pvvx's page](https://pvvx.github.io/LYWSD02MMC/) (wired programmer only) |
 
 A Dialog unit exposes the SUOTA service `0xFEF5` over Bluetooth. Its hardware revision (Device
 Information, `2a27`) names the display type: this firmware drives **`F2_WF`** only. With any other

@@ -121,7 +121,8 @@
 // --- UUIDs (docs/ble-api.md, docs/behaviour.md "GATT") ------------------------------
 const X = s => `ebe0${s}-7a0a-4b0c-8a1a-6ff2997da3a6`;
 const ENV_SVC = X("ccb0");
-const CH_TIME = X("ccb7");     // 5 B: uint32 LE UTC + int8 tz hours (4 B keeps tz)
+const CH_TIME = X("ccb7");     // 5 B: uint32 LE UTC + int8 tz hours (4 B keeps tz); Telink clocks read
+                               // 7 B and take 6: + int8 quarter hours, same sign (and a 12/24 h flag)
 const CH_UNITS = X("ccbe");    // 1 B: 0xFF degC, 0x01 degF
 const CH_TRH = X("ccc1");      // 3 B: int16 LE 0.01 degC + uint8 %RH (read on ours, notify on both)
 const CH_BATT = X("ccc4");     // 1 B: percent
@@ -134,6 +135,9 @@ const CH_DIAG = O("0004");     // DIAG 34 B (format 4; older images 12 / 24 / 28
 const DIS_SVC = 0x180A, CH_HW = 0x2A27, CH_FW = 0x2A26;
 const SUOTA_SVC = 0xFEF5;      // Dialog firmware update: only the DA14585 clock has it
 const PVVX_SVC = 0x1F10;       // pvvx's firmware for Telink devices
+const STDIO_SVC = "00000100-0065-6c62-2e74-6f696d2e696d";   // Mi standard login: only the Telink clocks
+const CH_COMFORT = X("ccd7");  // comfort limits: only the Telink clocks
+const CH_RTCCAL = X("cca5");   // clock correction: of the Telink clocks, only the later Chinese one
 
 const $ = id => document.getElementById(id);
 const logEl = $("log");
@@ -147,27 +151,37 @@ function log(msg, cls) {
 let dev = null, server = null, ch = {}, devUtc = null, devUtcAt = 0, devTz = null, timer = null;
 let connectedAt = 0;
 let view = {};                 // what the screen drawing needs, see drawScreen()
+let telink = false;            // stock Telink clock, see checkDevice()
 
 // --- timezone selector ------------------------------------------------------------------------
 const pcTzHours = -new Date().getTimezoneOffset() / 60;
-(function fillTz() {
-  const sel = $("tz");
-  for (let h = -12; h <= 14; h++) {
-    const o = document.createElement("option");
-    o.value = h; o.textContent = `UTC${h >= 0 ? "+" : "−"}${Math.abs(h)}`;
-    sel.appendChild(o);
-  }
-  sel.value = String(Math.round(pcTzHours));
-  if (!Number.isInteger(pcTzHours)) {
-    const n = $("tz-note");
-    n.textContent = `This computer is at UTC${pcTzHours >= 0 ? "+" : ""}${pcTzHours}. ` +
-      "The clock stores whole hours only, so the nearest hour is preselected.";
-    n.classList.remove("hidden");
-  }
-})();
+const PART_TZ = [-9.5, -3.5, -2.5, 3.5, 4.5, 5.5, 5.75, 6.5, 8.75, 9.5, 10.5, 12.75, 13.75];   // in use
+const fmtTz = h => {
+  const m = Math.round(Math.abs(h) * 60);
+  return `UTC${h >= 0 ? "+" : "−"}${Math.floor(m / 60)}${m % 60 ? ":" + String(m % 60).padStart(2, "0") : ""}`;
+};
+// quarters: the clock stores quarter hours too
+function fillTz(quarters) {
+  const zones = Array.from({ length: 27 }, (_, i) => i - 12);
+  if (quarters) zones.push(...new Set([...PART_TZ, pcTzHours].filter(z => !Number.isInteger(z))));
+  $("tz").replaceChildren(...zones.sort((a, b) => a - b).map(z => new Option(fmtTz(z), z)));
+  $("tz").value = String(quarters ? pcTzHours : Math.round(pcTzHours));
+  $("tz").dataset.quarters = quarters;
+  $("tz-note").textContent = `This computer is at ${fmtTz(pcTzHours)}. ` +
+    "The clock stores whole hours only, so the nearest hour is preselected.";
+  $("tz-note").classList.toggle("hidden", quarters || Number.isInteger(pcTzHours));
+}
+// the 5 or 6 bytes that set the clock
+function timeBytes(utc, tz, quarters) {
+  const h = Math.trunc(tz), b = new DataView(new ArrayBuffer(quarters ? 6 : 5));
+  b.setUint32(0, utc, true);
+  b.setInt8(4, h);
+  if (quarters) b.setInt8(5, Math.round((tz - h) * 4));
+  return b.buffer;
+}
+fillTz(false);
 
 // --- helpers ---------------------------------------------------------------------------------
-const fmtTz = h => `UTC${h >= 0 ? "+" : "−"}${Math.abs(h)}`;
 function fmtClock(utcSec, tz) {
   const d = new Date((utcSec + tz * 3600) * 1000);
   const p = n => String(n).padStart(2, "0");
@@ -193,7 +207,7 @@ $("connect").onclick = async () => {
   try {
     dev = await navigator.bluetooth.requestDevice({
       filters: [{ namePrefix: "LYWSD02" }, { services: [CTL_SVC] }],
-      optionalServices: [ENV_SVC, CTL_SVC, DIS_SVC, SUOTA_SVC, PVVX_SVC],
+      optionalServices: [ENV_SVC, CTL_SVC, DIS_SVC, SUOTA_SVC, PVVX_SVC, STDIO_SVC],
     });
     dev.addEventListener("gattserverdisconnected", onDisconnected);
     setState(`Connecting to ${dev.name || "device"}…`);
@@ -264,7 +278,7 @@ async function discover() {
 const TESTED_FW = "1.1.2_0097";
 const PVVX = { url: "https://pvvx.github.io/LYWSD02MMC/", text: "pvvx's firmware for the Telink clock" };
 
-// f: { suota, open, pvvx: true / false / null (could not be checked), hw, fw: string or null }
+// f: { suota, open, pvvx, telink, rtccal: true / false / null (could not be checked), hw, fw: string or null }
 // The rules are those of README.md, "Is this your clock?".
 function classify(f) {
   if (f.open)
@@ -273,13 +287,17 @@ function classify(f) {
   if (f.pvvx)
     return { cls: "bad", title: "No: this is another chip", chip: "Telink TLSR825x", link: PVVX,
              more: "The clock already runs pvvx's firmware for Telink devices." };
-  if (f.suota === null)
+  if (f.telink)
+    return { cls: "bad", title: "No: this is another chip", link: PVVX,
+             chip: "Telink TLSR825x" + (f.rtccal === null ? "" : f.rtccal ? ", later Chinese version" : ", global version"),
+             more: "This is a Telink clock, which has the same looks. There is other firmware for it, " +
+             "which needs a wired programmer." };
+  if (f.suota === null || (!f.suota && f.telink === null))
     return { cls: "bad", title: "Could not check", chip: "unknown",
              more: "The clock did not answer. Move closer, disconnect and try again. Don't flash it on a guess." };
   if (!f.suota)
-    return { cls: "bad", title: "No: this is another chip", chip: "not a Dialog DA14585, most likely Telink TLSR825x",
-             link: PVVX, more: "The Dialog update service is missing. The Telink clock has the same name and looks. " +
-             "There is other firmware for it, which needs a wired programmer." };
+    return { cls: "bad", title: "Unknown clock", chip: "unknown",
+             more: "It has neither the update service of the Dialog clock nor the marks of a Telink one. Don't flash it." };
   const panel = (/_([A-Z][A-Z0-9])$/.exec(f.hw || "") || [])[1];
   if (!panel)
     return { cls: "bad", title: "Right chip, unknown display", chip: "Dialog DA14585",
@@ -298,6 +316,10 @@ async function hasService(uuid) {
   try { await server.getPrimaryService(uuid); return true; }
   catch (e) { return e && e.name === "NotFoundError" ? false : null; }
 }
+async function hasChar(svc, uuid) {
+  try { await (await server.getPrimaryService(svc)).getCharacteristic(uuid); return true; }
+  catch (e) { return e && e.name === "NotFoundError" ? false : null; }
+}
 async function readText(svc, uuid) {
   try {
     const s = await server.getPrimaryService(svc);
@@ -309,6 +331,10 @@ async function readText(svc, uuid) {
 async function checkDevice() {
   const f = { open: !!ch.boot, suota: await hasService(SUOTA_SVC), pvvx: await hasService(PVVX_SVC),
               hw: await readText(DIS_SVC, CH_HW), fw: await readText(DIS_SVC, CH_FW) };
+  const marks = [await hasService(STDIO_SVC), await hasChar(ENV_SVC, CH_COMFORT)];
+  f.telink = !f.suota && (marks.includes(true) || (marks.includes(null) ? null : false));
+  f.rtccal = f.telink ? await hasChar(ENV_SVC, CH_RTCCAL) : null;
+  telink = f.telink === true && !f.pvvx;
   const r = classify(f);
   $("verdict").textContent = r.title;
   $("verdict").className = "verdict " + r.cls;
@@ -461,7 +487,9 @@ async function readTime() {
     const v = await ch.time.readValue();
     devUtc = v.getUint32(0, true);
     devUtcAt = Date.now();
-    devTz = v.byteLength >= 5 ? v.getInt8(4) : 0;
+    const quarters = telink && v.byteLength >= 7;
+    devTz = v.byteLength >= 5 ? v.getInt8(4) + (quarters ? v.getInt8(5) / 4 : 0) : 0;
+    if ($("tz").dataset.quarters !== String(quarters)) fillTz(quarters);
     $("dev-tz").textContent = fmtTz(devTz);
     const drift = devUtc - Math.round(Date.now() / 1000);
     const d = $("drift");
@@ -496,15 +524,12 @@ function tick() {
 
 // --- writing ---------------------------------------------------------------------------------
 $("sync").onclick = async () => {
-  const tz = parseInt($("tz").value, 10);
+  const tz = Number($("tz").value);
   try {
     // write at the start of a second so the clock lands as close as possible
     await new Promise(r => setTimeout(r, 1000 - (Date.now() % 1000)));
     const now = Math.floor(Date.now() / 1000);
-    const b = new DataView(new ArrayBuffer(5));
-    b.setUint32(0, now, true);
-    b.setInt8(4, tz);
-    await ch.time.writeValueWithResponse(b.buffer);
+    await ch.time.writeValueWithResponse(timeBytes(now, tz, $("tz").dataset.quarters === "true"));
     log(`time set: ${new Date(now * 1000).toISOString()} UTC, ${fmtTz(tz)}`);
     await new Promise(r => setTimeout(r, 1200));
     await readTime();

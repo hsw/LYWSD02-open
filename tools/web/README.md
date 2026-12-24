@@ -4,13 +4,15 @@
 the clock over Web Bluetooth:
 
 - **Check**: says whether the open firmware fits this clock, by the chip (the Dialog update service
-  `0xFEF5`) and the display type (hardware revision `2a27`). For the Telink clock it links to pvvx's
-  project. It only reads.
+  `0xFEF5`) and the display type (hardware revision `2a27`). A Telink clock is recognised by the Mi
+  standard login service or the comfort limits (`ebe0ccd7`), and its version by the clock correction
+  (`ebe0cca5`); the page then links to pvvx's project. A clock with neither set of marks is "unknown".
+  It only reads.
 - **Screen**: a vector drawing of the panel, showing what the clock shows. The clock does not send its
   picture; the page builds it from the values it reads, with the firmware's rules and segment lines.
 - **Time**: shows the clock's time and timezone next to this computer's, the offset in
-  seconds, and syncs the clock (`ebe0ccb7`: UTC + whole-hour timezone), writing at the
-  start of a second.
+  seconds, and syncs the clock (`ebe0ccb7`: UTC + timezone), writing at the start of a second.
+  The Dialog clock stores whole hours; Telink clocks also take zones such as UTC+5:30.
 - **Readings**: temperature and humidity (`ebe0ccc1`, notifications), battery (`ebe0ccc4`),
   display units °C/°F (`ebe0ccbe`).
 - **Open firmware** (only when the `6e440001` control service is present): running and
@@ -37,4 +39,6 @@ needs the Bluetooth permission (System Settings → Privacy & Security → Bluet
 other BLE sessions to the clock first (`tools/ble` scripts): it accepts one connection. If the clock
 is not in the list, move closer and close the Mi Home app.
 
-Formats: `docs/behaviour.md` (GATT) and `docs/ble-api.md`.
+Formats: `docs/behaviour.md` (GATT) and `docs/ble-api.md`; for the Telink clocks
+[lywsd02-atlas](https://github.com/paznip/lywsd02-atlas). The Telink parts were tested with a simulated
+clock only.
