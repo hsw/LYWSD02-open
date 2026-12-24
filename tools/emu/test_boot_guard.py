@@ -182,7 +182,8 @@ class Device:
             b.dpd_at_end = f.dpd
             self.collect_dpd(b.n, fw_log_start)
             return b
-        fcall(e, "periph_init")          # runs app_diag_early() + boot_guard_boot()
+        with e.reset_expected():         # the rollback
+            fcall(e, "periph_init")      # runs app_diag_early() + boot_guard_boot()
         if hang == "after_guard" and not e.reset_requested:
             # fault right after the guard: nothing else of this boot runs
             b.hung = hang
@@ -229,7 +230,7 @@ class Device:
         return raw[:max(n, 22)]
 
     def resets(self) -> list[tuple[str, bool]]:
-        return [r for e in self.emus for r in getattr(e, "resets", [])]
+        return [r for e in self.emus for r in e.dpd_at_reset]
 
     def header(self) -> bytes:
         return bytes(self.flash.data[self.our_off:self.our_off + 64])
@@ -447,7 +448,8 @@ def gatt_write(e, att_idx: int, value: bytes) -> int:
 def gatt_reset(e):
     """What the 500 ms reset timer does after a ROLLBACK/REBOOT write."""
     name = "reset_timer_cb" if e.elf.has("reset_timer_cb") else "boot_guard_reset"
-    fcall(e, name)
+    with e.reset_expected():
+        fcall(e, name)
     return e.reset_requested
 
 
@@ -799,7 +801,8 @@ def scenario_survive_gating():
         armed = dev.counters()[2]
         n = 0
         while not e.reset_requested and n < 80:
-            fcall(e, "guard_timer_cb")
+            with e.reset_expected():               # the deadline, if BLE never comes up
+                fcall(e, "guard_timer_cb")
             n += 1
             if ble_up and dev.counters()[2] == "S":
                 break

@@ -8,7 +8,7 @@
    the tables arch_rom_init() sets, the patch unit programmed by the app's own
    patch_func(), native ROM helpers against Python, rand/srand state in ROM RAM.
 2. Guard: an MMIO polling loop (SysRAM and ROM, reported with the symbol), the
-   instruction budget, AESCNTL self-clear, the ROM-entry trace.
+   instruction budget, AESCNTL self-clear, chip resets, the ROM-entry trace.
 3. Kernel timer on the real path: the SDK's system_init() runs natively (ble_init ->
    rwip_init, app_init, user_app_init with the real app_easy_timer -> ke_timer_set),
    then the main loop (ROM rwip_schedule + the app's rwble_isr on the BLE timer model).
@@ -30,7 +30,7 @@ from pathlib import Path
 
 import rommodel
 from bootloader_model import select_boot_bank
-from emu_core import Emu, EmuError, PollingLoop, dwarf_lookup
+from emu_core import SW_RESET, SYS_CTRL_REG, ChipReset, Emu, EmuError, PollingLoop, dwarf_lookup
 from fwboard import (ELF_PATH, MainLoop, build_id, fcall, is_minimal, new_emu, our_elf,
                      system_init_native)
 from test_boot_guard import Device, build_flash, read_diag
@@ -198,6 +198,36 @@ def section_guard(img: rommodel.RomImage):
     e.call(code, 0x400000C0, max_insns=10_000)
     check("AESCNTL.AES_START clears itself (a poll on it returns) and raises CRYPT",
           e.ble.raw & ~raw0 & rommodel.INT_CRYPT != 0)
+    # strh r1,[r0]; bx lr: a chip reset the test did not announce, and a call after it
+    code = e.alloc(16)
+    e.write(code, struct.pack("<2H", 0x8001, 0x4770))
+    seen = []
+    for addr, args in ((code, (SYS_CTRL_REG, SW_RESET)), (img.names["memcmp"] | 1, (code, code, 2))):
+        try:
+            e.call(addr, *args)
+        except ChipReset as ex:
+            seen.append(str(ex))
+    check("a chip reset nobody expected stops the run, and nothing runs after it",
+          len(seen) == 2 and "SW_RESET" in seen[0] and "reset before" in seen[1], "; ".join(seen))
+    _, e = booted_emu()
+    code = e.alloc(16)
+    e.write(code, struct.pack("<2H", 0x8001, 0x4770))
+    with e.reset_expected():
+        e.call(code, SYS_CTRL_REG, SW_RESET)
+    check("an expected one is reported to the caller", e.reset_requested and len(e.resets) == 1)
+    # str r1,[r0] on the word that holds the register in its upper half; strb on its top byte
+    seen = []
+    for op, addr, value in ((0x6001, SYS_CTRL_REG - 2, SW_RESET), (0x6001, SYS_CTRL_REG - 2, SW_RESET << 16),
+                            (0x7001, SYS_CTRL_REG + 1, SW_RESET >> 8)):
+        t = Emu()
+        t.stack_top = 0x07FD4000
+        code = t.alloc(16)
+        t.write(code, struct.pack("<2H", op, 0x4770))
+        with t.reset_expected():
+            t.call(code, addr, value)
+        seen.append(len(t.resets))
+    check("a word or byte write that sets SW_RESET is a reset too, its neighbour's bit is not",
+          seen == [0, 1, 1], str(seen))
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "trace.txt"
         os.environ["LYWSD02_ROM_TRACE"] = str(path)
@@ -252,10 +282,8 @@ def section_kernel_timer():
     if not is_minimal():
         extra["adc_get_sample"] = ("GPADC: waits for the conversion-done bit; no ADC model "
                                    "(FULL battery reading after the recovery window)")
-    stubs = system_init_native(e, extra)
+    stubs = system_init_native(e, extra)         # raises if it resets the chip
     timers0 = app_timers(e, ke_env, task_app, mes0, cb_names)
-    check("system_init ran natively (ble_init/rwip_init, app_init, user_app_init) without "
-          "a reset", not e.reset_requested)
     guard0 = [t for t in timers0 if t[1] == "guard_timer_cb"]
     check("user_app_init armed kernel timers through the real app_easy_timer -> "
           "ke_timer_set (guard timer due at 1 s)",
@@ -315,7 +343,6 @@ def section_kernel_timer():
     if not is_minimal():
         check("FULL: peripherals started after the recovery window (DIAG 0x08)",
               d["progress"] & 0x08 != 0, f"{d['progress_names']}")
-    check("no reset during the run", not e.reset_requested, str(e.events[-1:]))
     hit = sorted({c.names[0] for c in e.rom_calls})
     allowed = set(e.rom_stub_reasons) | {n.split(" ")[0] for n in e.rom_stub_reasons}
     check("only documented ROM stubs were hit", set(hit) <= allowed, ", ".join(hit))

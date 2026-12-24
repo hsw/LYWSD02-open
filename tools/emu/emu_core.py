@@ -8,8 +8,8 @@ What is emulated
   * the CPU (Unicorn / QEMU, Cortex-M0 model) running code in SysRAM 0x07FC0000-0x07FD7FFF;
   * peripherals at 0x50000000-0x5000FFFF through a Unicorn MMIO map: GPIO (P0..P3 data,
     set, reset and mode registers, with edge listeners), the SPI controller (via
-    flashmodel.Da14585Spi), SYS_CTRL_REG (a software reset stops the run), SYS_STAT_REG
-    (every power domain reports "up"); every other register is a plain register file
+    flashmodel.Da14585Spi), SYS_CTRL_REG (a software reset ends the run, see ChipReset),
+    SYS_STAT_REG (every power domain reports "up"); every other register is a plain register file
     that accepts writes and reads back the last value written, plus the bits a test
     declares as always set (Emu.status_bits, e.g. a clock-ready flag);
   * the mask ROM, in one of two modes (rommodel.rom_config(), env LYWSD02_ROM):
@@ -45,6 +45,7 @@ import re
 import struct
 import sys
 from bisect import bisect_right
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -92,8 +93,10 @@ class EmuError(RuntimeError):
     pass
 
 
-class ResetRequested(Exception):
-    """Raised inside the run when the firmware writes SYS_CTRL_REG.SW_RESET."""
+class ChipReset(Exception):
+    """The firmware reset the chip and the test did not expect it (Emu.reset_expected), or
+    the test ran code on a chip that had been reset. Not an EmuError: a suite that takes
+    those as a crash of the firmware must not take this as one."""
 
 
 class PollingLoop(EmuError):
@@ -312,7 +315,9 @@ class Emu:
         self.rom_calls: list[RomCall] = []
         self.printf: list[str] = []
         self.stubs: dict[int, tuple[str, Callable[["Emu"], int | None]]] = {}
-        self.reset_requested = False
+        self.reset_requested = False              # the last run ended with a chip reset
+        self.resets: list[str] = []               # every reset, never cleared
+        self._reset_ok = False                    # reset_expected()
         self.reset_listeners: list[Callable[[str], None]] = []
         self.now_us = 0                           # fake clock, advanced by stubs
         # optional peripheral access trace: (kind "r"/"w", addr, value) per MMIO access
@@ -476,7 +481,9 @@ class Emu:
             return
         if self.mmio_log is not None:
             self.mmio_log.append(("w", addr, value))
-        if addr == SYS_CTRL_REG and value & SW_RESET:
+        # the register is the upper half of its word: a wider or narrower write reaches it too
+        word = (value & ((1 << 8 * size) - 1)) << 8 * (addr & 3)
+        if addr & ~3 == SYS_CTRL_REG & ~3 and word >> 16 & SW_RESET:
             self.request_reset("SYS_CTRL_REG.SW_RESET")
         if size == 4:
             self.regs[addr] = value & 0xFFFF
@@ -485,10 +492,11 @@ class Emu:
             self.regs[addr] = value & 0xFFFF
 
     def request_reset(self, how: str):
-        """The firmware resets the chip: notify listeners (e.g. record the flash state),
-        stop the run; Emu.call() returns with reset_requested set."""
+        """The firmware resets the chip: record it for good, notify listeners (e.g. record
+        the flash state), stop the run. It then raises ChipReset, or returns with
+        reset_requested set if the test expects a reset."""
         self.reset_requested = True
-        self.events.append(("reset", how))
+        self.resets.append(how)
         for cb in self.reset_listeners:
             cb(how)
         self.uc.emu_stop()
@@ -873,27 +881,42 @@ class Emu:
         self.stub(addr, "printf", fn)
 
     # ---- running --------------------------------------------------------------------
+    @contextmanager
+    def reset_expected(self):
+        """The code run inside this block may reset the chip; anywhere else a reset raises
+        ChipReset. Nothing runs on this Emu after a reset: the next boot is a new one."""
+        self._reset_ok = True
+        try:
+            yield
+        finally:
+            self._reset_ok = False
+
     def _start(self, start: int, stop: int, max_insns: int | None, timeout_s: float | None,
                what: str = "") -> int:
         """Run from `start` until PC == stop, a stop request or a limit; return the PC."""
         uc = self.uc
+        if self.resets:
+            raise ChipReset(f"{what}the chip was reset before: {self.resets[0]}")
         self.reset_requested = False
         t = timeout_s if timeout_s is not None else self.timeout_s
         try:
             uc.emu_start(start | 1, stop & ~1, timeout=int(t * 1e6) if t else 0,
                          count=max_insns or self.max_insns)
         except UcError as ex:
-            pc = uc.reg_read(UC_ARM_REG_PC)
-            raise EmuError(f"{what}{ex} at pc={pc:#x} ({self.symbolize(pc)})") from ex
+            if not self.resets:              # what runs on after a reset does not count
+                pc = uc.reg_read(UC_ARM_REG_PC)
+                raise EmuError(f"{what}{ex} at pc={pc:#x} ({self.symbolize(pc)})") from ex
+        if self.resets and not self._reset_ok:
+            raise ChipReset(f"{what}the firmware reset the chip: {self.resets[0]}")
         self._raise_pending()
         return uc.reg_read(UC_ARM_REG_PC)
 
     def call(self, addr: int, *args: int, sp: int | None = None, max_insns: int | None = None,
              timeout_s: float | None = None) -> int:
         """Call the Thumb function at `addr` with up to 4 integer args; return r0.
-        If the code requests a software reset, the run stops and reset_requested is set
-        (the caller checks it). timeout_s: wall-clock limit (Emu.timeout_s by default;
-        None = none), for a CPU that waits without executing (WFI)."""
+        If the code resets the chip, the run stops: ChipReset, or inside reset_expected()
+        reset_requested is set (the caller checks it). timeout_s: wall-clock limit
+        (Emu.timeout_s by default; None = none), for a CPU that waits without executing (WFI)."""
         if len(args) > 4:
             raise ValueError("max 4 args")
         uc = self.uc
