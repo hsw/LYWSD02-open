@@ -6,7 +6,9 @@
  *   E3  the temperature cells read back as the input (0.1 degC / degF truncated) for
  *       every value the 3.5-digit field can show (-9.9 .. 199.9), 'L' below -9.9;
  *   E4  a partial / full job sends exactly the frame (resp. its inverse) as data planes
- *       and always ends with power-off; every bus word has 9 bits;
+ *       and always ends with power-off; every bus word has 9 bits; on LN both planes are
+ *       inverted, no old plane is sent, a job after an unfinished one is a full refresh,
+ *       and only a full resets the panel;
  *   E5  the refresh policy never divides by zero and forces a full refresh at :00/:30. */
 #include "fuzz_common.h"
 #include "hal.h"
@@ -17,12 +19,21 @@
 /* ---- HAL stub: 9-bit bus decoder ------------------------------------------------------- */
 static bool lvl[8][16];
 static uint16_t words[2048];
-static unsigned n_words, bitcnt;
+static unsigned n_words, bitcnt, n_resets;
 static uint16_t shreg;
 
 void hal_delay_us(uint32_t us) { (void)us; }
 void hal_delay_ms(uint32_t ms) { (void)ms; }
-void hal_gpio_cfg_output(hal_pin_t p, bool hi) { lvl[p.port & 7u][p.pin & 15u] = hi; }
+static void count_reset(hal_pin_t p, bool old, bool hi)
+{
+    if (p.port == BOARD_EINK_RST_PORT && p.pin == BOARD_EINK_RST_PIN && old && !hi)
+        n_resets++;
+}
+void hal_gpio_cfg_output(hal_pin_t p, bool hi)
+{
+    count_reset(p, lvl[p.port & 7u][p.pin & 15u], hi);
+    lvl[p.port & 7u][p.pin & 15u] = hi;
+}
 void hal_gpio_cfg_input(hal_pin_t p, bool pu) { (void)p; (void)pu; }
 bool hal_gpio_read(hal_pin_t p) { return lvl[p.port & 7u][p.pin & 15u]; }
 int hal_i2c_write(uint8_t a, const uint8_t *b, size_t l) { (void)a; (void)b; (void)l; return -1; }
@@ -37,6 +48,7 @@ void hal_gpio_write(hal_pin_t p, bool hi)
 {
     bool old = lvl[p.port & 7u][p.pin & 15u];
     lvl[p.port & 7u][p.pin & 15u] = hi;
+    count_reset(p, old, hi);
     if (p.port == BOARD_EINK_CS_PORT && p.pin == BOARD_EINK_CS_PIN) {
         if (!old && hi) {
             QA_CHECK(bitcnt == 9 || bitcnt == 0, "bus word with %u bits", bitcnt);
@@ -74,14 +86,18 @@ static int plane_after(uint8_t c, unsigned nth, uint8_t out[EINK_FRAME_BYTES])
     return -1;
 }
 
-/* The words of a WF, W2 or W3 job that has ended; prev: the frame before it. */
+/* The words of a WF, LN, W2 or W3 job that has ended; prev: the frame before it. */
 static void check_uc_words(const uint8_t frame[EINK_FRAME_BYTES], const uint8_t prev[EINK_FRAME_BYTES],
-                           bool full)
+                           bool full, bool ln)
 {
     uint8_t plane[EINK_FRAME_BYTES];
     unsigned j;
 
-    if (!full) {
+    if (ln) {
+        uint8_t old[EINK_FRAME_BYTES];
+        QA_CHECK(n_resets == (full ? 1u : 0u), "LN: %u resets", n_resets);
+        QA_CHECK((plane_after(0x1C, 0, old) == 0) == full, "LN: 0x1C only in a full");
+    } else if (!full) {
         uint8_t old[EINK_FRAME_BYTES];
         QA_CHECK(plane_after(0x1C, 0, old) == 0 && memcmp(old, prev, sizeof(old)) == 0,
                  "partial: 0x1C plane != prev");
@@ -90,10 +106,11 @@ static void check_uc_words(const uint8_t frame[EINK_FRAME_BYTES], const uint8_t 
              "job does not end with POF");
     QA_CHECK(plane_after(0x18, 0, plane) == 0, "no 0x18 plane");
     for (j = 0; j < EINK_FRAME_BYTES; j++)
-        QA_CHECK(plane[j] == (uint8_t)(full ? ~frame[j] : frame[j]), "plane byte %u", j);
+        QA_CHECK(plane[j] == (uint8_t)(full || ln ? ~frame[j] : frame[j]), "plane byte %u", j);
     if (full) {
-        QA_CHECK(plane_after(0x18, 1, plane) == 0 && memcmp(plane, frame, sizeof(plane)) == 0,
-                 "second pass plane");
+        QA_CHECK(plane_after(0x18, 1, plane) == 0, "no second pass plane");
+        for (j = 0; j < EINK_FRAME_BYTES; j++)
+            QA_CHECK(plane[j] == (uint8_t)(ln ? ~frame[j] : frame[j]), "second pass byte %u", j);
     }
 }
 
@@ -121,6 +138,24 @@ static void check_temp(const eink_state_t *s, const uint8_t raw[EINK_STATE_BYTES
     }
 }
 
+/* LN: the first job is a full refresh and ends; the next one is a partial, abandoned after
+ * `steps` steps (it has 4). Returns true if it did not end: the next job must be a full then. */
+static bool lose_a_job(eink_job_t *job, const uint8_t shown[EINK_FRAME_BYTES], unsigned steps)
+{
+    unsigned n = 0;
+    uint32_t ms = 1;
+
+    eink_job_start(job, shown, false);
+    QA_CHECK(job->full, "LN: first job is a partial");
+    while (eink_job_step(job) != 0)
+        QA_CHECK(++n < 16, "LN: first job does not terminate");
+    eink_job_start(job, shown, false);
+    QA_CHECK(!job->full, "LN: second job is a full");
+    while (steps-- > 0 && ms != 0)
+        ms = eink_job_step(job);
+    return ms != 0;
+}
+
 /* The job sequencer with a fuzzed config and the frame of an arbitrary raw state. The order in
  * which it reads the input is part of the corpus: do not change it. */
 static void fuzz_job(qa_rd_t *r, const uint8_t raw[EINK_STATE_BYTES])
@@ -129,26 +164,35 @@ static void fuzz_job(qa_rd_t *r, const uint8_t raw[EINK_STATE_BYTES])
     eink_job_t job;
     uint8_t frame[EINK_FRAME_BYTES], shown[EINK_FRAME_BYTES];
     unsigned steps = 0;
-    bool full = qa_bool(r), driven;
+    bool asked = qa_bool(r), full = asked, driven, ln;
 
     /* any 4-bit type code; the types without a sequence must be refused */
     eink_default_config(&cfg, (eink_panel_t)(qa_u8(r) % 16u));
     cfg.partial_pll = qa_u8(r);
-    driven = cfg.panel == EINK_PANEL_WF || cfg.panel == EINK_PANEL_W2 ||
-             cfg.panel == EINK_PANEL_W3;
+    driven = cfg.panel == EINK_PANEL_WF || cfg.panel == EINK_PANEL_LN ||
+             cfg.panel == EINK_PANEL_W2 || cfg.panel == EINK_PANEL_W3;
     QA_CHECK((eink_init(&cfg) == 0) == driven, "type %d %s", (int)cfg.panel,
              driven ? "refused" : "accepted");
     if (!driven) {
         eink_default_config(&cfg, EINK_PANEL_WF);
         QA_CHECK(eink_init(&cfg) == 0, "WF refused");
     }
+    ln = cfg.panel == EINK_PANEL_LN;
     eink_raw_render(raw, frame);                    /* with this panel's map */
     /* prev: what the panel shows; a partial sends it as plane 0x1C before 0x18 */
     memset(&job, 0, sizeof job);
     qa_bytes(r, job.prev, sizeof(job.prev));
     memcpy(shown, job.prev, sizeof(shown));
+
+    if (ln)
+        full = lose_a_job(&job, shown, qa_u8(r) % 5u) || asked;
     n_words = 0;
-    eink_job_start(&job, frame, full);
+    n_resets = 0;
+    if (ln)
+        QA_CHECK(eink_init(NULL) == 0, "LN: init before an update");
+    eink_job_start(&job, frame, asked);
+    QA_CHECK((job.full != 0) == full, "type %d: full %d, expected %d", (int)cfg.panel,
+             job.full, full);
     QA_CHECK(memcmp(job.prev, shown, sizeof(shown)) == 0, "eink_job_start touched prev");
     while (eink_job_step(&job) != 0) {
         QA_CHECK(++steps < 16, "job does not terminate");
@@ -156,7 +200,7 @@ static void fuzz_job(qa_rd_t *r, const uint8_t raw[EINK_STATE_BYTES])
                  "BUSY wait on type %d", (int)cfg.panel);
     }
     QA_CHECK(memcmp(job.prev, frame, sizeof(job.prev)) == 0, "prev != frame after the job");
-    check_uc_words(frame, shown, full);
+    check_uc_words(frame, shown, full, ln);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)

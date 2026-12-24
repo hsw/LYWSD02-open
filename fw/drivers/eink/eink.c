@@ -9,6 +9,11 @@
 
 static eink_config_t g_cfg = { EINK_PANEL_WF, 3, 2500, 4000, true };
 
+/* The last job ran to its end since eink_init(cfg), so the panel shows its frame. Used by
+ * the panels that are not reset between updates (panel_keeps_state): without it their next
+ * job is a full refresh. */
+static bool g_panel_known;
+
 /* ================================================================================
  * Rendering
  * ================================================================================ */
@@ -168,7 +173,7 @@ void eink_render(const eink_state_t *s, uint8_t frame[EINK_FRAME_BYTES])
 }
 
 /* ================================================================================
- * Controller (panel types 0/2/3) — 3-wire, 9-bit SPI, bit-banged
+ * Controller (panel types 0/1/2/3) — 3-wire, 9-bit SPI, bit-banged
  * ================================================================================ */
 
 static const hal_pin_t PIN_CS  = { BOARD_EINK_CS_PORT,     BOARD_EINK_CS_PIN };     /* P1_0 */
@@ -188,6 +193,7 @@ static const hal_pin_t PIN_AUX = { BOARD_EINK_AUX_PORT,    BOARD_EINK_AUX_PIN };
 #define T_AFTER_PON_MS   100u   /* timer 10 after PON before the transfer step       */
 #define T_AFTER_POF_MS   100u   /* timer 10 after POF before finalize / next pass    */
 #define T_FULL_EXTRA_MS  100u   /* step-3 callback adds one more timer 10 before POF */
+#define T_LN_PASS2_MS    100u   /* LN full: from the second DRF to POF               */
 
 #define DC_CMD  false
 #define DC_DATA true
@@ -234,13 +240,17 @@ static const uint8_t *lut_slice(uint8_t slice)
     return eink_lut[set][slice];
 }
 
-static void send_lut(uint8_t reg, uint8_t slice)
+static void send_table(uint8_t reg, const uint8_t *p)
 {
-    const uint8_t *p = lut_slice(slice);
     uint8_t i;
     cmd(reg);
     for (i = 0; i < EINK_LUT_LEN; i++)
         dat(p[i]);
+}
+
+static void send_lut(uint8_t reg, uint8_t slice)
+{
+    send_table(reg, lut_slice(slice));
 }
 
 /* P1_1 high, CS high, ~10 us, RST low ~90 us, RST high, ~90 us. */
@@ -338,13 +348,24 @@ void eink_default_config(eink_config_t *cfg, eink_panel_t panel)
     }
 }
 
+/* LN: as stock, the controller is not reset between updates, so it keeps the image of the
+ * last one by itself, and the pins stay driven. WF, W2, W3: reset before every update and
+ * the old image sent again (eink_job_step). */
+static bool panel_keeps_state(void)
+{
+    return g_cfg.panel == EINK_PANEL_LN;
+}
+
 int eink_init(const eink_config_t *cfg)
 {
     if (cfg) {
-        if (cfg->panel != EINK_PANEL_WF && cfg->panel != EINK_PANEL_W2 &&
-            cfg->panel != EINK_PANEL_W3)
+        if (cfg->panel != EINK_PANEL_WF && cfg->panel != EINK_PANEL_LN &&
+            cfg->panel != EINK_PANEL_W2 && cfg->panel != EINK_PANEL_W3)
             return -1;
         g_cfg = *cfg;
+        g_panel_known = false;
+    } else if (panel_keeps_state()) {
+        return 0;                       /* the pins are still driven, and no reset */
     }
     /* outputs driven low, P0_7 input without pull */
     hal_gpio_cfg_output(PIN_BS, false);
@@ -359,6 +380,8 @@ int eink_init(const eink_config_t *cfg)
 
 void eink_release_pins(void)
 {
+    if (panel_keeps_state())
+        return;
     hal_gpio_cfg_input(PIN_BS, false);
     hal_gpio_cfg_input(PIN_CS, false);
     hal_gpio_cfg_input(PIN_SDA, false);
@@ -370,12 +393,89 @@ void eink_release_pins(void)
 void eink_job_start(eink_job_t *job, const uint8_t frame[EINK_FRAME_BYTES], bool full)
 {
     memcpy(job->frame, frame, EINK_FRAME_BYTES);
-    job->full = full ? 1u : 0u;
+    job->full = (full || (panel_keeps_state() && !g_panel_known)) ? 1u : 0u;
     job->step = 0;
+    g_panel_known = false;              /* until this job has ended */
+}
+
+/* LN: register block, LUTs, image and DRF of a partial; also the second pass of a full.
+ * On the wire 0 = black, so the image goes out inverted. */
+static void ln_partial_block(const uint8_t *frame)
+{
+    static const uint8_t reg[5] = { 0x20, 0x23, 0x24, 0x25, 0x26 };
+    uint8_t i;
+
+    cmd(0x00); dat(0x0F);
+    cmd(0x01); dat(0x46); dat(0x46);
+    cmd(0x03); dat(0x06);
+    cmd(0x15); dat(0x00); dat(0x87); dat(0x00);
+    cmd(0x30); dat(0x07);
+    for (i = 0; i < 5; i++)
+        send_table(reg[i], eink_lut_ln[i]);
+    send_plane(0x18, frame, true, 0x80, false);
+    refresh();
+}
+
+static void ln_full_block(const uint8_t *frame)
+{
+    static const uint8_t reg[3] = { 0x20, 0x23, 0x26 };
+    uint8_t i;
+
+    cmd(0x00); dat(0x0F);
+    cmd(0x01); dat(0x46); dat(0x46);
+    cmd(0x03); dat(0x00);
+    cmd(0x30); dat(0x05);               /* stock writes this register twice */
+    cmd(0x30); dat(0x07);
+    for (i = 0; i < 3; i++)
+        send_table(reg[i], eink_lut_ln[5 + i]);
+    send_plane(0x18, frame, true, 0x80, false);
+    send_plane(0x1C, frame, true, 0x80, false);
+    refresh();
+}
+
+/* LN, word for word and wait for wait as stock:
+ *   partial  0 PON | 1 partial block | 2 POF | 3 end
+ *   full     0 reset, PON | 1 full block | 2 partial block, still powered | 3 POF | 4 end */
+static uint32_t step_ln(eink_job_t *job)
+{
+    uint8_t step = job->step++;
+
+    if (step == 0u) {
+        if (job->full)
+            hw_reset();
+        power_on();
+        return T_AFTER_PON_MS;
+    }
+    if (job->full) {
+        if (step == 1u) {
+            ln_full_block(job->frame);
+            return g_cfg.full_wait_ms;
+        }
+        step--;                         /* the rest is the partial's, one step later */
+    }
+    switch (step) {
+    case 1:
+        ln_partial_block(job->frame);
+        memcpy(job->prev, job->frame, EINK_FRAME_BYTES);
+        return job->full ? T_LN_PASS2_MS : g_cfg.partial_wait_ms;
+    case 2:
+        eink_power_off();
+        return T_AFTER_POF_MS;
+    case 3:
+        g_panel_known = true;
+        break;
+    default:                            /* stepped again after the end */
+        break;
+    }
+    job->step = 0xFF;
+    return 0;
 }
 
 uint32_t eink_job_step(eink_job_t *job)
 {
+    if (g_cfg.panel == EINK_PANEL_LN)
+        return step_ln(job);
+
     if (!job->full) {
         switch (job->step++) {
         case 0:                         /* PON (plus a reset, unlike stock) */
@@ -457,6 +557,8 @@ bool eink_job_set_frame(eink_job_t *job, const uint8_t frame[EINK_FRAME_BYTES])
 
 uint8_t eink_job_in_refresh(const eink_job_t *job)
 {
+    if (panel_keeps_state())
+        return 0;                                /* LN: other steps, nobody asks */
     if (!job->full)
         return job->step == 2u ? 1u : 0u;        /* after case 1 (DRF), before case 2 (POF) */
     return job->step == 2u ? 1u : (job->step == 5u ? 2u : 0u);
@@ -469,7 +571,7 @@ bool eink_busy_released(void)
 
 bool eink_job_busy_applies(const eink_job_t *job)
 {
-    /* W2/W3: BUSY behaviour not verified on those panels, keep stock's fixed waits */
+    /* LN/W2/W3: BUSY behaviour not verified on those panels, keep stock's fixed waits */
     return g_cfg.busy_wait && g_cfg.panel == EINK_PANEL_WF && eink_job_in_refresh(job) != 0u;
 }
 

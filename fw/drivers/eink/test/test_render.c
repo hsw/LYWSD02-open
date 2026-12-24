@@ -38,6 +38,7 @@ static int rst_falls;
  * for the busy-waits between two entries, added up (below 0.5 ms: none). */
 #define T_RST_LOW 0x401
 #define T_DELAY   0x2000
+#define T_MS      0x4000            /* + the ms a step returned, put by keep_update() */
 static bool trace_delays;
 static uint32_t delay_us_sum;
 
@@ -592,7 +593,7 @@ static void check_delays(const char *what, const uint16_t (*exp)[2], int n)
 {
     int i, k = 0;
     for (i = 0; i < n_trace; i++) {
-        if (trace[i] < T_DELAY) continue;
+        if (trace[i] < T_DELAY || trace[i] >= T_MS) continue;
         CHECK(k < n && i > 0 && trace[i - 1] == exp[k][0] && trace[i] == T_DELAY + exp[k][1],
               "%s: busy-wait %d of %d ms at entry %d", what, k, trace[i] - T_DELAY, i);
         k++;
@@ -694,6 +695,256 @@ static void test_bus(eink_panel_t panel, int set)
         printf("  ^ bus test of type %d\n", (int)panel);
 }
 
+/* ---- LN: stock's own sequence, no reset between updates ---- */
+/* Expected trace of a job: words, both edges of a reset pulse, busy-waits (T_DELAY) and,
+ * after each step, its wait (T_MS). */
+static uint16_t exp_tr[512];
+static int n_exp;
+typedef void expect_fn(const uint8_t *f, bool full);     /* fills the two above */
+
+static void exp_put(const uint16_t *seq, int n)
+{
+    while (n-- > 0) exp_tr[n_exp++] = *seq++;
+}
+#define EXP_PUT(...) do { static const uint16_t q_[] = { __VA_ARGS__ }; \
+    exp_put(q_, (int)(sizeof q_ / sizeof q_[0])); } while (0)
+
+static void ln_put_table(uint8_t reg, int idx)
+{
+    int i;
+    exp_tr[n_exp++] = C(reg);
+    for (i = 0; i < 15; i++) exp_tr[n_exp++] = D(eink_lut_ln[idx][i]);
+}
+
+static void ln_put_plane(uint8_t reg, const uint8_t *f)      /* 0 = black, pad 80 */
+{
+    int i;
+    exp_tr[n_exp++] = C(reg);
+    for (i = 0; i < 17; i++) exp_tr[n_exp++] = D((uint8_t)~f[i]);
+    exp_tr[n_exp++] = D(0x80);
+}
+
+static void ln_put_partial_block(const uint8_t *f)
+{
+    EXP_PUT(C(0x00), D(0x0F), C(0x01), D(0x46), D(0x46), C(0x03), D(0x06),
+           C(0x15), D(0x00), D(0x87), D(0x00), C(0x30), D(0x07));
+    ln_put_table(0x20, 0);
+    ln_put_table(0x23, 1);
+    ln_put_table(0x24, 2);
+    ln_put_table(0x25, 3);
+    ln_put_table(0x26, 4);
+    ln_put_plane(0x18, f);
+    EXP_PUT(C(0x12));
+}
+
+static void ln_expect(const uint8_t *f, bool full)
+{
+    n_exp = 0;
+    if (full) {
+        EXP_PUT(T_RST_LOW, T_RESET, C(0x04), T_MS + 100, C(0x00), D(0x0F), C(0x01), D(0x46), D(0x46),
+               C(0x03), D(0x00), C(0x30), D(0x05), C(0x30), D(0x07));
+        ln_put_table(0x20, 5);
+        ln_put_table(0x23, 6);
+        ln_put_table(0x26, 7);
+        ln_put_plane(0x18, f);
+        ln_put_plane(0x1C, f);
+        EXP_PUT(C(0x12), T_MS + 3500);
+        ln_put_partial_block(f);
+        EXP_PUT(T_MS + 100);
+    } else {
+        EXP_PUT(C(0x04), T_MS + 100);
+        ln_put_partial_block(f);
+        EXP_PUT(T_MS + 1500);
+    }
+    EXP_PUT(C(0x02), D(0x03), T_MS + 100);
+}
+
+/* One update as the app does it: eink_init(NULL), start, at most max_steps steps, release.
+ * Returns the last step's wait (0 = the job has ended). */
+static uint32_t keep_update(eink_job_t *j, const uint8_t *f, bool full, int max_steps)
+{
+    uint32_t ms = 1;
+    n_trace = 0; rst_falls = 0; delay_us_sum = 0;
+    busy_reads = 0;
+    CHECK(eink_init(NULL) == 0, "init before an update");
+    eink_job_start(j, f, full);
+    while (max_steps-- > 0 && (ms = eink_job_step(j)) != 0) trace_put((uint16_t)(T_MS + ms));
+    eink_release_pins();
+    return ms;
+}
+
+static void keep_check(const char *what, const eink_job_t *j, const uint8_t *f, bool full,
+                       expect_fn *expect)
+{
+    int i;
+    expect(f, full);
+    CHECK((j->full != 0) == full, "%s: full %d", what, j->full);
+    CHECK(rst_falls == (full ? 1 : 0), "%s: %d RST falling edges", what, rst_falls);
+    CHECK(n_trace == n_exp, "%s: %d trace entries, expected %d", what, n_trace, n_exp);
+    for (i = 0; i < n_trace && i < n_exp; i++)
+        if (trace[i] != exp_tr[i]) {
+            CHECK(0, "%s: entry %d differs", what, i);
+            break;
+        }
+    CHECK(delay_us_sum < 500, "%s: busy-wait of %u us after the last step", what,
+          (unsigned)delay_us_sum);
+    CHECK(memcmp(j->prev, f, EINK_FRAME_BYTES) == 0, "%s: prev = frame", what);
+}
+
+/* A job that has to end, checked. */
+static void keep_run(const char *what, eink_job_t *j, const uint8_t *f, bool ask_full, bool full,
+                     expect_fn *expect)
+{
+    CHECK(keep_update(j, f, ask_full, 16) == 0, "%s: does not end", what);
+    keep_check(what, j, f, full, expect);
+}
+
+/* A job lost after k steps: the next one is a full refresh, whatever was asked for; once
+ * that one has ended, partials are possible again. */
+static void keep_lost_jobs(eink_job_t *j, const uint8_t *f1, const uint8_t *f2, const uint8_t *f3,
+                           expect_fn *expect)
+{
+    int full, k;
+    for (full = 0; full < 2; full++)
+        for (k = 0; k < (full ? 5 : 4); k++) {
+            CHECK(keep_update(j, f1, full != 0, k) != 0, "a job of %d steps ended", k);
+            keep_run("job after a lost one", j, f2, false, true, expect);
+            keep_run("partial after the repair", j, f3, false, false, expect);
+        }
+}
+
+/* 12:34 and 12:35 with the configured panel's map, and a pattern that uses every byte. */
+static void keep_frames(const char *name, uint8_t *f1, uint8_t *f2, uint8_t *f3)
+{
+    eink_state_t s;
+    int i;
+    base_state(&s);
+    eink_render(&s, f1);
+    s.minute = 35;
+    eink_render(&s, f2);
+    for (i = 0; i < EINK_FRAME_BYTES; i++) f3[i] = (uint8_t)(0x3C + 11 * i);
+    CHECK(memcmp(f1, f2, EINK_FRAME_BYTES) != 0, "%s: 12:34 and 12:35 differ", name);
+}
+
+/* One job step by step: a late render is taken until the frame's first write (step 1), the
+ * step prev_step (0-based) sets prev, BUSY never shortens a wait, and stepping the ended job
+ * sends nothing. The frame shown is f2; the job's words are left in trace[]. */
+static void keep_late_render(const char *name, eink_job_t *j, const uint8_t *f1, const uint8_t *f2,
+                             const uint8_t *f3, bool full, int prev_step)
+{
+    uint8_t old[EINK_FRAME_BYTES];
+    int k, n = full ? 5 : 4;
+
+    memcpy(old, j->prev, sizeof old);
+    n_trace = 0;
+    eink_job_start(j, f3, full);
+    CHECK(eink_job_set_frame(j, f1), "%s: late render before step 0", name);
+    for (k = 0; k < n; k++) {
+        uint32_t ms = eink_job_step(j);
+        CHECK((ms == 0) == (k == n - 1), "%s: %d steps, ended at %d", name, n, k);
+        CHECK(!eink_job_wait_on_busy(j) && !eink_job_busy_applies(j), "%s: no early end", name);
+        CHECK(eink_job_frame_unsent(j) == (k == 0), "%s: frame unsent after step %d", name, k);
+        CHECK(eink_job_set_frame(j, k == 0 ? f2 : f3) == (k == 0), "%s: late render, step %d", name, k);
+        CHECK(memcmp(j->prev, k < prev_step ? old : f2, sizeof old) == 0, "%s: prev after step %d",
+              name, k);
+    }
+    k = n_trace;
+    CHECK(eink_job_step(j) == 0 && eink_job_step(j) == 0 && n_trace == k,
+          "%s: nothing after the end", name);
+}
+
+/* The blocking wrappers take the same path: a full first, then a partial without a reset. */
+static void keep_wrappers(const char *name, const eink_config_t *cfg, const uint8_t *f1,
+                          const uint8_t *f2, uint32_t full_ms, uint32_t partial_ms)
+{
+    CHECK(eink_init(cfg) == 0, "%s: init, wrappers", name);
+    n_trace = 0; total_ms = 0;
+    eink_update(f1, false);
+    CHECK(total_ms == full_ms, "%s: first blocking update %u ms", name, (unsigned)total_ms);
+    n_trace = 0; total_ms = 0; rst_falls = 0;
+    eink_update(f2, false);
+    CHECK(total_ms == partial_ms && rst_falls == 0, "%s: blocking partial %u ms, %d resets", name,
+          (unsigned)total_ms, rst_falls);
+}
+
+static void test_ln(void)
+{
+    static const hal_pin_t high[] = {
+        { BOARD_EINK_RST_PORT, BOARD_EINK_RST_PIN }, { BOARD_EINK_CS_PORT, BOARD_EINK_CS_PIN },
+        { BOARD_EINK_DCBUSY_PORT, BOARD_EINK_DCBUSY_PIN } };
+    eink_config_t cfg;
+    eink_job_t j;
+    uint8_t f1[EINK_FRAME_BYTES], f2[EINK_FRAME_BYTES], f3[EINK_FRAME_BYTES];
+    int i, full;
+
+    eink_default_config(&cfg, EINK_PANEL_LN);
+    reset_times_clear();
+    trace_delays = true;
+    n_trace = 0; rst_falls = 0; n_words = 0;
+    CHECK(eink_init(&cfg) == 0, "LN: init");
+    CHECK(rst_falls == 1 && n_words == 0 && trace[n_trace - 1] == T_RESET,
+          "LN: init pulses reset once");
+    keep_frames("LN", f1, f2, f3);
+
+    /* the first job is a full refresh although a partial is asked for, then partials */
+    memset(&j, 0, sizeof j);
+    keep_run("LN first job", &j, f1, false, true, ln_expect);
+    CHECK(busy_reads == 0, "LN full: BUSY read %d times", busy_reads);
+    keep_run("LN partial", &j, f2, false, false, ln_expect);
+    CHECK(busy_reads == 0, "LN partial: BUSY read %d times", busy_reads);
+    keep_run("LN second partial", &j, f1, false, false, ln_expect);
+    keep_run("LN full", &j, f3, true, true, ln_expect);
+    keep_run("LN partial after a full", &j, f2, false, false, ln_expect);
+
+    /* between updates: idle levels stay driven */
+    for (i = 0; i < 3; i++)
+        CHECK(lvl[high[i].port][high[i].pin], "LN: P%d_%d high after an update", high[i].port, high[i].pin);
+    CHECK(!lvl[BOARD_EINK_SCL_PORT][BOARD_EINK_SCL_PIN], "LN: SCL low after an update");
+    CHECK(!sda_in, "LN: SDA stays an output");
+
+    keep_lost_jobs(&j, f1, f2, f3, ln_expect);
+    /* a new configuration also starts with a full */
+    CHECK(eink_init(&cfg) == 0, "LN: init again");
+    keep_run("LN first job after init", &j, f1, false, true, ln_expect);
+
+    for (full = 0; full < 2; full++) {
+        int planes = 0;
+        keep_late_render("LN", &j, f1, f2, f3, full != 0, full ? 2 : 1);
+        for (i = 0; i + 18 < n_trace; i++) {            /* the late frame in both writes */
+            if (trace[i] != C(0x18)) continue;
+            CHECK(trace[i + 1] == D((uint8_t)~f2[0]) && trace[i + 17] == D((uint8_t)~f2[16]),
+                  "LN: late frame, write %d", planes + 1);
+            planes++;
+        }
+        CHECK(planes == (full ? 2 : 1), "LN: %d writes of the late frame", planes);
+    }
+    /* stepping an ended job does not vouch for one started and lost meanwhile */
+    {
+        eink_job_t lost;
+        memset(&lost, 0, sizeof lost);
+        eink_job_start(&lost, f1, false);
+        CHECK(eink_job_step(&j) == 0, "LN: an ended job stepped again");
+        keep_run("LN after an ended job was stepped", &j, f2, false, true, ln_expect);
+    }
+
+    keep_wrappers("LN", &cfg, f1, f2, 100 + 3500 + 100 + 100, 100 + 1500 + 100);
+
+    check_reset_times("LN");
+    trace_delays = false;
+
+    /* back to WF: a reset per update again, partials stay partials, the pins are released */
+    eink_default_config(&cfg, EINK_PANEL_WF);
+    CHECK(eink_init(&cfg) == 0, "back to WF");
+    rst_falls = 0;
+    CHECK(eink_init(NULL) == 0 && rst_falls == 1, "WF: eink_init(NULL) resets (%d)", rst_falls);
+    eink_job_start(&j, f1, false);
+    CHECK(!j.full, "WF: a first partial stays a partial");
+    eink_release_pins();
+    CHECK(sda_in, "WF: pins released");
+    CHECK(eink_init(NULL) == 0, "WF: re-init");
+    eink_clear();                       /* leave the wrappers' prev all off */
+}
+
 /* Only types with a sequence are accepted. A refused type changes nothing: no reset, and
  * the panel configured before (W2 here, with waits of its own) stays in use. */
 static void test_init_types(void)
@@ -708,6 +959,8 @@ static void test_init_types(void)
     memset(&j, 0, sizeof j);
     for (t = 0; t < 16; t++) {
         bool ok = t == EINK_PANEL_WF || t == EINK_PANEL_W2 || t == EINK_PANEL_W3;
+        if (t == EINK_PANEL_LN)
+            continue;                   /* accepted too, see test_ln() */
         eink_default_config(&cfg, EINK_PANEL_W2);
         cfg.partial_wait_ms = 1234;
         CHECK(eink_init(&cfg) == 0, "init W2");
@@ -1297,6 +1550,7 @@ int main(void)
     test_bus(EINK_PANEL_W2, 1);
     test_bus(EINK_PANEL_W3, 2);
     test_init_types();
+    test_ln();
     test_prev();
     test_busy_gate();
 #if defined (APP_EINK_TEST) && APP_EINK_TEST

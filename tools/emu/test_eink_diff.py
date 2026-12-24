@@ -60,7 +60,7 @@ face, through stock's renderer and eink_raw_render(). For speed this stock insta
 over whole bus words instead of pin edges; the 12:34 frame ties it to the wire. One known
 difference: A1 draws glyph 17 as H, we as t like the other types (never shown).
 
-Run: uv run --script tools/emu/test_eink_diff.py [-v] [--types 0,2,3]
+Run: uv run --script tools/emu/test_eink_diff.py [-v] [--types 0,1,2,3]
 """
 from __future__ import annotations
 
@@ -781,7 +781,7 @@ def compare_type(ptype: int) -> bool:
 def main():
     ap = argparse.ArgumentParser(description="e-ink bus: stock firmware vs our driver")
     ap.add_argument("-v", action="store_true", help="print the full decoded traces")
-    ap.add_argument("--types", default="0,2,3",      # eink_init() refuses LN and A1 so far
+    ap.add_argument("--types", default="0,1,2,3",    # eink_init() refuses A1 so far
                     help="panel types to compare, comma separated (default: %(default)s)")
     try:
         types = [int(t) for t in ap.parse_args().types.split(",")]
