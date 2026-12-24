@@ -3,8 +3,7 @@
 # dependencies = ["unicorn==2.1.4", "pyelftools"]
 # ///
 """Differential test of the e-ink bus: stock firmware vs our driver, both in Unicorn, one
-comparison per panel type stock drives: 0 WF, 1 LN, 2 W2, 3 W3, 6 A1 (--types,
-default: those our driver has a sequence for).
+comparison per panel type stock drives: 0 WF, 1 LN, 2 W2, 3 W3, 6 A1 (--types, default all).
 
 Both run on the same GPIO model; the wire is captured as level changes of the panel pins
 (PINS, for A1 PINS_A1) plus pin-mode changes, busy-wait markers and timer waits, then
@@ -60,7 +59,7 @@ face, through stock's renderer and eink_raw_render(). For speed this stock insta
 over whole bus words instead of pin edges; the 12:34 frame ties it to the wire. One known
 difference: A1 draws glyph 17 as H, we as t like the other types (never shown).
 
-Run: uv run --script tools/emu/test_eink_diff.py [-v] [--types 0,1,2,3]
+Run: uv run --script tools/emu/test_eink_diff.py [-v] [--types 0,1,2,3,6]
 """
 from __future__ import annotations
 
@@ -781,7 +780,7 @@ def compare_type(ptype: int) -> bool:
 def main():
     ap = argparse.ArgumentParser(description="e-ink bus: stock firmware vs our driver")
     ap.add_argument("-v", action="store_true", help="print the full decoded traces")
-    ap.add_argument("--types", default="0,1,2,3",    # eink_init() refuses A1 so far
+    ap.add_argument("--types", default=",".join(map(str, PANELS)),
                     help="panel types to compare, comma separated (default: %(default)s)")
     try:
         types = [int(t) for t in ap.parse_args().types.split(",")]

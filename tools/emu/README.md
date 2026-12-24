@@ -378,8 +378,8 @@ HOLD refused, survived at 15 s, counter counts but no safe mode, RESUME clears.
 ## test_eink_diff.py
 
 Runs stock and our driver on the same GPIO model, once per panel type that stock drives: 0 WF,
-1 LN, 2 W2, 3 W3, 6 A1. `--types 0,2` picks some of them (default: those our driver has a
-sequence for). The `result:` line at the end gives the result per type.
+1 LN, 2 W2, 3 W3, 6 A1. `--types 1,6` picks some of them (default: all). The `result:` line
+at the end gives the result per type.
 
 The capture is the level changes of the panel pins (P1_0 CS, P2_3 SDA, P2_4 SCL, P2_2 RST and
 P1_1; A1 has other roles for them: P2_2 CS, P1_0 SDA, P1_1 SCL, P2_4 RST), plus pin-mode
