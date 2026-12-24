@@ -6,12 +6,13 @@ script declares its dependencies in a PEP 723 header (`unicorn==2.1.4`, `pyelfto
 and runs with `uv run --script`.
 
 What you need: the Dialog SDK (`sdk/dialog-6.0.12`, or `SDK_ROOT=<path>`) for the ROM symbol
-table, and a firmware build. Three more inputs are private to you, optional, and git-ignored:
+table, and a firmware build. Four more inputs are private to you, optional, and git-ignored:
 
 | Input | Default path | Without it |
 |---|---|---|
 | dump of the mask ROM of your own chip | `dumps/rom_00000000_00020000.bin` (`LYWSD02_ROM`) | the suites run with Python stand-ins for the ROM; `test_rom.py` is skipped |
 | stock firmware image 1.1.2_0097 | `stock/chameleon_plus_wf.img` (`STOCK_IMG`) | the other bank holds a stand-in image with a valid header; `test_eink_diff.py` is skipped |
+| the clock's own bootloader | `dumps/bootloader_00000000_000018b0.bin` (`LYWSD02_BOOTLOADER`), else the start of the flash dump | the other suites pick the bank with a Python model; `test_bootloader.py` is skipped |
 | flash dump of your own clock | `dumps/flash_00000000_00040000.bin` (`LYWSD02_DUMP`) | the "real dump" scenarios print `SKIP` |
 
 ```sh
@@ -19,6 +20,7 @@ table, and a firmware build. Three more inputs are private to you, optional, and
 #   docker run --rm -v "$PWD":/work lywsd02-build make -C /work/fw
 uv run --script tools/emu/flashmodel.py          # flash model self-test
 uv run --script tools/emu/test_boot_guard.py     # boot guard + fault injection     (-v: boot logs + flash ops)
+uv run --script tools/emu/test_bootloader.py     # the real bootloader starts our image, from the reset vector on
 uv run --script tools/emu/test_suota_fw.py       # real SDK SUOTA receiver vs flash firewall, DUMP
 uv run --script tools/emu/test_recovery.py       # recovery window, HOLD, survived timing, crash loop -> safe mode
 
@@ -245,6 +247,25 @@ The hang scenarios record whether the flash is in deep power-down at the watchdo
 (it is, after `boot_guard_boot`); the boot ROM wakes it (hardware-verified, see
 `docs/install.md`).
 
+## test_bootloader.py
+
+The other suites pick the bank with `bootloader_model.py` and enter the firmware at `periph_init()`.
+This one runs the real code before that point:
+
+- **Bank selection.** The clock's own bootloader runs from its reset vector, with noise in SysRAM, and
+  reads the flash through the SPI controller. In fifteen flash states it must start the bank that
+  the model names, and leave the flash unchanged: ours newer, rolled back, bad CRC in one bank or in
+  both, newer, equal and wrapped image ids, one valid bank, an erased bank, an upload cut off half
+  way, no valid bank, no product header, flash left in deep power-down.
+- **Start-up.** The core resets into our image, in the RAM the bootloader left behind. The checks: vector
+  table, cleared areas, the order `SystemInit`, `main`, `system_init`, `periph_init`,
+  `boot_guard_boot`, no write through a NULL pointer. In ROM mode it goes on through the BLE start-up
+  and `user_app_init` to the first round of the main loop; in off mode it stops after `periph_init`.
+  Both as a power-on and as a watchdog reset.
+
+Not covered: the boot ROM that loads the bootloader itself, clocks (the crystal is always ready),
+and the hardware `SYSINIT_STUBS` in `fwboard.py` stand for.
+
 ## test_suota_fw.py
 
 The real SDK receiver (`app_suotar.c` compiled into our ELF) runs against the flash model.
@@ -370,7 +391,8 @@ present.
 
 ## Assumptions
 
-- **The secondary bootloader is modelled in Python (`bootloader_model.py`).** The model reads the full `code_size`. Option `sdk_u16_read_len=True`
+- **The secondary bootloader is modelled in Python (`bootloader_model.py`)** in every suite but
+  `test_bootloader.py`, which compares the model with the real one. The model reads the full `code_size`. Option `sdk_u16_read_len=True`
   reproduces the 6.0.12 `FlashRead()` → `spi_flash_read_data(uint16_t size)` truncation:
   with it, the stock image (70556 B) fails its CRC. Stock boots on real units, so the
   real bootloader does not truncate.

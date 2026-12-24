@@ -10,8 +10,8 @@
 # fw/qa (static analysis, sanitizers, fuzzing) and CBMC. The emulator suites run in the
 # bench's default ROM mode: Python stand-ins for the mask ROM, or the real ROM when dumps/
 # holds your own dump of it (tools/emu/README.md); then they run once more with
-# LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_eink_diff needs the stock
-# image (STOCK_IMG). Checks whose private input is missing are listed as skipped.
+# LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader starts every image with
+# the clock's own bootloader (LYWSD02_BOOTLOADER). test_eink_diff needs the stock image (STOCK_IMG). Checks whose private input is missing are listed as skipped.
 #
 # The SDK: sdk/dialog-6.0.12, or SDK_ROOT=<path>.
 # Phase 3 compares fw/qa findings
@@ -27,6 +27,7 @@ IMG=lywsd02-build
 export SDK_ROOT=${SDK_ROOT:-$REPO/sdk/dialog-6.0.12}
 export STOCK_IMG=${STOCK_IMG:-$REPO/stock/chameleon_plus_wf.img}
 ROM_DUMP=$REPO/dumps/rom_00000000_00020000.bin
+export LYWSD02_BOOTLOADER=${LYWSD02_BOOTLOADER:-$REPO/dumps/bootloader_00000000_000018b0.bin}
 [ -n "${LYWSD02_ROM:-}" ] && ROM_DUMP=$LYWSD02_ROM
 RUN=(docker run --rm -v "$REPO":/work -v "$SDK_ROOT":/work/sdk/dialog-6.0.12:ro $IMG)
 md5of() { if command -v md5 >/dev/null; then md5 -q "$1"; else md5sum "$1" | cut -d' ' -f1; fi; }
@@ -154,6 +155,10 @@ if [ $EMU = 1 ]; then
         [ $v != min ] && jobs+=("emu:$v:eink_busy" "emu:$v:meas")
         [ $v != min ] && [ -f "$STOCK_IMG" ] && jobs+=("emu:$v:eink_diff" "emu:$v:eink_diff:sdk:off")
         [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom")
+        if [ -f "$LYWSD02_BOOTLOADER" ]; then
+            jobs+=("emu:$v:bootloader:sdk" "emu:$v:bootloader:xiaomi")
+            [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:bootloader:sdk:off")
+        fi
     done
     jobs+=("emu:log:recovery:sdk" "emu:log:boot_guard:sdk")   # the UART_LOG=1 debug build
 fi
@@ -161,6 +166,7 @@ fi
 [ $CBMC = 1 ] && jobs+=(cbmc)
 
 [ -f "$ROM_DUMP" ] || echo "skipped: test_rom and the native-ROM runs (no ROM dump, $ROM_DUMP)"
+[ -f "$LYWSD02_BOOTLOADER" ] || echo "skipped: test_bootloader (no bootloader, $LYWSD02_BOOTLOADER)"
 [ -f "$STOCK_IMG" ] || echo "skipped: test_eink_diff and the stock font check (no stock image, $STOCK_IMG)"
 echo "== phase 2: ${#jobs[@]} checks, up to $JOBS at a time"
 "${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-check" "$SELF" job ::: "${jobs[@]}" || fail=1

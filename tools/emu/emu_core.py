@@ -303,6 +303,7 @@ class Emu:
         uc.mem_map(SCS_BASE, SCS_SIZE)
         self.regs: dict[int, int] = {}            # plain peripheral register file
         self.unknown_regs: dict[int, int] = {}    # register -> access count (not modelled)
+        self.status_bits: dict[int, int] = {}     # register -> bits the hardware keeps set
         self.gpio = Gpio(self)
         self.spi = None                           # flashmodel.Da14585Spi, attach_spi()
         self.i2c = None                           # i2cmodel.DwI2c, attach_i2c() (opt-in)
@@ -452,6 +453,8 @@ class Emu:
             return 0x00FF            # every power domain up, XTAL settled
         if self.mmio_log is not None:
             self.mmio_log.append(("r", addr, self.regs.get(addr, 0)))
+        if addr in self.status_bits:
+            return self.regs.get(addr, 0) | self.status_bits[addr]
         if addr not in self.regs:
             self.unknown_regs[addr] = self.unknown_regs.get(addr, 0) + 1
         if size == 4:

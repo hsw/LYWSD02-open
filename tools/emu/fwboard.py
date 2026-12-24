@@ -58,6 +58,9 @@ BOOT_END = min(0x6000, STOCK_OFF, OUR_OFF)      # bootloader placeholder [0, BOO
 # flash dump of a real unit (first 256 KB; private, not in git): skipped when absent
 REAL_DUMP_PATH = Path(os.environ.get("LYWSD02_DUMP",
                                      REPO / "dumps/flash_00000000_00040000.bin"))
+# the clock's own secondary bootloader (private, not in git): test_bootloader.py
+BOOTLOADER_PATH = Path(os.environ.get("LYWSD02_BOOTLOADER",
+                                      REPO / "dumps/bootloader_00000000_000018b0.bin"))
 PROTECTED_STARTS = (0x36000, 0x49000, 0x4C000)
 
 
@@ -99,7 +102,8 @@ def elf_payload(elf: ElfImage) -> bytes:
 
 
 def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = None,
-            power_on: bool = True) -> Emu:
+            power_on: bool = True, rom_init: bool = True) -> Emu:
+    """rom_init=False: leave arch_rom_init() to the firmware (a run from its reset vector)."""
     elf = elf or our_elf()
     e = Emu()
     if elf.has("__StackTop"):
@@ -138,7 +142,7 @@ def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = No
         e.resets = []
         e.reset_listeners.append(lambda how: e.resets.append((how, flash.dpd)))
     e.elf = elf
-    if e.rom is not None and elf.has("arch_rom_init"):
+    if rom_init and e.rom is not None and elf.has("arch_rom_init"):
         # the app's own arch_rom_init(): zeroes the BLE EM + ROM variables up to
         # 0x07FD8000 and sets rom_func_addr_table, rom_cfg_table, gap_cfg_user, ...
         e.call(elf.addr("arch_rom_init"))
