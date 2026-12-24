@@ -38,7 +38,8 @@
  * Digit cells hold a glyph value; flag bytes light their segment(s) only when == 1.
  * Screen positions are from the live segment walk (docs/eink-segment-map.md); cells 4-7 and
  * flags 05/11/12/16/17/18/1A are used only by stock's BLE overlay mode, never by the clock face.
- * "position" = what the stock clock face uses it for (see doc for confidence). */
+ * "position" = what the stock clock face uses it for (see doc for confidence).
+ * The segs are the WF map's (also W2, W3); LN and A1 have their own, see eink_font.c. */
 enum {
     EINK_S_HOUR_TENS  = 0x00, /* cell 0  (stock: hour / 10, leading 0 shown)       */
     EINK_S_HOUR_UNITS = 0x01, /* cell 1                                            */
@@ -111,7 +112,8 @@ eink_face_t eink_comfort_face(int16_t temp_dc, uint8_t humidity);
 
 /* Logical model -> stock 30-byte raw state (as stock). */
 void eink_state_to_raw(const eink_state_t *s, uint8_t raw[EINK_STATE_BYTES]);
-/* Raw state -> 17-byte frame (same frames as stock). */
+/* Raw state -> 17-byte frame (same frames as stock), with the segment map of the panel
+ * type given to eink_init() (WF before that). */
 void eink_raw_render(const uint8_t raw[EINK_STATE_BYTES], uint8_t frame[EINK_FRAME_BYTES]);
 /* Convenience: both steps. */
 void eink_render(const eink_state_t *s, uint8_t frame[EINK_FRAME_BYTES]);
@@ -126,9 +128,12 @@ static inline void eink_frame_set_seg(uint8_t frame[EINK_FRAME_BYTES], uint8_t s
 /* ---- controller driver -------------------------------------------------------------- */
 typedef enum {
     EINK_PANEL_WF = 0,  /* hw rev "F2_WF" (this unit) */
+    EINK_PANEL_LN = 1,  /* own segment map, waveforms and sequence; eink_init() still
+                         * rejects it, the sequence is missing */
     EINK_PANEL_W2 = 2,  /* its own waveform set */
-    EINK_PANEL_W3 = 3   /* its own waveform set */
-    /* types 1 "LN" and 6 "A1" use different controllers: not implemented (see doc) */
+    EINK_PANEL_W3 = 3,  /* its own waveform set */
+    EINK_PANEL_A1 = 6   /* another controller, own segment map; eink_init() still rejects
+                         * it, the sequence is missing */
 } eink_panel_t;
 
 typedef struct {
