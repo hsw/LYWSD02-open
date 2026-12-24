@@ -24,7 +24,7 @@ uv run --script tools/emu/test_bootloader.py     # the real bootloader starts ou
 uv run --script tools/emu/test_suota_fw.py       # real SDK SUOTA receiver vs flash firewall, DUMP
 uv run --script tools/emu/test_recovery.py       # recovery window, HOLD, survived timing, crash loop -> safe mode
 
-uv run --script tools/emu/test_eink_diff.py      # e-ink bus: stock vs our driver  (-v: full decoded traces)
+uv run --script tools/emu/test_eink_diff.py      # e-ink bus: stock vs our driver, every panel type  (-v: full decoded traces, --types 0,2: only these)
 uv run --script tools/emu/test_eink_busy.py      # refresh waits end on BUSY (wake-up controller model), fallback, DIAG counters
 uv run --script tools/emu/test_meas.py           # SHTC3 read in the e-ink job's step 1 (no busy wait), timer path
 LYWSD02_ELF=fw/out-einktest/lywsd02-open.elf uv run --script tools/emu/test_eink_job.py   # EINK_TEST jobs (make EINK_TEST=1)
@@ -91,7 +91,7 @@ The tests exit with status 0 only if every check passes.
 | `test_boot_guard.py` | boot-guard scenarios over persistent flash, fault injection, survived gating |
 | `test_bootloader.py` | the clock's own bootloader against `bootloader_model.py`, then our image from its reset vector: power-on, watchdog resets, rollback |
 | `test_suota_fw.py` | the real SDK SUOTA receiver against the flash firewall and the SUOTA layer; DUMP handlers |
-| `test_eink_diff.py` | differential e-ink bus test |
+| `test_eink_diff.py` | differential e-ink bus test, one comparison per panel type stock drives, and a render sweep |
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | ROM mode: dump checks, trampolines, patch unit, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
 | `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins) |
@@ -104,7 +104,7 @@ The tests exit with status 0 only if every check passes.
 | Mask ROM `0x07F00000–0x07FBFFFF`, off mode | **not available.** A code hook traps every fetch in this range and looks up the name in the SDK `da14585_symbols.lds`. Emulated in Python: `__aeabi_(u)idiv(mod)`, `memcpy`/`memset`/`memclr`/`memcmp`, `__aeabi_uread4/uwrite4/llsl/lmul`, and Keil's `__ARM_common_switch8` (the stock jump tables). `platform_reset` acts as a reset. Every other ROM call is logged and returns 0. The window is filled with `BKPT` so that an untrapped fetch cannot run silently |
 | Mask ROM, ROM mode | the verified dump runs natively at `0x07F00000–0x07F1FFFF` (`0x07F20000–0x07FBFFFF`, the OTP window and the return magic stay trapped as in off mode). See "ROM mode in detail" |
 | SysRAM at address 0 | opt-in `Emu.map_remap0()`: SysRAM is shown at `0x00000000` as well (the chip remaps address 0 to SysRAM after boot), so a NULL-pointer access lands in `0x07FC0000 + addr`; writes through it are recorded in `Emu.remap0_writes`. Without it address 0 is unmapped and such an access stops the run |
-| Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write stops the run as a reset. **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value; `Emu.status_bits` (opt-in) names bits that always read as set, e.g. a clock-ready flag |
+| Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write ends the run as a reset (see "Chip resets"). **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value; `Emu.status_bits` (opt-in) names bits that always read as set, e.g. a clock-ready flag |
 | SPI flash | `SpiNorFlash` (every transaction's opcode is also kept in `opcodes`): `9F`, `90`, `05`, `06`/`04`, `01` (logged), `02` page program (AND semantics, wraps within the 256-byte page), `20/52/D8/60/C7` erase, `03`/`0B` read, `B9` deep power-down, `AB` release (+ RES ID). In deep power-down every command except `AB` is ignored and logged, and MISO reads `0xFF`. Programs and erases take effect when CS goes high and are logged with their address ranges. After a write operation the status register reports BUSY for one read, which exercises the driver's polling. JEDEC: `856013` (an unknown 4-Mbit ID, P25Q40H) or `EF3012` (W25X20CL) |
 | BLE core `0x40000000` | off mode: plain RAM. ROM mode: `rommodel.BleCore` (see below) |
 | Not modelled | interrupts/NVIC (the ROM-mode main loop calls `rwble_isr` itself), SysTick, timers, sleep, clocks, radio, I2C, ADC, UART output (I2C and GPADC are plain registers: I2C enable never reads back, so the HAL's bounded handshake fails and the drivers report "no answer"; `i2cmodel.py` is an opt-in model) |
@@ -112,6 +112,14 @@ The tests exit with status 0 only if every check passes.
 | Stack | the image's own `__StackTop` (from the ELF), so emulated calls do not overwrite the retained sections |
 | Peripheral access trace | `Emu.mmio_log` (optional): every register access outside the SPI controller and the GPIO model |
 | Stubbed SysRAM functions | ours: `arch_printf` (captured; absent in MINIMAL / NO_PRINTF builds), `patch_func` (ROM patch unit; off mode only, it runs natively in ROM mode), `hal_delay_us/ms` (recorded, the fake clock advances; absent in MINIMAL), `platform_reset_func` (reset); in `test_suota_fw.py` also `suotar_send_status_update_req` / `suotar_send_mem_info_update_req` (they allocate kernel messages; recorded), `user_app_adv_start` and `app_easy_timer` (recorded; `Rx.run_timers()` calls the callbacks: the background CRC check); in the gating scenario `app_easy_timer` (recorded, returns a handle). Stock: `arch_printf`, `arch_printf_process`, `app_easy_timer` (records the delay and callback; the harness calls the callback after advancing the fake clock), `disp_t0_delay`/`disp_t0_long_delay` (recorded; see below) |
+
+### Chip resets
+
+A reset (a write of any width that sets `SW_RESET`, `platform_reset`) stops the run and is recorded
+for good in `Emu.resets`. Unless the test runs that code inside `with e.reset_expected():`, the call
+raises `ChipReset`, in every suite and at every point of a boot. After a reset the same `Emu` runs
+nothing more: the next boot needs a new one. Only the boot (a guard rollback), the reset timer after
+`REBOOT`/`ROLLBACK`, the 60 s deadline of the guard and `test_bootloader.py` expect one.
 
 ### ROM mode in detail
 
@@ -177,7 +185,7 @@ ROM mode only (in off mode it prints why and passes 0/0).
   Python; `srand`/`rand` seed in ROM RAM.
 - Guard: a SysRAM loop polling a register; a ROM loop polling a stuck `SAMPLECLK`
   (reported as `ROM ea_time_get_slot_rounded+0x6`); the instruction budget; `AESCNTL`
-  self-clear; `LYWSD02_ROM_TRACE`.
+  self-clear; a chip reset with and without `reset_expected()`; `LYWSD02_ROM_TRACE`.
 - Kernel timer on the real path (no `app_easy_timer` stub): `system_init()` runs natively
   (`ble_init` → `rwip_init`, `app_init`, `user_app_init` → real `app_easy_timer` →
   `ke_timer_set`), then `MainLoop`. The SDK answers `GAPM_DEVICE_READY_IND` with
@@ -369,29 +377,71 @@ HOLD refused, survived at 15 s, counter counts but no safe mode, RESUME clears.
 
 ## test_eink_diff.py
 
-Both firmwares run on the same GPIO model. The capture is the level changes of P1_0 CS,
-P2_3 SDA, P2_4 SCL, P2_2 RST and P1_1, plus pin-mode changes, busy-waits and timer waits.
-The decoder turns it into 9-bit words (D/C + 8 bits, sampled on SCL rising edges, one
-word per CS frame), reset pulses and wait markers. The script compares:
+Runs stock and our driver on the same GPIO model, once per panel type that stock drives: 0 WF,
+1 LN, 2 W2, 3 W3, 6 A1. `--types 0,2` picks some of them (default: those our driver has a
+sequence for). The `result:` line at the end gives the result per type.
+
+The capture is the level changes of the panel pins (P1_0 CS, P2_3 SDA, P2_4 SCL, P2_2 RST and
+P1_1; A1 has other roles for them: P2_2 CS, P1_0 SDA, P1_1 SCL, P2_4 RST), plus pin-mode
+changes, busy-waits and timer waits. BUSY (P0_7) reads high. The decoder turns it into 9-bit
+words (D/C + 8 bits, sampled on SCL rising edges, one word per CS frame), reset pulses and wait
+markers. The script compares, per type:
 
 1. the rendered 30-byte state and 17-byte frame (12:34, 20.1 °C, 58 %);
-2. the partial update: stock wake (`disp_panel_reset`, as its `set_pad_functions` does) +
+2. LN and A1 only: the first job after `eink_init(&cfg)`. A partial is asked for, and the driver
+   must send stock's full refresh;
+3. the partial update: stock wake (`disp_panel_reset`, as its `set_pad_functions` does) +
    `disp_refresh_dispatch()` + timer chain, against ours: `eink_init(NULL)` +
    `eink_job_start/step` + `eink_release_pins`, the same flow as `app_main.c`
-   `display_start()`, on one zeroed job as the app's retained one. Our word stream must be
-   stock's with exactly one plane inserted, `1C[prev, FF]` right before `18`, prev being
-   all off (the panel after stock's boot clear); our reset before every update wipes the
-   controller's old plane, so the driver rewrites it (`docs/eink-controller.md` §6);
-3. the full refresh: stock with the full flag `ctx+0x12` forced; it refreshes its shadow
-   frame, which is the same content here; identical word streams;
-4. a second partial (12:35): ours must be stock's plus `1C[12:34 frame, FF]`, the frame
-   the full left on the panel;
-5. for information, the stock boot clear against our full refresh of an all-off frame.
+   `display_start()`, on one zeroed job as the app's retained one;
+4. the full refresh: stock with the full flag `ctx+0x12` forced; it refreshes its shadow
+   frame, which is the same content here;
+5. a second partial (12:35);
+6. WF, W2 and W3, for information only: the stock boot clear against our full refresh of an
+   all-off frame;
+7. the render sweep: every state byte over its values (glyphs 0..19, flags 0..11 and 255), on
+   an empty and on a full face, through stock's renderer and `eink_raw_render()`. The frames
+   must be equal. One known difference is counted apart: A1 draws glyph 17 as `H`, we as `t`; the
+   clock face never shows it.
 
-Stock busy-waits are converted with the cycle counts of the two loops: `disp_t0_delay(N)` = (N+1)·14 cycles, `disp_t0_long_delay(N)` = (N+1)·`0x898`·5
-cycles, both at 16 MHz. The `0x898` constant is read from the literal pool at run time.
-Our delays are the requested `hal_delay_us` values. Instruction time between delays is
-not counted, so in-word timings are only indicative.
+What "equal" means depends on the type:
+
+| | WF, W2, W3 | LN, A1 |
+|---|---|---|
+| full refresh | same words | same words |
+| partial | stock's words with exactly one plane inserted, `1C[prev, FF]` right before `18` | same words, nothing inserted |
+| timer waits | same | same |
+| reset pulses | one before every power-on (`04`), as long as stock's | same number, as long as stock's |
+| busy-waits, words, SCL phases | about as long as stock's | about as long as stock's |
+| SCL when CS falls and rises | same level | same level |
+| pins driven in words, resets and timer waits | same, with the same idle levels | same, with the same idle levels |
+| pins between updates (not compared) | inputs; stock's stay driven | driven, as stock's |
+
+- **`1C[prev, FF]`** on WF, W2 and W3: our reset before every update wipes the controller's old
+  plane, so the driver rewrites it (`docs/eink-controller.md` §6). In the first partial `prev` is
+  all off (the panel after stock's boot clear), in the second it is the 12:34 frame that the full
+  left on the panel. The busy-waits in this plane must be those of the `18` plane after it.
+- **Pins driven:** a level written to a pin that is an input does not reach the panel. So the decoder
+  names, for every word, reset and timer wait, the pins that were outputs all the time, and the level
+  of those that should not move (RST, P1_1, A1's unused P2_3, CS and SCL during a wait). A change of
+  that level on the way counts, also if it is back at the end. Only the wake-up pulse may have one: there
+  stock raises CS and P1_1 while RST is low, and so do we.
+- **The wake-up pulse** of stock is hidden from the panel by the pad latch on a clock
+  (`docs/eink-controller.md` §2). For LN and A1 it is left out of the capture; for WF, W2 and
+  W3 it is shown.
+- **The end of A1's full refresh:** stock sends the last power-down from a separate timer, so the
+  wait after the last word is not compared there. The host test (`make -C fw eink-test`) checks it.
+
+The suite shows that both firmwares put the same words on the panel pins. It says nothing about the
+picture on a real LN, W2, W3 or A1 panel: nobody has tried our driver on one.
+
+Stock busy-waits are converted with the cycle counts of the loops at 16 MHz: `disp_t0_delay(N)`
+and LN's `disp1_delay(N)` = (N+1)·14 cycles, `disp_t0_long_delay(N)` = (N+1)·`0x898`·5 cycles,
+A1's `disp_t6_delay(N)` = N·16091 cycles. The test takes the `0x898` constant from the image at run
+time. Our delays are the requested `hal_delay_us` values. "About as long" means within 2 % from 1 ms
+on, and at most 20 % shorter and 30 % longer below that; it covers the pause before every word, reset
+and timer wait, and the shortest and the longest of the words (CS low) and of the SCL phases in them.
+Instruction time between delays is not counted.
 
 ## test_eink_job.py
 

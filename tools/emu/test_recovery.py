@@ -165,7 +165,8 @@ class Run:
                     self.periph_at = self.now
             e.uc.hook_add(UC_HOOK_CODE, mark, begin=a, end=a)
 
-        fcall(e, "periph_init")           # app_diag_early + boot_guard_boot
+        with e.reset_expected():          # a rollback
+            fcall(e, "periph_init")       # app_diag_early + boot_guard_boot
         self.reset_at_boot = e.reset_requested
         if e.reset_requested:
             return
@@ -195,7 +196,7 @@ class Run:
     # ---- time -------------------------------------------------------------------------
     def _settle_adv(self):
         # SDK: advertise_stop -> GAPM_CMP_EVT (canceled) -> user_app_adv_undirect_complete
-        if self.stop_pending and not self.e.reset_requested:
+        if self.stop_pending:
             self.stop_pending = False
             fcall(self.e, "user_app_adv_undirect_complete", GAP_ERR_CANCELED)
             self._scan()
@@ -208,7 +209,7 @@ class Run:
 
     def run_until(self, t_ms: int):
         e = self.e
-        while not e.reset_requested and not self.crashed:
+        while not self.crashed:
             due = [(d, s, h) for h, (d, s, _) in self.timers.items() if d <= t_ms]
             if not due:
                 break
@@ -218,8 +219,7 @@ class Run:
             e.call(cb)
             self._scan()
             self._settle_adv()
-        if not e.reset_requested:
-            self.now = max(self.now, t_ms)
+        self.now = max(self.now, t_ms)
 
     # ---- BLE / GATT -------------------------------------------------------------------
     def connect(self):

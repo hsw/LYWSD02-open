@@ -228,7 +228,8 @@ def run_bootloader(loader: bytes, flash: BootFlash, ram: bytes = RAM_NOISE,
         e.uc.emu_stop()
     flash.on_retry = on_retry
     try:
-        how = e.run(core_reset(e, loader[LOADER_HEADER:]), RET_MAGIC, LOADER_INSNS, TIMEOUT_S)
+        with e.reset_expected():
+            how = e.run(core_reset(e, loader[LOADER_HEADER:]), RET_MAGIC, LOADER_INSNS, TIMEOUT_S)
     except PollingLoop:
         how = "hang"
     except EmuError:
@@ -448,18 +449,22 @@ def start_up(ram: bytes, flash: BootFlash, por: int) -> Start:
             s.seen.append(name)
     for name in marks(e):
         e.probe(elf.addr(name), lambda _e, n=name: at_mark(n))
+
+    def run(start: int, stop: int) -> str:
+        with e.reset_expected():                   # check_start() and the caller judge it
+            return e.run(start, stop, START_INSNS, TIMEOUT_S)
     try:
         pc = core_reset(e, ram)
         if e.rom is not None:
-            s.how = e.run(pc, e.rom.names["rwip_schedule"], START_INSNS, TIMEOUT_S)
+            s.how = run(pc, e.rom.names["rwip_schedule"])
             # only the main loop, which is inlined in main(), counts: not a call on the way there
             caller = (e.reg(UC_ARM_REG_LR) & ~1) - (elf.addr("main") & ~1)
             if s.how == "reached" and not 0 <= caller < elf.size("main"):
                 s.how = f"rwip_schedule called by {e.symbolize(e.reg(UC_ARM_REG_LR))}"
         else:
-            s.how = e.run(pc, elf.addr("periph_init"), START_INSNS, TIMEOUT_S)
+            s.how = run(pc, elf.addr("periph_init"))
             if s.how == "reached":                 # ... and on to its return address
-                s.how = e.run(e.reg(UC_ARM_REG_PC), e.reg(UC_ARM_REG_LR), START_INSNS, TIMEOUT_S)
+                s.how = run(e.reg(UC_ARM_REG_PC), e.reg(UC_ARM_REG_LR))
     except PollingLoop:
         s.how = "polling loop"
     except EmuError:

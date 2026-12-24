@@ -10,7 +10,16 @@
 0x07fcaf56	disp_set_time	content: hour, minute
 0x07fcafb0	disp_set_temp_unit	content: C / F
 0x07fcafd4	disp_update_measurement	content: temperature, humidity
+0x07fcb156	disp1_delay	LN: busy wait
+0x07fcb1d2	disp1_write	LN: one bus word
+0x07fcb3d0	disp1_send_frame	LN: renders a state and sends it
 0x07fcb962	disp_t0_delay	busy wait, short
+0x07fcb9de	disp_t0_send_word	WF, W2, W3: one bus word
+0x07fcbb36	disp_render_segments	WF, W2, W3: renders a state and sends it
 0x07fcbef2	disp_t0_long_delay	busy wait, long
 0x07fcc0ae	disp_t0_load_lut_from_cfg	copies the waveform set to RAM
+0x07fcc33e	disp_t6_delay	A1: busy wait
+0x07fcc352	disp_t6_send_cmd	A1: one command word
+0x07fcc3e6	disp_t6_send_data	A1: one data word
+0x07fcc59e	disp_t6_build_segment_buf	A1: renders a state and sends it
 0x07fcf090	__scatterload	C library start-up (copies .data, clears .bss)

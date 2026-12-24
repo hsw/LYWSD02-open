@@ -46,7 +46,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 
 from emu_core import dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
-from test_eink_diff import PINS, decode, group_lines
+from test_eink_diff import PANELS, PINS, decode, group_lines, panel_state
 from test_recovery import PERIPH_T, Unit, check, finish, gatt_write, RESULTS
 
 VERBOSE = "-v" in sys.argv
@@ -134,6 +134,7 @@ class Bench:
         self.job_size = structs["eink_job_t"]["__size__"][0]
         self.prev_off = structs["eink_job_t"]["prev"][0]
         self.base_off = structs["eink_tjob_t"]["base"][0]
+        self.loose: list[str] = []       # Tok.pins of words sent while a panel pin was an input
         self.mark()
 
     def tjob_prev(self) -> bytes:
@@ -145,10 +146,10 @@ class Bench:
     def mark(self):
         e = self.r.e
         self.ev_at = len(e.events)
-        self.levels = {n: e.gpio.level(p, i) for (p, i), n in PINS.items()}
+        self.state = panel_state(e)
 
     def events(self):
-        return [("levels", dict(self.levels))] + self.r.e.events[self.ev_at:]
+        return [self.state] + self.r.e.events[self.ev_at:]
 
     def pin_events(self):
         return [ev for ev in self.r.e.events[self.ev_at:]
@@ -156,7 +157,9 @@ class Bench:
 
     def words(self):
         toks, _ = decode(self.events())
-        return [(t.kind, t.val) for t in toks if t.kind in ("cmd", "data")], toks
+        words = [t for t in toks if t.kind in ("cmd", "data")]
+        self.loose += [t.pins for t in words if t.pins != PANELS[0].word_pins]
+        return [(t.kind, t.val) for t in words], toks
 
     # ---- firmware ---------------------------------------------------------------------
     def write(self, value: bytes) -> int:
@@ -593,7 +596,7 @@ def scenario_einktest():
     check("DIAG: raw test jobs never counted as e-ink refresh waits (counters as after the "
           "face job)", (d["busy_end"], d["cap_end"], d["not_armed"]) == face_waits,
           f"{(d['busy_end'], d['cap_end'], d['not_armed'])} vs {face_waits}")
-    check("no reset requested during the whole run", not r.e.reset_requested)
+    check("the panel's pins are driven in every word", not b.loose, "; ".join(b.loose[:2]))
     finish(b.u)
     if VERBOSE:
         for line in group_lines(toks)[:40]:

@@ -216,7 +216,7 @@ class Model:
 
     def run_until(self, t_ms: int):
         r, e = self.r, self.r.e
-        while not e.reset_requested and not r.crashed:
+        while not r.crashed:
             due = [(d, s, h) for h, (d, s, _) in r.timers.items() if d <= t_ms]
             ev = min((x for x in self.events if x[0] <= t_ms), default=None)
             if ev is not None and (not due or ev[0] <= min(due)[0]):
@@ -232,8 +232,7 @@ class Model:
             self.deliver()
             r._scan()
             r._settle_adv()
-        if not e.reset_requested:
-            r.now = max(r.now, t_ms)
+        r.now = max(r.now, t_ms)
 
 
 def jobs(steps: list[tuple[int, int, int]]) -> list[list[tuple[int, int, int]]]:

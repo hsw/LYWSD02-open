@@ -169,8 +169,8 @@ def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = No
         e.attach_spi(Da14585Spi(flash))
         wire_cs(e, flash)
         # every emulated reset records whether the flash is left in deep power-down
-        e.resets = []
-        e.reset_listeners.append(lambda how: e.resets.append((how, flash.dpd)))
+        e.dpd_at_reset = []
+        e.reset_listeners.append(lambda how: e.dpd_at_reset.append((how, flash.dpd)))
     e.elf = elf
     if rom_init and e.rom is not None and elf.has("arch_rom_init"):
         # the app's own arch_rom_init(): zeroes the BLE EM + ROM variables up to
@@ -274,9 +274,9 @@ class MainLoop:
 
     def run_until(self, t_us: int, stop: Callable[[Emu], bool] | None = None):
         e = self.e
-        while e.now_us < t_us and not e.reset_requested:
+        while e.now_us < t_us:
             e.call(self.rwip_schedule)
-            if e.reset_requested or (stop and stop(e)):
+            if stop and stop(e):
                 return
             nt = e.ble.next_target_us()
             nxt = min(t_us, e.now_us + self.step_us)
