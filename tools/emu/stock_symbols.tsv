@@ -1,0 +1,16 @@
+# Entry points of the stock firmware 1.1.2_0097 that test_eink_diff.py calls or stubs.
+# Names are ours. The image itself is not part of this repository (see README.md).
+0x07fc091e	arch_printf	log: captured
+0x07fc09a0	arch_printf_process	log flush: skipped
+0x07fc0b44	main	end of the start-up
+0x07fc3dc0	app_easy_timer	timer: recorded, run by the test
+0x07fca488	disp_panel_reset	reset pulse on wake-up
+0x07fca7da	disp_init	panel init and boot clear
+0x07fcadd6	disp_refresh_dispatch	starts a pending update
+0x07fcaf56	disp_set_time	content: hour, minute
+0x07fcafb0	disp_set_temp_unit	content: C / F
+0x07fcafd4	disp_update_measurement	content: temperature, humidity
+0x07fcb962	disp_t0_delay	busy wait, short
+0x07fcbef2	disp_t0_long_delay	busy wait, long
+0x07fcc0ae	disp_t0_load_lut_from_cfg	copies the waveform set to RAM
+0x07fcf090	__scatterload	C library start-up (copies .data, clears .bss)

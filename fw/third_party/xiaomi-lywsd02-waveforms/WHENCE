@@ -1,0 +1,25 @@
+xiaomi-lywsd02-waveforms
+========================
+
+What:    E-ink waveform look-up tables (LUTs) for the segment display of the Xiaomi
+         Mijia LYWSD02 clock: 3 waveform sets (panel types 0, 2, 3) x 6 slices x
+         15 bytes, plus the panel-type index. Data only; no code.
+
+File:    eink_lut.c
+SHA-256: 696a0337dc60c7efedb124c82904a934f141647cc80b3fecf8b0c835b2785090
+
+Source:  stock Xiaomi firmware 1.1.2_0097 for the LYWSD02, image
+         chameleon_plus_wf.img, MD5 938b0b79b9becbf1d44f5dfc0bee4490.
+         Copied byte-exact from that image, 90 bytes per panel type.
+
+How:     python3 -I fw/drivers/eink/tools/extract_tables.py <chameleon_plus_wf.img> <out_dir>
+         writes <out_dir>/eink_lut.c. The script compares the image's SHA-256
+         first and refuses any other file. `make -C fw eink-check` (with
+         STOCK_IMG set) extracts the tables again and compares them with this
+         copy byte for byte.
+
+Used by: fw/drivers/eink (the controller's 0x20/0x23/0x24/0x25/0x26 LUT
+         registers; see docs/eink-controller.md §5 for the format).
+
+Licence: NOT covered by the licence of the rest of this project. See LICENSE in
+         this directory.

@@ -1,0 +1,61 @@
+# Project rules for fw/ (semgrep). Run by `make -C fw/qa semgrep` together with p/c.
+rules:
+  - id: flash-write-outside-firewall
+    message: >-
+      SPI flash erase/program/register write outside the flash firewall. Every flash
+      change must go through fw/app/flash_fw.c (wrappers) or, for the boot guard's
+      header bit-clears, fw/app/boot_guard.c.
+    severity: ERROR
+    # generic + regex: the C parser of semgrep stops at the SDK section macros
+    languages: [generic]
+    paths:
+      include: ["*.c"]
+      exclude: [boot_guard.c, flash_fw.c, "*/test/*", "*/tests/*"]
+    pattern-regex: '\bspi_flash_(page_program|write_data|write_data_buffer|page_fill|fill|block_erase|block_erase_no_wait|chip_erase|chip_erase_forced|write_status_reg|configure_memory_protection|set_write_enable)\s*\('
+
+  - id: rtc-time-write-outside-app-main
+    message: >-
+      bm8563_set() outside fw/app/app_main.c: only app_main_set_time() (the validated
+      GATT clock write) may set the RTC time.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include: ["*.c"]
+      exclude: [app_main.c, bm8563.c, "*/test/*", "*/tests/*"]
+    pattern-regex: '\bbm8563_set\s*\('
+
+  - id: rtc-time-write-outside-gatt-path
+    message: >-
+      RTC time registers written outside the GATT clock path. Only app_main_set_time()
+      (called from the validated clock write) may set the RTC time.
+    severity: ERROR
+    languages: [c]
+    paths:
+      exclude: ["*/test/*", "*/tests/*"]
+    patterns:
+      - pattern: bm8563_set(...)
+      - pattern-not-inside: |
+          int app_main_set_time(...) { ... }
+
+  - id: rtc-raw-i2c-write
+    message: >-
+      Raw I2C write to the RTC outside the driver and the settings store: it could hit the
+      time registers (0x02..0x08). Use bm8563_* or settings_store().
+    severity: WARNING
+    languages: [c]
+    paths:
+      exclude: [bm8563.c, "*/test/*", "*/tests/*"]
+    patterns:
+      - pattern: hal_i2c_write(BOARD_I2C_ADDR_BM8563, ...)
+      - pattern-not-inside: |
+          static bool settings_store(void) { ... }
+
+  - id: adv-interval-hardcoded
+    message: >-
+      Advertising interval given as a literal; APP_ADV_INTERVAL_MS exists for this. The
+      literal and the macro can drift apart (e.g. 687.5 ms vs 1500 ms).
+    severity: WARNING
+    languages: [generic]
+    paths:
+      include: ["*user_config.h"]
+    pattern-regex: '\.intv_(min|max)\s*=\s*MS_TO_BLESLOTS\(\s*[0-9][0-9.]*\s*\)'

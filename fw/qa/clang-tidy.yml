@@ -1,0 +1,3 @@
+# clang-tidy settings for fw/qa (copied next to the compile database as .clang-tidy).
+HeaderFilterRegex: '.*/fw/(app|drivers|lib|hal|include|config)/.*'
+WarningsAsErrors: ''

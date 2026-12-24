@@ -1,0 +1,28 @@
+# --- inputs you provide yourself, never committed (see README.md "What you need") ---
+/sdk/
+/stock/
+/dumps/
+
+# --- build and test outputs ---
+/fw/out/
+/fw/out-*/
+/fw/qa/out/
+/fw/qa/reports/
+/fw/qa/corpus/
+/fw/app/test/test_app
+/fw/tests/test_runner
+/tools/swd/atom-swd-bridge/.pio/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# --- local ---
+/docs/backlog/
+/docs/plans/
+.env
+.env.*
+.DS_Store
+.claude/
+.mcp.json
+*.img
+*.bin

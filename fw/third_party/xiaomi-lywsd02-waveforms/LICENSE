@@ -1,0 +1,16 @@
+The data in this directory (eink_lut.c) is NOT covered by the MIT licence of the
+rest of this project.
+
+These waveform tables were extracted from Xiaomi's stock firmware for the
+Mijia LYWSD02 clock (see WHENCE). Any rights in them belong to their owners
+(Xiaomi and/or the display panel or controller vendor). The authors of this
+project claim no rights in this data and grant no licence to it.
+
+The data is included only so that this replacement firmware can drive the
+original display of a device its user owns, for interoperability with that
+hardware. It is provided "as is", without warranty of any kind.
+
+If you are a rights holder and object to its inclusion, open an issue and it
+will be removed. The firmware can still be built without this directory: set
+STOCK_IMG to your own copy of the stock image, and the build extracts the
+same tables from it (see WHENCE).

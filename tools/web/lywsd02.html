@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LYWSD02 clock</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --line: #d2d2d7; --bg: #fff;
+          --card: #f5f5f7; --accent: #0071e3; --bad: #c9252d; --ok: #1a7f37; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #f5f5f7; --muted: #a1a1a6; --line: #3a3a3c; --bg: #111; --card: #1c1c1e;
+            --accent: #2997ff; --bad: #ff6961; --ok: #30d158; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         color: var(--fg); background: var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  p.sub { color: var(--muted); margin: 0 0 20px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+            padding: 16px; margin: 0 0 16px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line);
+           background: var(--bg); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grid { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; }
+  .grid div:nth-child(odd) { color: var(--muted); }
+  .big { font-size: 28px; font-variant-numeric: tabular-nums; }
+  .num { font-variant-numeric: tabular-nums; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  #log { font: 12px/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; max-height: 220px;
+         overflow: auto; margin: 0; color: var(--muted); }
+  .verdict { font-size: 19px; font-weight: 600; margin: 0 0 6px; }
+  #sec-check p { margin-top: 0; } a { color: var(--accent); }
+  #panel { display: block; width: 100%; height: auto; border-radius: 10px; background: #dcdcd6; }
+  #panel .seg { visibility: hidden; fill: #1b1b1d; } #panel .seg.on { visibility: visible; }
+  #panel .line { fill: none; stroke: #1b1b1d; stroke-width: 7; stroke-linecap: round; stroke-linejoin: round; }
+  #panel text { font-family: "Helvetica Neue", Arial, sans-serif; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LYWSD02 clock</h1>
+  <p class="sub">Check whether the open firmware fits your clock, set the time and read the clock,
+    over Web Bluetooth. Works with stock and with the open firmware. Checking changes nothing on the
+    clock. Chrome or Edge on macOS, Windows, Linux or Android.</p>
+
+  <section>
+    <div class="row">
+      <button id="connect" class="primary">Connect</button>
+      <button id="disconnect" disabled>Disconnect</button>
+      <span id="state" class="muted">Not connected</span>
+    </div>
+    <p id="nobt" class="bad hidden">This browser has no Web Bluetooth. Use Chrome or Edge, and
+      open the page from <code>http://localhost</code> or as a local file.</p>
+  </section>
+
+  <section id="sec-check" class="hidden">
+    <h2>Does the open firmware fit this clock?</h2>
+    <p id="verdict" class="verdict"></p>
+    <p id="verdict-more"></p>
+    <p id="verdict-link" class="hidden"><a target="_blank" rel="noopener"></a></p>
+    <div class="grid" id="check-grid"></div>
+  </section>
+
+  <section id="sec-screen" class="hidden">
+    <h2>Screen</h2>
+    <svg id="panel" viewBox="0 0 1520 570" role="img" aria-label="The clock's display"></svg>
+    <p id="panel-note" class="muted" style="margin:10px 0 0"></p>
+  </section>
+
+  <section id="sec-time" class="hidden">
+    <h2>Time</h2>
+    <div class="grid">
+      <div>Clock</div><div><span id="dev-time" class="big">–</span></div>
+      <div>This computer</div><div><span id="pc-time" class="num">–</span></div>
+      <div>Offset</div><div><span id="drift" class="num">–</span></div>
+      <div>Clock timezone</div><div><span id="dev-tz" class="num">–</span></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="sync" class="primary" disabled>Sync time from this computer</button>
+      <label class="muted">timezone
+        <select id="tz"></select></label>
+    </div>
+    <p id="tz-note" class="muted hidden"></p>
+  </section>
+
+  <section id="sec-env" class="hidden">
+    <h2>Readings</h2>
+    <div class="grid">
+      <div>Temperature</div><div><span id="temp" class="num">–</span></div>
+      <div>Humidity</div><div><span id="rh" class="num">–</span></div>
+      <div>Battery</div><div><span id="batt" class="num">–</span></div>
+      <div>Display units</div>
+      <div class="row"><span id="units">–</span>
+        <button id="set-c" disabled>°C</button><button id="set-f" disabled>°F</button></div>
+    </div>
+  </section>
+
+  <section id="sec-fw" class="hidden">
+    <h2>Open firmware</h2>
+    <div class="grid" id="fw-grid"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="refresh-fw">Refresh</button>
+      <button id="reboot">Reboot</button>
+      <button id="rollback" class="danger">Roll back to the other bank…</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Log</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<script>
+"use strict";
+// --- UUIDs (docs/ble-api.md, docs/behaviour.md "GATT") ------------------------------
+const X = s => `ebe0${s}-7a0a-4b0c-8a1a-6ff2997da3a6`;
+const ENV_SVC = X("ccb0");
+const CH_TIME = X("ccb7");     // 5 B: uint32 LE UTC + int8 tz hours (4 B keeps tz)
+const CH_UNITS = X("ccbe");    // 1 B: 0xFF degC, 0x01 degF
+const CH_TRH = X("ccc1");      // 3 B: int16 LE 0.01 degC + uint8 %RH (read on ours, notify on both)
+const CH_BATT = X("ccc4");     // 1 B: percent
+const O = s => `6e44${s}-572f-4b2f-aa76-156672495999`;
+const CTL_SVC = O("0001");
+const CH_BOOT = O("0002");     // BOOT_STATUS 34 B
+const CH_CTRL = O("0003");     // CONTROL: ASCII commands, write with response
+const CH_DIAG = O("0004");     // DIAG 34 B (format 4; older images 12 / 24 / 28 B)
+
+const DIS_SVC = 0x180A, CH_HW = 0x2A27, CH_FW = 0x2A26;
+const SUOTA_SVC = 0xFEF5;      // Dialog firmware update: only the DA14585 clock has it
+const PVVX_SVC = 0x1F10;       // pvvx's firmware for Telink devices
+
+const $ = id => document.getElementById(id);
+const logEl = $("log");
+function log(msg, cls) {
+  const t = new Date().toLocaleTimeString();
+  logEl.textContent += `${t}  ${msg}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+  if (cls === "err") console.error(msg); else console.log(msg);
+}
+
+let dev = null, server = null, ch = {}, devUtc = null, devUtcAt = 0, devTz = null, timer = null;
+let connectedAt = 0;
+let view = {};                 // what the screen drawing needs, see drawScreen()
+
+// --- timezone selector ------------------------------------------------------------------------
+const pcTzHours = -new Date().getTimezoneOffset() / 60;
+(function fillTz() {
+  const sel = $("tz");
+  for (let h = -12; h <= 14; h++) {
+    const o = document.createElement("option");
+    o.value = h; o.textContent = `UTC${h >= 0 ? "+" : "−"}${Math.abs(h)}`;
+    sel.appendChild(o);
+  }
+  sel.value = String(Math.round(pcTzHours));
+  if (!Number.isInteger(pcTzHours)) {
+    const n = $("tz-note");
+    n.textContent = `This computer is at UTC${pcTzHours >= 0 ? "+" : ""}${pcTzHours}. ` +
+      "The clock stores whole hours only, so the nearest hour is preselected.";
+    n.classList.remove("hidden");
+  }
+})();
+
+// --- helpers ---------------------------------------------------------------------------------
+const fmtTz = h => `UTC${h >= 0 ? "+" : "−"}${Math.abs(h)}`;
+function fmtClock(utcSec, tz) {
+  const d = new Date((utcSec + tz * 3600) * 1000);
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ` +
+         `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+async function getChar(svc, uuid) {
+  try { return await svc.getCharacteristic(uuid); } catch { return null; }
+}
+async function readDV(c) { return c ? await c.readValue() : null; }
+function attErr(e) {
+  const m = String(e && e.message || e);
+  return m;
+}
+
+// --- connect ---------------------------------------------------------------------------------
+if (!navigator.bluetooth) {
+  $("nobt").classList.remove("hidden");
+  $("connect").disabled = true;
+}
+
+$("connect").onclick = async () => {
+  try {
+    dev = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "LYWSD02" }, { services: [CTL_SVC] }],
+      optionalServices: [ENV_SVC, CTL_SVC, DIS_SVC, SUOTA_SVC, PVVX_SVC],
+    });
+    dev.addEventListener("gattserverdisconnected", onDisconnected);
+    setState(`Connecting to ${dev.name || "device"}…`);
+    server = await dev.gatt.connect();
+    connectedAt = Date.now();
+    view = {};
+    log(`connected: ${dev.name || "(no name)"}`);
+    await discover();
+    $("disconnect").disabled = false;
+    $("connect").disabled = true;
+    setState(`Connected: ${dev.name || "device"}`, "ok");
+    await checkDevice();
+    await refreshAll();
+    timer = setInterval(tick, 250);
+  } catch (e) {
+    log(`connect failed: ${attErr(e)}`, "err");
+    setState("Not connected");
+    if (server && server.connected) server.disconnect();
+  }
+};
+
+$("disconnect").onclick = () => { if (server && server.connected) server.disconnect(); };
+
+function onDisconnected() {
+  log("disconnected");
+  clearInterval(timer); timer = null;
+  ch = {}; server = null; devUtc = null;
+  $("connect").disabled = false;
+  $("disconnect").disabled = true;
+  for (const id of ["sync", "set-c", "set-f"]) $(id).disabled = true;
+  for (const id of ["sec-check", "sec-screen", "sec-time", "sec-env", "sec-fw"]) $(id).classList.add("hidden");
+  setState("Not connected");
+}
+
+function setState(t, cls) {
+  const s = $("state"); s.textContent = t; s.className = cls || "muted";
+}
+
+async function discover() {
+  ch = {};
+  try {
+    const env = await server.getPrimaryService(ENV_SVC);
+    for (const [k, u] of [["time", CH_TIME], ["units", CH_UNITS], ["trh", CH_TRH], ["batt", CH_BATT]])
+      ch[k] = await getChar(env, u);
+  } catch { log("environment service not found"); }
+  try {
+    const ctl = await server.getPrimaryService(CTL_SVC);
+    for (const [k, u] of [["boot", CH_BOOT], ["ctrl", CH_CTRL], ["diag", CH_DIAG]])
+      ch[k] = await getChar(ctl, u);
+    log("open firmware control service found");
+  } catch { log("no open-firmware control service (stock firmware?)"); }
+
+  $("sec-time").classList.toggle("hidden", !ch.time);
+  $("sec-env").classList.toggle("hidden", !(ch.trh || ch.batt || ch.units));
+  $("sec-fw").classList.toggle("hidden", !(ch.boot || ch.diag));
+  $("sync").disabled = !ch.time;
+  $("set-c").disabled = $("set-f").disabled = !ch.units;
+
+  if (ch.trh) {
+    try {
+      await ch.trh.startNotifications();
+      ch.trh.addEventListener("characteristicvaluechanged", ev => showTRH(ev.target.value));
+    } catch (e) { log(`T/RH notifications: ${attErr(e)}`); }
+  }
+}
+
+// --- which clock is it ------------------------------------------------------------------------
+const TESTED_FW = "1.1.2_0097";
+const PVVX = { url: "https://pvvx.github.io/LYWSD02MMC/", text: "pvvx's firmware for the Telink clock" };
+
+// f: { suota, open, pvvx: true / false / null (could not be checked), hw, fw: string or null }
+// The rules are those of README.md, "Is this your clock?".
+function classify(f) {
+  if (f.open)
+    return { cls: "ok", title: "The open firmware is already running", chip: "Dialog DA14585",
+             more: "Its state is in the Open firmware section below." };
+  if (f.pvvx)
+    return { cls: "bad", title: "No: this is another chip", chip: "Telink TLSR825x", link: PVVX,
+             more: "The clock already runs pvvx's firmware for Telink devices." };
+  if (f.suota === null)
+    return { cls: "bad", title: "Could not check", chip: "unknown",
+             more: "The clock did not answer. Move closer, disconnect and try again. Don't flash it on a guess." };
+  if (!f.suota)
+    return { cls: "bad", title: "No: this is another chip", chip: "not a Dialog DA14585, most likely Telink TLSR825x",
+             link: PVVX, more: "The Dialog update service is missing. The Telink clock has the same name and looks. " +
+             "There is other firmware for it, which needs a wired programmer." };
+  const panel = (/_([A-Z][A-Z0-9])$/.exec(f.hw || "") || [])[1];
+  if (!panel)
+    return { cls: "bad", title: "Right chip, unknown display", chip: "Dialog DA14585",
+             more: "The clock did not name its display type, so the screen may stay off. Don't flash it." };
+  if (panel !== "WF")
+    return { cls: "bad", title: `Right chip, but the ${panel} display is not supported yet`, chip: "Dialog DA14585", panel,
+             more: "Bluetooth would work, but the screen would keep its last picture." };
+  const other = f.fw !== TESTED_FW;
+  return { cls: "ok", title: "Yes, the open firmware fits", chip: "Dialog DA14585", panel,
+           more: (other ? `The install was tested from stock ${TESTED_FW} only, and this clock has ${f.fw || "an unknown version"}. ` : "") +
+                 "Follow docs/install.md, step by step." };
+}
+
+// true / false, or null when the answer is an error other than "no such service"
+async function hasService(uuid) {
+  try { await server.getPrimaryService(uuid); return true; }
+  catch (e) { return e && e.name === "NotFoundError" ? false : null; }
+}
+async function readText(svc, uuid) {
+  try {
+    const s = await server.getPrimaryService(svc);
+    const v = await (await s.getCharacteristic(uuid)).readValue();
+    return new TextDecoder().decode(v).replace(/\0.*$/s, "").trim();
+  } catch { return null; }
+}
+
+async function checkDevice() {
+  const f = { open: !!ch.boot, suota: await hasService(SUOTA_SVC), pvvx: await hasService(PVVX_SVC),
+              hw: await readText(DIS_SVC, CH_HW), fw: await readText(DIS_SVC, CH_FW) };
+  const r = classify(f);
+  $("verdict").textContent = r.title;
+  $("verdict").className = "verdict " + r.cls;
+  $("verdict-more").textContent = r.more;
+  $("verdict-link").classList.toggle("hidden", !r.link);
+  if (r.link) Object.assign($("verdict-link").firstElementChild, { href: r.link.url, textContent: r.link.text });
+  const g = $("check-grid"); g.textContent = "";
+  row(g, "Chip", r.chip);
+  if (!f.open) {
+    row(g, "Display type", r.panel || "unknown");
+    row(g, "Hardware revision", f.hw || "not readable");
+    row(g, "Stock firmware", f.fw || "not readable");
+  }
+  $("sec-check").classList.remove("hidden");
+  log(`check: ${r.title} (update service ${f.suota}, hardware ${f.hw}, firmware ${f.fw})`);
+}
+
+// --- the screen ------------------------------------------------------------------------------
+// The clock does not send its picture. This draws it from the values read over Bluetooth, with the
+// firmware's rules (fw/drivers/eink/eink.c, build_frame() in fw/app/app_main.c) and the panel's
+// segment lines (docs/eink-segment-map.md). Coordinates: docs/images/panel-all-segments.jpg.
+// <screen-model>
+const GLYPH = [0xfc, 0x60, 0xda, 0xf2, 0x66, 0xb6, 0xbe, 0xe0, 0xfe, 0xf6, 0, 0x1c, 0x6e, 0x02];
+const BLANK = 10, GL_L = 11, MINUS = 13;
+const CELL = [                                     // segment lines a..g of each digit cell
+  [112, 99, 88, 106, 125, 126, 114], [109, 97, 77, 83, 84, 98, 82], [110, 95, 74, 43, 78, 96, 80],
+  [111, 93, 63, 44, 73, 94, 81], [57, 54, 47, 45, 46, 53, 51], [120, 118, 119, 6, 123, 122, 121],
+  [108, 104, 105, 7, 117, 115, 116], [89, 90, 101, 8, 103, 102, 100], [70, 66, 65, 68, 75, 76, 72],
+  [52, 49, 48, 55, 58, 59, 50], [37, 36, 11, 10, 9, 38, 25], [34, 33, 14, 13, 12, 35, 22],
+  [28, 26, 18, 17, 16, 32, 23]];
+const LINE = { colon: [91, 79], tempOne: [39, 40], tempDot: 15, humPct: 41, battPct: 86, degF: 29, degC: 19,
+               battOutline: 113, ble: 92, happy: [20, 21, 30, 31], sad: [21, 24, 27] };
+
+// s: { open, h, m (null: time not set), t (0.01 degC) and rh (undefined: no reading), f, batt, low, ble }
+// returns the Set of black segment lines
+function screenLines(s) {
+  const on = new Set(), q = (a, b) => Math.trunc(a / b);
+  const add = l => [].concat(l).forEach(x => on.add(x));
+  const digit = (cell, g) => CELL[cell].forEach((l, i) => { if (GLYPH[g] & (0x80 >> i)) on.add(l); });
+  add(LINE.colon);
+  if (s.h === null) [0, 1, 2, 3].forEach(c => digit(c, MINUS));
+  else [q(s.h, 10), s.h % 10, q(s.m, 10), s.m % 10].forEach((g, c) => digit(c, g));
+  if (s.t !== undefined) {
+    const h = s.open ? Math.min(s.rh, 99) : s.rh;
+    digit(8, q(h, 10) || BLANK); digit(9, h % 10); add(LINE.humPct);
+    // ours rounds to 0.1 degC first, stock cuts the hundredths off
+    let t = s.open ? q(s.t + (s.t < 0 ? -5 : 5), 10) * 10 : s.t;
+    if (s.f) t = q(t * 18, 10) + 3200;
+    if (t < -990) digit(12, GL_L);
+    else {
+      const a = Math.abs(t);
+      if (q(t, 10000) === 1) add(LINE.tempOne);
+      digit(10, t < 0 ? MINUS : q(t % 10000, 1000) || (q(t, 10000) === 1 ? 0 : BLANK));
+      digit(11, q(a % 1000, 100)); digit(12, q(a % 100, 10));
+      add(LINE.tempDot); add(s.f ? LINE.degF : LINE.degC);
+    }
+    add(s.t >= 1900 && s.t < 2710 && s.rh >= 20 && s.rh < 86 ? LINE.happy : LINE.sad);
+  }
+  if (s.low) add(LINE.battOutline);
+  if (s.ble) add(LINE.ble);
+  if (s.pct && s.batt !== undefined) {             // only our firmware built with BATT_PCT=1
+    const p = Math.min(s.batt, 100), d = [q(p, 100), q(p, 10) % 10, p % 10];
+    digit(5, d[0] || BLANK); digit(6, d[0] || d[1] ? d[1] : BLANK); digit(7, d[2]); add(LINE.battPct);
+  }
+  return on;
+}
+// </screen-model>
+
+const SVG = "http://www.w3.org/2000/svg";
+(function buildPanel() {
+  const root = $("panel");
+  const put = (tag, line, attrs, text) => {
+    const e = document.createElementNS(SVG, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    e.setAttribute("class", "seg" + (attrs.class ? " " + attrs.class : ""));
+    e.dataset.line = line;
+    if (text) e.textContent = text;
+    root.append(e);
+  };
+  const poly = (line, pts) => put("path", line, { d: "M" + pts.map(p => p.map(v => +v.toFixed(1)).join(" ")).join("L") + "Z" });
+  // one seven-segment digit: mitred corners, pointed middle bar, g = half the gap between segments
+  function digit(lines, x, y, w, h, t, g) {
+    const r = x + w, b = y + h, m = y + h / 2, k = t * 0.18, c = t / 2;
+    const [A, B, C, D, E, F, G] = lines;
+    const X = v => 2 * x + w - v, Y = v => 2 * y + h - v;            // mirror left-right, top-bottom
+    const bar = [[x + k + g, y], [r - k - g, y], [r - k / 2 - g, y + k / 2], [r - t - g, y + t], [x + t + g, y + t], [x + k / 2 + g, y + k / 2]];
+    const side = [[r - k / 2, y + k / 2 + g], [r, y + k + g], [r, m - c - g], [r - c * 0.3, m - c * 0.55 - g], [r - c, m - g], [r - t, m - c - g], [r - t, y + t + g]];
+    poly(A, bar); poly(D, bar.map(p => [p[0], Y(p[1])]));
+    poly(B, side); poly(C, side.map(p => [p[0], Y(p[1])]));
+    poly(F, side.map(p => [X(p[0]), p[1]])); poly(E, side.map(p => [X(p[0]), Y(p[1])]));
+    poly(G, [[x + c + g, m], [x + t + g, m - c], [r - t - g, m - c], [r - c - g, m], [r - t - g, m + c], [x + t + g, m + c]]);
+  }
+  [[116, 33], [408, 33], [801, 32], [1106, 32]].forEach(([x, y], i) => digit(CELL[i], x, y, i > 1 ? 218 : 209, i > 1 ? 371 : 365, 33, 1.5));
+  digit(CELL[4], 1363, 336, 44, 69, 8, 1);
+  [155, 213, 272].forEach((x, i) => digit(CELL[5 + i], x, 440, 49, 86, 9, 1));
+  [508, 568].forEach((x, i) => digit(CELL[8 + i], x, 442, 51, 85, 9, 1));
+  [826, 886, 966].forEach((x, i) => digit(CELL[10 + i], x, 445, 51, 88, 9, 1));
+  const rect = (l, x, y, w, h, rx) => put("rect", l, { x, y, width: w, height: h, rx });
+  const line = (l, d, w) => put("path", l, { d, class: "line", ...(w ? { style: `stroke-width:${w}` } : {}) });
+  const text = (l, x, y, size, s) => put("text", l, { x, y, "font-size": size }, s);
+  [[91, 157], [79, 273], [42, 388]].forEach(([l, y]) => rect(l, 698, y - 11, 23, 23, 6));      // colon dots
+  rect(124, 137, 442, 9, 38, 2); rect(5, 137, 485, 9, 39, 2);                                  // "1" of 1888
+  rect(40, 808, 447, 9, 38, 2); rect(39, 808, 489, 9, 42, 2);                                  // "1" of the temperature
+  rect(15, 948, 524, 9, 9, 2); rect(56, 1346, 335, 8, 8, 2);                                   // decimal point, small dot
+  put("path", 113, { d: "M1373 30h22v7h6a4 4 0 0 1 4 4v51a4 4 0 0 1-4 4h-35a4 4 0 0 1-4-4v-51a4 4 0 0 1 4-4h7zM1367 42v49h33v-49z", "fill-rule": "evenodd" });
+  rect(107, 1372, 47, 23, 39, 1);                                                              // battery: outline, fill
+  line(92, "M1371 142v-8a16 16 0 0 1 32 0v8M1371 156v6a16 16 0 0 0 32 0v-6M1387 137v24", 6);   // link
+  line(61, "M1400 287l-17 37", 5); rect(61, 1363, 284, 8, 8, 2); rect(61, 1399, 318, 8, 8, 2); // small %
+  text(86, 329, 494, 30, "%"); text(85, 357, 494, 30, "TDS"); text(87, 328, 526, 30, "PM2.5");
+  text(41, 626, 529, 31, "%"); text(29, 1024, 473, 32, "°F"); text(19, 1024, 533, 32, "°C");
+  line(21, "M1119 451q-22 40 0 80M1312 451q22 40 0 80");                                       // face: ( )
+  line(30, "M1156 476l15-15M1261 461l17 15"); line(31, "M1175 461l14 15M1242 476l15-15");      // eyes: / \ and \ /
+  line(27, "M1154 487h36M1243 487h36"); line(24, "M1199 512l18-16 18 16"); line(20, "M1191 523h52"); // - -, nose, mouth
+})();
+
+function drawScreen() {
+  const open = !!ch.boot, driven = !open || view.display <= 1;
+  $("sec-screen").classList.toggle("hidden", devUtc === null);
+  $("panel").classList.toggle("hidden", !driven);
+  $("panel-note").textContent = !driven ? "This firmware does not drive the display: the screen keeps its last picture." :
+    "Drawn from the values read over Bluetooth; the clock does not send its picture. The screen itself changes " +
+    "once a minute" + (view.pct ? ", and its battery figure is averaged, so it can differ by a few percent." : ".");
+  if (!driven || devUtc === null) return;
+  const local = devUtc + Math.floor((Date.now() - devUtcAt) / 1000) + devTz * 3600;
+  const set = view.rtc !== 0xFF && devUtc > 1577836800;                                        // 2020: earlier = never set
+  // the link icon appears with the first minute update after the connection
+  const atConnect = devUtc - Math.floor((devUtcAt - connectedAt) / 1000);
+  const ble = Math.floor((local - devTz * 3600) / 60) > Math.floor(atConnect / 60);
+  const on = screenLines({ open, pct: view.pct, h: set ? Math.floor(local / 3600) % 24 : null, m: Math.floor(local / 60) % 60,
+    t: view.t, rh: view.rh, f: view.f, batt: view.batt, ble,
+    low: view.mv ? view.mv <= 2570 : view.batt !== undefined && view.batt <= 14 });
+  for (const e of $("panel").children) e.classList.toggle("on", on.has(+e.dataset.line));
+}
+
+// --- reading ---------------------------------------------------------------------------------
+async function refreshAll() {
+  await readTime();
+  if (ch.trh) { try { showTRH(await ch.trh.readValue()); } catch { /* stock: notify only */ } }
+  if (ch.batt) { try { view.batt = (await ch.batt.readValue()).getUint8(0); $("batt").textContent = `${view.batt} %`; }
+                 catch (e) { log(`battery: ${attErr(e)}`); } }
+  if (ch.units) await readUnits();
+  if (ch.boot || ch.diag) await readFw();
+}
+
+async function readTime() {
+  if (!ch.time) return;
+  try {
+    // the open firmware refreshes the value 1 s after a connection; before that it is the old one
+    if (ch.boot) await new Promise(r => setTimeout(r, Math.max(0, connectedAt + 1300 - Date.now())));
+    const v = await ch.time.readValue();
+    devUtc = v.getUint32(0, true);
+    devUtcAt = Date.now();
+    devTz = v.byteLength >= 5 ? v.getInt8(4) : 0;
+    $("dev-tz").textContent = fmtTz(devTz);
+    const drift = devUtc - Math.round(Date.now() / 1000);
+    const d = $("drift");
+    d.textContent = drift === 0 ? "in sync (±1 s)" :
+      `clock is ${Math.abs(drift)} s ${drift > 0 ? "ahead" : "behind"}`;
+    d.className = "num " + (Math.abs(drift) <= 2 ? "ok" : "bad");
+  } catch (e) { log(`time read: ${attErr(e)}`, "err"); }
+}
+
+function showTRH(v) {
+  if (!v || v.byteLength < 3) return;
+  view.t = v.getInt16(0, true); view.rh = v.getUint8(2);
+  $("temp").textContent = `${(v.getInt16(0, true) / 100).toFixed(2)} °C`;
+  $("rh").textContent = `${v.getUint8(2)} %`;
+}
+
+async function readUnits() {
+  try {
+    const u = (await ch.units.readValue()).getUint8(0);
+    view.f = u === 0x01;
+    $("units").textContent = u === 0x01 ? "°F" : "°C";
+  } catch (e) { log(`units: ${attErr(e)}`); }
+}
+
+function tick() {
+  $("pc-time").textContent = fmtClock(Math.floor(Date.now() / 1000), pcTzHours) +
+    `  (${fmtTz(pcTzHours)})`;
+  if (devUtc !== null)
+    $("dev-time").textContent = fmtClock(devUtc + Math.floor((Date.now() - devUtcAt) / 1000), devTz);
+  drawScreen();
+}
+
+// --- writing ---------------------------------------------------------------------------------
+$("sync").onclick = async () => {
+  const tz = parseInt($("tz").value, 10);
+  try {
+    // write at the start of a second so the clock lands as close as possible
+    await new Promise(r => setTimeout(r, 1000 - (Date.now() % 1000)));
+    const now = Math.floor(Date.now() / 1000);
+    const b = new DataView(new ArrayBuffer(5));
+    b.setUint32(0, now, true);
+    b.setInt8(4, tz);
+    await ch.time.writeValueWithResponse(b.buffer);
+    log(`time set: ${new Date(now * 1000).toISOString()} UTC, ${fmtTz(tz)}`);
+    await new Promise(r => setTimeout(r, 1200));
+    await readTime();
+  } catch (e) { log(`time write failed: ${attErr(e)}`, "err"); }
+};
+
+async function setUnits(val) {
+  try {
+    await ch.units.writeValueWithResponse(new Uint8Array([val]));
+    log(`units set: ${val === 1 ? "°F" : "°C"}`);
+    await readUnits();
+  } catch (e) { log(`units write failed: ${attErr(e)}`, "err"); }
+}
+$("set-c").onclick = () => setUnits(0xFF);
+$("set-f").onclick = () => setUnits(0x01);
+
+// --- open firmware status --------------------------------------------------------------------
+const RESET = ["unknown", "power-on", "watchdog / fault", "software"];
+const DISPLAY = ["not started yet", "WF panel driven", "other panel (not driven)",
+                 "hardware record unreadable", "none (MINIMAL)"];
+const RECOVERY = ["normal", "recovery window", "held", "debounce", "safe mode"];
+const NOT_ACTIVE = ["", "no flash layout", "own bank unknown", "other bank not bootable",
+                    "counters full", "counters unknown", "SUOTA started", "rolled back"];
+
+function row(grid, k, v, cls) {
+  const a = document.createElement("div"); a.textContent = k;
+  const b = document.createElement("div"); b.textContent = v; if (cls) b.className = cls;
+  grid.append(a, b);
+}
+
+async function readFw() {
+  const g = $("fw-grid"); g.textContent = "";
+  try {
+    const bs = await readDV(ch.boot);
+    if (bs && bs.byteLength >= 22) {
+      const u8 = i => bs.getUint8(i);
+      const ver = new TextDecoder().decode(new Uint8Array(bs.buffer, bs.byteOffset + 5, 16))
+        .replace(/\0.*$/s, "").trim();
+      row(g, "Running bank", u8(1) ? `${u8(1)} (image id ${u8(2)})` : "unknown");
+      row(g, "Other bank", u8(3) ? `valid, version “${ver}”, image id ${u8(4)}` : "no valid image",
+          u8(3) ? "" : "bad");
+      const fl = u8(21);
+      row(g, "Rollback gesture", fl & 1 ? "armed (3 quick power cycles)" : "not armed");
+      row(g, "This image survived", fl & 2 ? "yes" : "not yet", fl & 2 ? "ok" : "");
+      if (bs.byteLength >= 34) {
+        const gf = u8(30), why = u8(31);
+        row(g, "Boot guard", why === 0 ? "active" : `inactive: ${NOT_ACTIVE[why] || why}`,
+            why === 0 ? "ok" : "bad");
+        row(g, "Other bank CRC", gf & 0x40 ? "verified" : gf & 0x80 ? "FAILED" : "not checked yet",
+            gf & 0x40 ? "ok" : gf & 0x80 ? "bad" : "muted");
+      }
+    }
+    const dg = await readDV(ch.diag);
+    if (dg && dg.byteLength >= 12) {
+      const u8 = i => dg.getUint8(i);
+      const mv = dg.getUint16(10, true);
+      view.mv = mv; view.rtc = u8(8); view.display = dg.byteLength >= 24 ? u8(21) : 0;
+      view.pct = dg.byteLength >= 24 && !!(u8(22) & 0x80);
+      row(g, "Battery voltage", mv ? `${mv} mV` : "–");
+      row(g, "Last reset", RESET[u8(9)] || u8(9));
+      if (dg.byteLength >= 24) {
+        row(g, "Display", DISPLAY[u8(21)] || u8(21));
+        const bf = u8(22);
+        row(g, "Image", (bf & 1 ? "MINIMAL (recovery)" : "FULL") +
+            (bf & 0x40 ? ", e-ink test" : "") + (bf & 0x20 ? ", recovery test" : "") +
+            (bf & 0x08 ? ", UART log" : "") + (bf & 0x80 ? ", battery % on screen" : ""));
+        const fr = dg.getUint16(12, true);
+        row(g, "Flash firewall refusals", String(fr), fr ? "bad" : "");
+      }
+      if (dg.byteLength >= 28)
+        row(g, "Recovery mode", `${RECOVERY[u8(24)] || u8(24)}, crash counter ${u8(25)}`);
+      if (dg.byteLength >= 34 && !(u8(22) & 1)) {   // e-ink refresh waits since boot (not MINIMAL)
+        const na = dg.getUint16(32, true);
+        row(g, "E-ink waits ended by BUSY", String(dg.getUint16(28, true)));
+        row(g, "E-ink waits ended by timer", String(dg.getUint16(30, true)) +
+            " (BUSY late or stuck low)");
+        row(g, "E-ink waits not armed", `${na} (BUSY high at DRF)`, na ? "bad" : "");
+      }
+      if (u8(8) === 0xFF) row(g, "RTC", "did not answer at boot", "bad");
+      else if (u8(8) === 1) row(g, "RTC", "had lost power at boot (time was unset)");
+    }
+  } catch (e) { log(`firmware status: ${attErr(e)}`, "err"); }
+}
+$("refresh-fw").onclick = readFw;
+
+async function control(cmd) {
+  try {
+    await ch.ctrl.writeValueWithResponse(new TextEncoder().encode(cmd));
+    log(`${cmd}: accepted`);
+  } catch (e) {
+    // the reset often drops the link before the write response arrives
+    log(`${cmd}: ${attErr(e)} (a reset can drop the link before the reply)`);
+  }
+}
+$("reboot").onclick = async () => {
+  if (!ch.ctrl) return;
+  if (confirm("Reboot the clock?")) await control("REBOOT");
+};
+$("rollback").onclick = async () => {
+  if (!ch.ctrl) return;
+  if (confirm("Roll back to the firmware in the other bank (usually stock)?\n\n" +
+              "The clock restarts into that firmware. To come back to the open firmware you " +
+              "have to upload it again.")) await control("ROLLBACK");
+};
+</script>
+</body>
+</html>

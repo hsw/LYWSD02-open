@@ -1,0 +1,21 @@
+# Uninitialised retained data (reset-cause mark, crash counter) goes directly BELOW the
+# stack instead of to the start of the retained RAM. That start (0x07FD4xxx) lies inside
+# the RAM the secondary bootloader runs from (0x07FD4000-0x07FD7FFF) and is overwritten on
+# every reset; nothing touches the RAM between the end of the image and 0x07FD4000.
+# The startup zero table begins at __ret_data_start__, so that symbol moves to the
+# zero-initialised section. tools/check_ram_layout.py checks the result.
+target: sdk/common_project_files/ldscripts/ldscript_common.lds.S
+sha256: f0c92a1b86509bd3b1c05e1f454db29b63af2a4d9f7006791c056ba38a570852
+@replace 263 266
+    /* [fw] below the stack: see sdk-edits/03 */
+    RET_DATA_UNINIT (__StackLimit - CFG_RET_DATA_UNINIT_SIZE) (NOLOAD) :
+@delete 269
+@replace 276
+    } > LR_IROM3
+@insert 279
+    ASSERT(ADDR(RET_DATA_UNINIT) >= __HeapLimit, "RET_DATA_UNINIT overlaps the heap")
+@replace 280 281
+    /* [fw] the explicit address keeps the word alignment (the linker would use 8 bytes) */
+    RET_DATA RET_MEM_BASE_ADDR (NOLOAD) :
+    {
+        __ret_data_start__ = .;

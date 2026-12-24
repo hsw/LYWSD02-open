@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Full pre-flash verification, run in parallel with GNU parallel.
+#
+#   tools/verify.sh [--fuzz-seconds N] [--jobs N] [--no-qa] [--no-cbmc] [--no-emu]
+#
+# Phase 1 builds MINIMAL, FULL and RECOVERY_TEST images into a fresh fw/out-verify-<ts>/
+# (Docker, make -j), plus FULL with UART_LOG=1 (the debug variant, so the log path keeps
+# building without warnings and booting in the emulator). Phase 2 runs every check against exactly those files: host tests,
+# GATT checks, driver tests, tools/ble pytest, the uploader dry run, every emulator suite,
+# fw/qa (static analysis, sanitizers, fuzzing) and CBMC. The emulator suites run in the
+# bench's default ROM mode: Python stand-ins for the mask ROM, or the real ROM when dumps/
+# holds your own dump of it (tools/emu/README.md); then they run once more with
+# LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_eink_diff needs the stock
+# image (STOCK_IMG). Checks whose private input is missing are listed as skipped.
+#
+# The SDK: sdk/dialog-6.0.12, or SDK_ROOT=<path>.
+# Phase 3 compares fw/qa findings
+# with the baseline and prints a timing table and the image md5s.
+#
+# Output stays readable: parallel --group prints each job's output in one piece when the
+# job ends; full logs are in <out>/logs/. Exit status 0 only if every job passed.
+set -uo pipefail
+
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+IMG=lywsd02-build
+export SDK_ROOT=${SDK_ROOT:-$REPO/sdk/dialog-6.0.12}
+export STOCK_IMG=${STOCK_IMG:-$REPO/stock/chameleon_plus_wf.img}
+ROM_DUMP=$REPO/dumps/rom_00000000_00020000.bin
+[ -n "${LYWSD02_ROM:-}" ] && ROM_DUMP=$LYWSD02_ROM
+RUN=(docker run --rm -v "$REPO":/work -v "$SDK_ROOT":/work/sdk/dialog-6.0.12:ro $IMG)
+md5of() { if command -v md5 >/dev/null; then md5 -q "$1"; else md5sum "$1" | cut -d' ' -f1; fi; }
+sizeof() { wc -c <"$1" | tr -d ' '; }
+
+# ------------------------------------------------------------------------- single job
+run_job() {
+    local name=$1 log="$VERIFY_OUT/logs/${1//:/_}.log" rc=0 msg=""
+    local rel=${VERIFY_OUT#"$REPO"/}
+    cd "$REPO" || return 1
+    case $name in
+    build:*)
+        local v=${name#build:} args="" base=lywsd02-open
+        case $v in
+        min) args="MINIMAL=1"; base=lywsd02-rec ;;
+        rt) args="RECOVERY_TEST=1" ;;
+        log) args="UART_LOG=1 BATT_PCT=1" ;;
+        esac
+        "${RUN[@]}" \
+            make -j6 -C /work/fw $args OUT_DIR=/work/$rel/$v >"$log" 2>&1 || rc=$?
+        local w p
+        w=$(grep -c "warning:" "$log"); p=$(grep -c "^  EDIT " "$log")
+        grep -q "^flash wrap check: OK" "$log" || rc=${rc/#0/1}
+        grep -q "^ram layout check: OK" "$log" || rc=${rc/#0/1}
+        [ "$w" = 0 ] && [ "$p" = 4 ] || rc=${rc/#0/1}
+        local f="$VERIFY_OUT/$v/$base.img"
+        if [ -f "$f" ]; then
+            msg="$(sizeof "$f") B, md5 $(md5of "$f"), warnings $w, SDK edits $p"
+        else
+            msg="no image (see log)"; rc=${rc/#0/1}
+        fi ;;
+    host-test)
+        "${RUN[@]}" make -C /work/fw/app/test test >"$log" 2>&1 || rc=$?
+        msg=$(grep -E "checks, [0-9]+ failures" "$log" | tail -1)
+        grep -q " 0 failures" <<<"$msg" || rc=${rc/#0/1} ;;
+    gatt)
+        "${RUN[@]}" \
+            make -C /work/fw/app/test gatt OUT=/work/$rel/full >"$log" 2>&1 || rc=$?
+        msg=$(grep -E "GATT database check" "$log" | tail -1) ;;
+    gatt-min)
+        "${RUN[@]}" \
+            make -C /work/fw/app/test gatt-min OUT_MIN=/work/$rel/min >"$log" 2>&1 || rc=$?
+        msg=$(grep -E "GATT database check" "$log" | tail -1) ;;
+    drv-test)
+        "${RUN[@]}" make -C /work/fw/tests >"$log" 2>&1 || rc=$?
+        msg=$(grep -E "PASSED|FAILED" "$log" | tail -1)
+        grep -q "PASSED" <<<"$msg" || rc=${rc/#0/1} ;;
+    pytest)
+        (cd tools/ble && uv run --quiet --with bleak --with pytest python -I -m pytest -q \
+            -p no:cacheprovider) >"$log" 2>&1 || rc=$?
+        msg=$(tail -1 "$log") ;;
+    dry-run)
+        (cd tools/ble && uv run --quiet --with bleak python -I suota_upload.py upload \
+            --image "$VERIFY_OUT/min/lywsd02-rec.img" --dry-run) >"$log" 2>&1 || rc=$?
+        grep -q "^Dry run complete" "$log" || rc=${rc/#0/1}
+        msg=$(grep -E "^(Transfer|Bank note: size)" "$log" | tr '\n' ' ') ;;
+    emu:*)
+        local v t lay rom base=lywsd02-open
+        IFS=: read -r _ v t lay rom <<<"$name"
+        [ "$v" = min ] && base=lywsd02-rec
+        LYWSD02_ROM="${rom:-${LYWSD02_ROM:-}}" LYWSD02_EMU_LAYOUT="${lay:-sdk}" \
+            LYWSD02_ELF="$VERIFY_OUT/$v/$base.elf" uv run --quiet --script \
+            "tools/emu/test_$t.py" >"$log" 2>&1 || rc=$?
+        if grep -qE "FINDING|Traceback" "$log"; then rc=${rc/#0/1}; fi
+        if [ "$t" = eink_diff ]; then
+            msg="$(grep -c 'identical: True' "$log") identical, $(grep -c 'identical: False' "$log") differ"
+            grep -q "identical: False" "$log" && rc=${rc/#0/1}
+        else
+            msg=$(grep -E "^ *[0-9]+/[0-9]+ checks passed" "$log" | tail -1 | tr -s ' ')
+            grep -qE "^ *([0-9]+)/\1 checks passed" "$log" || rc=${rc/#0/1}
+        fi
+        msg="$msg [$(grep -m1 -oE "ROM mode: [a-z]+" "$log")]" ;;
+    qa)
+        make -C fw/qa all FUZZ_SECONDS="$VERIFY_FUZZ" >"$log" 2>&1 || rc=$?
+        msg="static analysis, sanitizers, fuzz ${VERIFY_FUZZ} s/target (judged by the baseline step)" ;;
+    cbmc)
+        make -C fw/qa docker-cbmc >"$log" 2>&1 || rc=$?
+        msg="$(grep -c 'VERIFICATION SUCCESSFUL' "$log") verified, $(grep -c 'VERIFICATION FAILED' "$log") failed (judged by the baseline step)" ;;
+    baseline)
+        make -C fw/qa check >"$log" 2>&1 || rc=$?
+        msg=$(grep -E "^baseline:" "$log" | tail -1)
+        grep -q " 0 new" <<<"$msg" || rc=${rc/#0/1} ;;
+    *) echo "unknown job $name"; return 2 ;;
+    esac
+    if [ "$rc" = 0 ]; then printf 'PASS  %-24s %s\n' "$name" "$msg"
+    else printf 'FAIL  %-24s %s  (log: %s)\n' "$name" "$msg" "${log#"$REPO"/}"; fi
+    return "$rc"
+}
+
+if [ "${1:-}" = job ]; then run_job "$2"; exit $?; fi
+
+# ---------------------------------------------------------------------------- driver
+FUZZ=20 JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc) QA=1 CBMC=1 EMU=1
+while [ $# -gt 0 ]; do
+    case $1 in
+    --fuzz-seconds) FUZZ=$2; shift ;;
+    --jobs) JOBS=$2; shift ;;
+    --no-qa) QA=0 ;;
+    --no-cbmc) CBMC=0 ;;
+    --no-emu) EMU=0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+[ -d "$SDK_ROOT/sdk" ] || { echo "no Dialog SDK at $SDK_ROOT (see README.md)" >&2; exit 2; }
+command -v parallel >/dev/null || { echo "GNU parallel missing: brew install parallel" >&2; exit 2; }
+
+export VERIFY_OUT="$REPO/fw/out-verify-$(date +%Y%m%d-%H%M%S)" VERIFY_FUZZ=$FUZZ
+mkdir -p "$VERIFY_OUT/logs"
+P=(parallel --will-cite --group --halt never -j "$JOBS")
+T0=$SECONDS fail=0
+
+echo "== phase 1: build  ->  ${VERIFY_OUT#"$REPO"/}"
+"${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: build:min build:full build:rt build:log || fail=1
+if [ $fail != 0 ]; then echo "build failed, stopping"; exit 1; fi
+
+jobs=(host-test gatt gatt-min drv-test pytest dry-run)
+if [ $EMU = 1 ]; then
+    for v in full rt min; do
+        for t in recovery boot_guard suota_fw; do
+            for lay in sdk xiaomi; do jobs+=("emu:$v:$t:$lay"); done
+            [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:$t:sdk:off")
+        done
+        [ $v != min ] && jobs+=("emu:$v:eink_busy" "emu:$v:meas")
+        [ $v != min ] && [ -f "$STOCK_IMG" ] && jobs+=("emu:$v:eink_diff" "emu:$v:eink_diff:sdk:off")
+        [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom")
+    done
+    jobs+=("emu:log:recovery:sdk" "emu:log:boot_guard:sdk")   # the UART_LOG=1 debug build
+fi
+[ $QA = 1 ] && jobs+=(qa)
+[ $CBMC = 1 ] && jobs+=(cbmc)
+
+[ -f "$ROM_DUMP" ] || echo "skipped: test_rom and the native-ROM runs (no ROM dump, $ROM_DUMP)"
+[ -f "$STOCK_IMG" ] || echo "skipped: test_eink_diff and the stock font check (no stock image, $STOCK_IMG)"
+echo "== phase 2: ${#jobs[@]} checks, up to $JOBS at a time"
+"${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-check" "$SELF" job ::: "${jobs[@]}" || fail=1
+
+if [ $QA = 1 ] || [ $CBMC = 1 ]; then
+    echo "== phase 3: fw/qa baseline"
+    "$SELF" job baseline || fail=1
+fi
+
+echo "== timings (s)"
+for j in "$VERIFY_OUT"/logs/joblog-*; do tail -n +2 "$j"; done \
+    | awk -F'\t' '{printf "%7.1f  %s\n", $4, $NF}' | sed "s#$SELF job ##" | sort -rn | head -25
+echo "== images"
+for f in "$VERIFY_OUT"/{min,full,rt,log}/*.img; do
+    [ -f "$f" ] && printf '%-40s %6s B  md5 %s\n' "${f#"$REPO"/}" "$(sizeof "$f")" "$(md5of "$f")"
+done
+echo "== total $((SECONDS - T0)) s: $([ $fail = 0 ] && echo ALL PASSED || echo FAILURES, see above)"
+exit $fail

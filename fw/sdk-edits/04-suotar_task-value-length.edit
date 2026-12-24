@@ -1,0 +1,21 @@
+# The SUOTA task reads 4 (MEM_DEV, GPIO_MAP) or 2 (PATCH_LEN) value bytes, however many the
+# peer wrote. Refuse a write of any other length, or with an offset.
+target: sdk/ble_stack/profiles/suota/suotar/src/suotar_task.c
+sha256: 9ac2f9d0b2a8a6c0f8e2c2a94ea8a6e85b7d2c91222a9e5c330e62d77e39e31d
+@insert 161
+        // [fw] short or offset write: the value bytes read below would be stale
+        if ((att_idx == SUOTA_IDX_PATCH_MEM_DEV_VAL) && ((param->length != sizeof(uint32_t)) || (param->offset != 0)))
+        {
+            cfm->status = ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;
+        }
+        else
+@insert 185
+        else if ((att_idx == SUOTA_IDX_GPIO_MAP_VAL) && ((param->length != sizeof(uint32_t)) || (param->offset != 0)))
+        {
+            cfm->status = ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;    // [fw]
+        }
+@insert 230
+        else if ((att_idx == SUOTA_IDX_PATCH_LEN_VAL) && ((param->length != sizeof(uint16_t)) || (param->offset != 0)))
+        {
+            cfm->status = ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;    // [fw]
+        }

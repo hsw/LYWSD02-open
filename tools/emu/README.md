@@ -1,0 +1,391 @@
+# tools/emu — Unicorn test bench for the DA14585 firmware
+
+Host-side emulation of firmware code in [Unicorn](https://www.unicorn-engine.org/) 2.1.4
+(QEMU-based CPU emulator, Cortex-M0, Thumb). It needs no device and no SWD. Every
+script declares its dependencies in a PEP 723 header (`unicorn==2.1.4`, `pyelftools`)
+and runs with `uv run --script`.
+
+What you need: the Dialog SDK (`sdk/dialog-6.0.12`, or `SDK_ROOT=<path>`) for the ROM symbol
+table, and a firmware build. Three more inputs are private to you, optional, and git-ignored:
+
+| Input | Default path | Without it |
+|---|---|---|
+| dump of the mask ROM of your own chip | `dumps/rom_00000000_00020000.bin` (`LYWSD02_ROM`) | the suites run with Python stand-ins for the ROM; `test_rom.py` is skipped |
+| stock firmware image 1.1.2_0097 | `stock/chameleon_plus_wf.img` (`STOCK_IMG`) | the other bank holds a stand-in image with a valid header; `test_eink_diff.py` is skipped |
+| flash dump of your own clock | `dumps/flash_00000000_00040000.bin` (`LYWSD02_DUMP`) | the "real dump" scenarios print `SKIP` |
+
+```sh
+# from the repo root; build the firmware first if fw/out is missing:
+#   docker run --rm -v "$PWD":/work lywsd02-build make -C /work/fw
+uv run --script tools/emu/flashmodel.py          # flash model self-test
+uv run --script tools/emu/test_boot_guard.py     # boot guard + fault injection     (-v: boot logs + flash ops)
+uv run --script tools/emu/test_suota_fw.py       # real SDK SUOTA receiver vs flash firewall, DUMP
+uv run --script tools/emu/test_recovery.py       # recovery window, HOLD, survived timing, crash loop -> safe mode
+
+uv run --script tools/emu/test_eink_diff.py      # e-ink bus: stock vs our driver  (-v: full decoded traces)
+uv run --script tools/emu/test_eink_busy.py      # refresh waits end on BUSY (wake-up controller model), fallback, DIAG counters
+uv run --script tools/emu/test_meas.py           # SHTC3 read in the e-ink job's step 1 (no busy wait), timer path
+LYWSD02_ELF=fw/out-einktest/lywsd02-open.elf uv run --script tools/emu/test_eink_job.py   # EINK_TEST jobs (make EINK_TEST=1)
+uv run --script tools/emu/test_rom.py            # native mask ROM: load, guard, kernel timer on the real path
+uv run --script tools/emu/bootloader_model.py <flash.bin>   # which bank would boot
+```
+
+### ROM mode
+
+`LYWSD02_ROM=<path>|off` selects how the mask ROM is handled. Unset: the dump
+`dumps/rom_00000000_00020000.bin` when it exists (git-ignored, never committed),
+else off. Each test prints one line naming the mode, e.g.
+`emu: ROM mode: native (…/rom_00000000_00020000.bin, md5 …, 6 SWD words ok; …)` or
+`emu: ROM mode: off (…)`.
+
+- **native**: the 128 KB dump is mapped read-only + exec at `0x07F00000`. Before use,
+  six of its words are checked by their hash; on a mismatch the dump is refused and the bench falls back to off mode,
+  with a message.
+- **off**: the bench behaves as before ROM support: every ROM fetch is trapped and a few
+  helpers are faked in Python (see below).
+
+All suites pass in both modes on FULL and MINIMAL. Their ROM use is limited to the
+compiler helpers (`memcmp`, `__aeabi_uidiv`, `__aeabi_idiv`, `__ARM_common_switch8`,
+`__aeabi_memset`), which run natively in ROM mode. `test_rom.py` is the suite that runs
+the BLE stack. `tools/verify.sh` runs every suite in the default mode and again with
+`LYWSD02_ROM=off`.
+
+`LYWSD02_ROM_TRACE=1` (stderr) or `=<file>` logs every entry into a ROM function: native
+entries (`entry`), jump-table dispatches (`jt`), stubs (`stub`), and off-mode traps
+(`trap`), with r0-r3 and the caller.
+
+To test another build, point the tests at it:
+`LYWSD02_ELF=/path/lywsd02-open.elf` (and optionally `LYWSD02_IMG`; by default the `.img`
+next to the ELF). Each test prints the path and md5 of the ELF and image it tested.
+`test_boot_guard.py`, `test_suota_fw.py` and `test_recovery.py` run against both builds;
+run them twice:
+
+```sh
+LYWSD02_ELF=fw/out/lywsd02-open.elf    uv run --script tools/emu/test_boot_guard.py   # FULL
+LYWSD02_ELF=fw/out-min/lywsd02-rec.elf uv run --script tools/emu/test_boot_guard.py   # MINIMAL
+LYWSD02_ELF=fw/out/lywsd02-open.elf    uv run --script tools/emu/test_suota_fw.py
+LYWSD02_ELF=fw/out-min/lywsd02-rec.elf uv run --script tools/emu/test_suota_fw.py     # + DUMP
+LYWSD02_ELF=fw/out/lywsd02-open.elf    uv run --script tools/emu/test_recovery.py
+LYWSD02_ELF=fw/out-min/lywsd02-rec.elf uv run --script tools/emu/test_recovery.py     # counter only
+```
+
+`test_eink_diff.py` needs the FULL build (the MINIMAL build has no display code).
+
+The tests exit with status 0 only if every check passes.
+
+## Files
+
+| File | What |
+|---|---|
+| `emu_core.py` | Unicorn harness: memory map, ROM trap (off) or native ROM with BKPT stubs (ROM mode), `call()`, `probe()`, MMIO (GPIO model, register file), polling/budget guard, printf capture, ELF/DWARF symbol lookup |
+| `rommodel.py` | ROM mode: dump selection and verification, ROM symbols, trampoline decoding, patch hooks, stub tables with reasons, BLE core and patch unit register models (`uv run --script tools/emu/rommodel.py` lists trampolines and hooks) |
+| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the fake clock) and the SHTC3 sensor (`0x70`, measurement with CRC), for your own experiments |
+| `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
+| `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
+| `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop` |
+| `fwstatus.py` | decoders for BOOT_STATUS (format 1/2) and DIAG (format 1/2/3/4) |
+| `test_boot_guard.py` | boot-guard scenarios over persistent flash, fault injection, survived gating |
+| `test_suota_fw.py` | the real SDK SUOTA receiver against the flash firewall and the SUOTA layer; DUMP handlers |
+| `test_eink_diff.py` | differential e-ink bus test |
+| `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
+| `test_rom.py` | ROM mode: dump checks, trampolines, patch unit, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
+| `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins) |
+
+## What is emulated, modelled, stubbed
+
+| Part | How |
+|---|---|
+| CPU, SysRAM `0x07FC0000–0x07FD7FFF` | Unicorn. Code is loaded as the bootloader would load it: the bank payload for our firmware, `img[64:]` for stock |
+| Mask ROM `0x07F00000–0x07FBFFFF`, off mode | **not available.** A code hook traps every fetch in this range and looks up the name in the SDK `da14585_symbols.lds`. Emulated in Python: `__aeabi_(u)idiv(mod)`, `memcpy`/`memset`/`memclr`/`memcmp`, `__aeabi_uread4/uwrite4/llsl/lmul`, and Keil's `__ARM_common_switch8` (the stock jump tables). `platform_reset` acts as a reset. Every other ROM call is logged and returns 0. The window is filled with `BKPT` so that an untrapped fetch cannot run silently |
+| Mask ROM, ROM mode | the verified dump runs natively at `0x07F00000–0x07F1FFFF` (`0x07F20000–0x07FBFFFF`, the OTP window and the return magic stay trapped as in off mode). See "ROM mode in detail" |
+| SysRAM at address 0 | opt-in `Emu.map_remap0()`: SysRAM is shown at `0x00000000` as well (the chip remaps address 0 to SysRAM after boot), so a NULL-pointer access lands in `0x07FC0000 + addr`; writes through it are recorded in `Emu.remap0_writes`. Without it address 0 is unmapped and such an access stops the run |
+| Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write stops the run as a reset. **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value |
+| SPI flash | `SpiNorFlash` (every transaction's opcode is also kept in `opcodes`): `9F`, `90`, `05`, `06`/`04`, `01` (logged), `02` page program (AND semantics, wraps within the 256-byte page), `20/52/D8/60/C7` erase, `03`/`0B` read, `B9` deep power-down, `AB` release (+ RES ID). In deep power-down every command except `AB` is ignored and logged, and MISO reads `0xFF`. Programs and erases take effect when CS goes high and are logged with their address ranges. After a write operation the status register reports BUSY for one read, which exercises the driver's polling. JEDEC: `856013` (an unknown 4-Mbit ID, P25Q40H) or `EF3012` (W25X20CL) |
+| BLE core `0x40000000` | off mode: plain RAM. ROM mode: `rommodel.BleCore` (see below) |
+| Not modelled | interrupts/NVIC (the ROM-mode main loop calls `rwble_isr` itself), SysTick, timers, sleep, clocks, radio, I2C, ADC, UART output (I2C and GPADC are plain registers: I2C enable never reads back, so the HAL's bounded handshake fails and the drivers report "no answer"; `i2cmodel.py` is an opt-in model) |
+| Guard (both modes) | a peripheral or BLE register (the SPI flash controller excepted: it is a modelled device) read 200 000 times with the same value and no MMIO write in between stops the run with `PollingLoop`; a call that uses up its instruction budget (`max_insns`, 20 M) raises `EmuError`. Both messages name the PC and its symbol (ROM symbol in ROM mode, else the ELF function), e.g. `MMIO polling loop: pc=0x7f0c8be (ROM ea_time_get_slot_rounded+0x6) read 0x400000fc = 0x1 200000 times`. `Emu.call(timeout_s=…)` adds a wall-clock limit |
+| Stack | the image's own `__StackTop` (from the ELF), so emulated calls do not overwrite the retained sections |
+| Peripheral access trace | `Emu.mmio_log` (optional): every register access outside the SPI controller and the GPIO model |
+| Stubbed SysRAM functions | ours: `arch_printf` (captured; absent in MINIMAL / NO_PRINTF builds), `patch_func` (ROM patch unit; off mode only, it runs natively in ROM mode), `hal_delay_us/ms` (recorded, the fake clock advances; absent in MINIMAL), `platform_reset_func` (reset); in `test_suota_fw.py` also `suotar_send_status_update_req` / `suotar_send_mem_info_update_req` (they allocate kernel messages; recorded), `user_app_adv_start` and `app_easy_timer` (recorded; `Rx.run_timers()` calls the callbacks: the background CRC check); in the gating scenario `app_easy_timer` (recorded, returns a handle). Stock: `arch_printf`, `arch_printf_process`, `app_easy_timer` (records the delay and callback; the harness calls the callback after advancing the fake clock), `disp_t0_delay`/`disp_t0_long_delay` (recorded; see below) |
+
+### ROM mode in detail
+
+What the dump is: a read by our MINIMAL image (an SDK 6.0.12 build) over BLE while it
+ran, so the ROM is seen through the hardware **patch unit**. Ten function entries show the unit's
+substitution `push {r0,r1}; movs r0,#0xC0; ldr r0,[r0,#4i]; str r0,[sp,#4]; pop {r0,pc}`
+instead of ROM bytes (entries 0–9: `atts_mtu_exc_req`, `smpc_dhkey_calc_start`,
+`smpc_is_sec_mode_reached`, `smpc_check_key_distrib`, `smpc_construct_id_addr_info_pdu`,
+`gapm_get_ad_type_flag`, `llc_util_gen_skdx`, `lld_evt_move_to_master`,
+`llm_adv_report_set`, `gapm_adv_sanity`), and the word at `0x07F1BF8C` is that build's
+data patch.
+
+The real words there were read over SWD with `PATCH_VALID = 0` (`atom_swd.py patchread`,
+`dumps/rom_patch_windows.txt`). When that
+file exists, the bench overlays them on the dump (`tools/emu/overlay_windows.py`);
+`LYWSD02_ROM_WINDOWS=<path>|off` overrides the default. The mode line then ends with
+"real window bytes from rom_patch_windows.txt (31 words replaced)". With the real bytes:
+- the windows are plain ROM code until the firmware enables an entry;
+- `PATCH_VALID` writes add hooks for valid entries and undo the previous set (hooks and
+  data words), so a patch set that differs from ours (the stock image's) also runs.
+
+Without the file the ten windows are hooks from the start, and a window whose entry the
+firmware did not enable fails with "unknown ROM bytes". That is fine for our ELFs: every
+SDK 6.0.12 build patches exactly these entries.
+
+ROM writes after code has run (hooks, data patches, their undo) drop Unicorn's translated
+blocks for the changed range (`ctl_remove_cache`); otherwise a cached block would keep
+running the old bytes.
+
+| Part | ROM mode |
+|---|---|
+| Init | `fwboard.new_emu()` calls the app's own `arch_rom_init()` right after the load (as `system_init` does before `periph_init`): it zeroes the BLE EM + ROM variables up to `0x07FD8000` and sets `rom_func_addr_table`, `rom_cfg_table`, `gap_cfg_user`, the HCI root table, `_ble_base` |
+| Patch unit `0x40080000` | register model. `patch_func()` is no longer stubbed: it runs natively inside `periph_init`, copies `patch_orig_table` into the entries, fills the table at `0x07FC00C0` (address `0xC0` through the remap of 0 to SysRAM) and writes `PATCH_VALID`. On that write the bench applies the data entries to the in-emulator ROM copy and turns code entries into hooks |
+| Patch hooks | `BKPT #0x5A` at each enabled window. The handler branches to the word at `0x07FC00C0 + 4i` (our `PATCHED_*` function) only if the patch unit has entry *i* valid for that address. Otherwise, with the real window bytes, the hook removes itself and the ROM code runs; without them the run fails with "unknown ROM bytes" |
+| Trampolines | the 81 jump-table trampolines (`0x07F026B0–0x07F029F0`, slot decoded from the code) get `BKPT #0x5A`; the handler branches to `rom_func_addr_table[slot]` with registers and stack untouched. A NULL slot (`SetSystemVars`, `llc_data_notif`) or an unset table returns 0 and is logged in `rom_calls` |
+| Stubs | `rommodel.ROM_STUBS` (ROM functions) and `TRAMP_STUBS` (slots), each with its reason; `BKPT #0x5A` at the entry, handled in `UC_HOOK_INTR`: r0 (r1) set, `PC = LR`. No per-stub code hook (in Unicorn 2.1.4 a code hook per stub with `emu_start(count=…)` costs more than 4× runtime). The stubs: **sleep** `platform_sleep` (WFI), `BLE_WAKEUP_LP_Handler`, `lld_sleep_enter`, `lld_sleep_wakeup`, slot `lld_sleep_compensate`; **reset** `platform_reset_func`, slot `platform_reset` (end the run as a reset); **RF** the three radio calibrations (ROM and slots), slot `rf_reinit`; **UART** the ROM UART driver, GTL and H4TL transports (ROM and slots); **PRNG** `xorshift64star` (writes the fixed SysRAM address `0x07FC2768`; Python xorshift with a private state) |
+| Native | everything else: the kernel (`ke_msg`, `ke_timer`, `ke_task`, `ke_event`, `ke_mem`), `co_*`, the Keil helpers, `rand`/`srand` (seed at `0x07FD7760`), AES/uECC software, NVDS (the app's `nvds_*_func` through the table), `rf_init` (the app's `rf_init_func`; its pollers are stubbed by `system_init_native`), and the BLE host and controller (`rwip_init`, GAPM, GATTM, LLM, LLD, EA) as far as the register model carries them |
+| BLE core model | register file; `RWBLECNTL` soft-reset / `SWINT_REQ` / abort bits clear themselves; `INTCNTL`, `INTRAWSTAT`, `INTSTAT` = raw & mask, `INTACK` clears; `SAMPLECLK` latches `BASETIMECNT` (625 µs slots of the fake clock) and `FINETIMECNT`; `GROSSTIMTGT` (10 ms units, the kernel timer) and `FINETIMTGT` (slots) raise their interrupts when reached; `AESCNTL.AES_START` clears itself and raises CRYPT; `DEEPSLCNTL` never reports deep sleep. **Not modelled**: AES results (no cipher), the event scheduler/radio (advertising events are programmed but never run: no RX/TX/event-end interrupts), deep sleep |
+| Scratch heap | `Emu.alloc()` grows down from `0x07FD7600` (below the ROM variables) instead of `0x07FD7F00` |
+
+`fwboard.system_init_native(e)` runs the SDK's own `system_init()` (stubs, each with its
+reason in `SYSINIT_STUBS`: XTAL16M trim, OTP controller, TRNG, RC16M counter, radio
+calibration). `fwboard.MainLoop` is the BLE part of the main loop: ROM `rwip_schedule()`,
+then the fake clock jumps to the next armed BLE timer target (at most 10 ms, at least one
+slot), and the app's `rwble_isr()` is called while `INTSTAT` is set. The app's sleep path
+is not run.
+
+## test_rom.py
+
+ROM mode only (in off mode it prints why and passes 0/0).
+
+- Load: a dump with one flipped bit is refused; a missing `LYWSD02_ROM` path falls back
+  to off with a message; 81 trampolines; the ten patch windows;
+  odd-address data symbols are not code; `arch_rom_init` set both tables; native
+  `patch_func` programmed `PATCH_VALID 0x1003FF`; slots `0xC0–0xE4` hold our `PATCHED_*`
+  functions; data patch 20 applied. With the real window bytes:
+  - no stub is left and the word at `0x07F1BF8C` is `0x07FC2758`;
+  - ROM `gapm_get_ad_type_flag`, a window, runs natively before `patch_func`, then through
+    the hook to `PATCHED_gapm_get_ad_type_flag` after it;
+  - `PATCH_VALID = 0` restores the ROM code and data word, and re-enabling hooks again.
+
+  Then native `memcmp`/`memcpy`/`uidivmod`/`idiv` against
+  Python; `srand`/`rand` seed in ROM RAM.
+- Guard: a SysRAM loop polling a register; a ROM loop polling a stuck `SAMPLECLK`
+  (reported as `ROM ea_time_get_slot_rounded+0x6`); the instruction budget; `AESCNTL`
+  self-clear; `LYWSD02_ROM_TRACE`.
+- Kernel timer on the real path (no `app_easy_timer` stub): `system_init()` runs natively
+  (`ble_init` → `rwip_init`, `app_init`, `user_app_init` → real `app_easy_timer` →
+  `ke_timer_set`), then `MainLoop`. The SDK answers `GAPM_DEVICE_READY_IND` with
+  `GAPM_RESET_CMD`; the ROM HCI reset calls `rwip_reset` → `ke_flush`, which drops the
+  timers armed in `user_app_init` (probed: pending at `ke_flush`, gone at
+  `user_app_on_set_dev_config_complete`). The app re-arms them there; `guard_timer_cb`
+  fires at 1.0 s (attempt bit, DIAG `0x20|0x40`), the boot survives at 15 s (MINIMAL) or
+  25 s (FULL, after the peripherals start at 10 s; `adc_get_sample` stubbed: no ADC
+  model). An early build without the re-arm failed here the way the device did: the guard
+  timer never fired and DIAG progress stayed `0x07`.
+
+### SDK init (how a function is called without running `main`)
+
+Each emulated boot of our firmware uses a fresh Unicorn instance, so all RAM is zero,
+which is what the C startup leaves in `.bss` and the zero-initialised retained sections.
+The harness copies the payload of the bank that `bootloader_model` selects to
+`0x07FC0000` and calls the firmware's own `periph_init()`. That function runs
+`spi_flash_configure_env(512 KB)`, `spi_initialize()` and the pad setup exactly as on
+every wake-up, and on its first call of a boot `app_boot_early()`: `app_diag_early()`
+(reset cause, JEDEC) and `boot_guard_boot()` (layout, counters, rollback, immediate arm
+after a non-power-on reset). No driver global is set by hand.
+After that the tests call the 1 s `boot_guard_arm()` and the 15 s
+`boot_guard_survived()` directly; the survived-gating scenario instead drives
+`user_app.c`'s own `guard_timer_cb()` with a recording `app_easy_timer` stub. The GATT path calls
+`app_gatt_validate_write(CTRL_IDX_CMD_VAL, …)` with `ROLLBACK`/`REBOOT`; the index comes
+from DWARF. It then calls `reset_timer_cb()`.
+Every function and variable is looked up by name in the ELF symbol table, and struct
+layouts and enum values come from DWARF, so the bench keeps working when the firmware is
+rebuilt.
+
+For stock, Keil `__scatterload` runs until `main`. That initialises RW/ZI the same way
+the real startup does. The few function addresses it needs are in `stock_symbols.tsv`.
+
+## test_boot_guard.py
+
+Flash layout: bootloader placeholder at 0, **bank A = stock** (the real
+`chameleon_plus_wf.img`, imageid `0xFF`) at `0x08000`, **bank B = ours**
+(`lywsd02-open.img`, imageid `0x00` as SUOTA gives it) at `0x20000`, product header at
+`0x38000`, hw-config at `0x38400`. The Xiaomi regions `0x36000–0x38FFF`,
+`0x49000–0x4AFFF` and `0x4C000–0x5EFFF` are filled with a pseudo-random pattern. The real
+bank offsets are unknown, but the guard reads them from the product header, so any
+accepted layout behaves the same. The flash persists across boots. A power-on boot
+power-cycles the flash model, which clears deep power-down. A software reset keeps it.
+
+Scenarios: arm/survive bits; 3 unconfirmed boots → rollback → `bootloader_model` picks
+stock; bounces (< 1 s) neither count nor break the streak; a survived boot resets the
+streak; GATT `ROLLBACK` (valid, invalid, CRC-broken other bank); invalid other bank →
+guard disarmed; CRC-broken other bank + gesture; exhausted arrays (all used, last 3
+failed, 118 used + 4 cycles, non-prefix garbage); DIAG format 4 with both JEDEC IDs
+(firewall counters, build flags, early-guard progress bit, driver `chip_size` stays
+0x80000 even on the 256 KB `EF3012` part); hardware record 0x38400 → display decision
+(type 0 → WF driven, type 1 → skipped, blank FF/00 → skipped, never a write); deep
+power-down vs the next boot after `REBOOT`. BOOT_STATUS assertions decode format 2
+(bank offsets, reason, flags).
+
+Fault injection (`Device.boot(hang=...)`, next boot `reset_kind="wdog"`: not a POR, the
+flash keeps its state):
+
+| Scenario | Result |
+|---|---|
+| (a) hang inside `periph_init` **before** the guard (`set_pad_functions` never returns), 1 POR + 5 watchdog boots | nothing recorded, no rollback: **not counted** (residual risk: the startup code, `system_init` up to `periph_init` and `periph_init` itself before `app_boot_early()` are SDK/ROM code plus our pad setup) |
+| (b) hang right **after** `boot_guard_boot`, non-POR boots | attempt already armed inside `periph_init`: each hang counts; after 3 the next boot rolls back inside `periph_init` and `bootloader_model` picks stock |
+| (b) same on a **POR** boot | the POR boot itself is not armed (1 s debounce); its watchdog reset is not a POR, so every following hang counts: `S → Sx → Sxx → Sxxx` → rollback → stock |
+| (c) power loss mid header program | validflag `AA` partly programmed (`A8`, `2A`, `88`, `0A`, `00`) → bootloader picks stock; still `AA` → our image boots and rolls back again; attempt/survived bit lost → under-count / one failed boot only; non-prefix (weak bit) → state BAD: no writes, no rollback, GATT `ROLLBACK` still available |
+| (d) reset right after survived | the survived boot stays confirmed; the reset's boot (non-POR) counts as an attempt until it survives |
+| (e) watchdog hangs ×3 | rollback → stock (see (b)) |
+| survived gating | `guard_timer_cb`: no survived bit while `db_ok`/`adv_started` are 0; reset at the 60 s deadline, that boot counts as failed; with BLE up: survived at the 15 s callback; the background CRC check the 1 s callback started (its 10 ms timer callbacks run by the test) sets BOOT_STATUS flag bit 6 |
+
+The hang scenarios record whether the flash is in deep power-down at the watchdog reset
+(it is, after `boot_guard_boot`); the boot ROM wakes it (hardware-verified, see
+`docs/install.md`).
+
+## test_suota_fw.py
+
+The real SDK receiver (`app_suotar.c` compiled into our ELF) runs against the flash model.
+Each call goes either through the wrapper the SUOTAR task reaches (`__wrap_app_suotar_*`:
+SUOTA layer + firewall) or through the plain SDK name (only the firewall). The status
+hook in `user_app.c` (guard stop, bank forcing, firewall window), `app_read_image_headers`,
+`app_flash_write_data`, `app_set_image_valid_flag` and the flash driver all run for real.
+
+| Scenario | Real receiver (firewall only) | Wrapped (SUOTA layer) |
+|---|---|---|
+| valid 5 KB upload | — | completes, erases/programs only in `[0x20000, 0x36000)`, boots from bank 2 |
+| a bank number that does not exist, then `IMG_END` | refused, nothing reaches the flash | `MEM_DEV` refused (`0x11`), state reset; `IMG_END` refused (`0x09`), no flash op |
+| `IMG_END` without any image data | nothing reaches the flash | `IMG_END` refused (`0x09`), no flash op |
+| `IMG_END` base check: complete transfer, wrong base address | — | `IMG_END` refused (`0x09`), no program |
+| secure lock: second `MEM_DEV` after a completed image | — | `0x13…`, `IMG_END`, `SERVICE_EXIT` all get `0x19` LOCKED, no flash op; an `IMG_END` with a CRC error does not lock |
+| image ending exactly at the end of our window | nothing from that address on changes | the upload completes and boots |
+| image ending on a sector boundary inside our bank | an erase inside our bank is allowed | — |
+| link lost mid-upload | stale SDK state + real handler: firewall refuses | `user_app_disconnect`: receiver reset, window closed, flash in deep power-down; later block/`IMG_END` refused |
+| premature `IMG_END` | CRC error (or a partial image marked valid inside our window: the bootloader's CRC check rejects it) | refused (`0x09`) |
+| foreign GPIO map (P2_x) | the SDK reconfigures P2_0..P2_3 as SPI | refused (`0x08`) before any pin change |
+| background CRC check, instruction budgets | — | `MEM_DEV` before the check finished → `0x20` NOT_READY, receiver reset, no flash op, the check (re)started; each check step < 400 000 instructions (≈ 110 000 for 2 KB); the whole `MEM_DEV` wrapper call < 50 000 instructions (≈ 9 600; the synchronous CRC took 8.4 M, ≈ 0.9 s, and dropped the link); a changed other-bank header voids the cached result (NOT_READY, re-check); same budgets on the real dump layout |
+| preconditions | — | other bank CRC broken / not bootable → session forced into that free bank (after such a session the free bank's CRC result is gone: NOT_READY until re-checked); our own CRC broken with a free other bank / own bank unknown → `MEM_DEV` refused (`0x09`), no session; bank 1 requested → forced to bank 2 |
+
+Plus the firewall wrappers called directly (writes outside a session, stock validflag,
+zero-length write = no-op, reads past `0x80000` refused as op 6, `configure_env` /
+`auto_detect` keep `chip_size` 0x80000 on a W25X20CL), and the DUMP handlers (MINIMAL, or
+a build with DUMP): flash/ROM/OTP/register regions, bounds statuses 1/2/3, status 4 while
+a SUOTA session is open, and only `03`/`05`/`9F`/`AB`/`B9` flash commands.
+
+After every scenario: stock bank, bootloader area, product header, hw record and the
+protected regions are byte-identical, and no erase/program left `[0x20000, 0x36000)`.
+
+Invariants after every scenario:
+
+- (a) programs only clear bits of our own header's validflag or bytes 33..62, and
+  there are no erases or status-register writes;
+- (d) the stock bank, the bootloader, the product header and the protected regions are
+  byte-identical to the start;
+- no command reaches the flash while it is in deep power-down. A status read in DPD is
+  reported as a warning, any other command is a failure;
+- at every reset (`SW_RESET` write, `platform_reset`) the flash must not be in deep
+  power-down. A failure here is reported as a FINDING.
+
+## test_recovery.py
+
+Each boot runs `periph_init()` and then `user_app_init()` itself. Kernel timers
+(`app_easy_timer` / `app_easy_timer_cancel`) are a Python scheduler on a fake ms clock
+(10 ms ticks); the SDK advertising calls are stubbed (`get_active` returns a scratch
+`gapm_start_advertise_cmd`, layout from DWARF; `start` records interval and data; `stop`
+is completed with `user_app_adv_undirect_complete(GAP_ERR_CANCELED)` like the SDK does).
+BLE is "up" after `user_app_adv_start()` with `db_ok` set. Connections call
+`recovery_on_connect/disconnect()`, commands go through `app_gatt_validate_write()`. The
+peripheral start is the real `app_main_periph_init()`. Peripheral access = any I2C
+(`0x500013xx`) or GPADC (`0x500015xx`) register access, or a level/mode change on an
+e-ink, I2C or sensor-power pin, after `periph_init()` returned. Between boots only the
+uninit retained section is carried over (non-power-on resets), after checking it lies
+outside the SDK 6.0.12 bootloader's RAM (0x07FD4000–0x07FD7FFF), the image and the stack.
+A crash = the run stops; the next boot is a watchdog reset with the RAM mark "running".
+
+Scenarios (FULL): layout; no peripheral access in the first 10 s, fast advert with the
+recovery AD, peripherals at 10.01 s, normal advert, survived at 25.01 s and not before;
+a plain connection does not delay; HOLD keeps the peripherals off for 2 min, debounce,
+reconnect + HOLD extends, start at disconnect + 10 s, survived 15 s later; ROLLBACK and
+REBOOT from held mode; crash at minute 5 three times → safe mode (no peripheral access,
+mode-4 advert, no rollback, HOLD works, REBOOT keeps it, RESUME leaves it); POR clears
+the counter; the 35 min clean run clears it; random RAM is no valid record; `FAULT`
+refused by production images (accepted by `RECOVERY_TEST=1`). MINIMAL: no recovery AD,
+HOLD refused, survived at 15 s, counter counts but no safe mode, RESUME clears.
+
+## test_eink_diff.py
+
+Both firmwares run on the same GPIO model. The capture is the level changes of P1_0 CS,
+P2_3 SDA, P2_4 SCL, P2_2 RST and P1_1, plus pin-mode changes, busy-waits and timer waits.
+The decoder turns it into 9-bit words (D/C + 8 bits, sampled on SCL rising edges, one
+word per CS frame), reset pulses and wait markers. The script compares:
+
+1. the rendered 30-byte state and 17-byte frame (12:34, 20.1 °C, 58 %);
+2. the partial update: stock wake (`disp_panel_reset`, as its `set_pad_functions` does) +
+   `disp_refresh_dispatch()` + timer chain, against ours: `eink_init(NULL)` +
+   `eink_job_start/step` + `eink_release_pins`, the same flow as `app_main.c`
+   `display_start()`, on one zeroed job as the app's retained one. Our word stream must be
+   stock's with exactly one plane inserted, `1C[prev, FF]` right before `18`, prev being
+   all off (the panel after stock's boot clear); our reset before every update wipes the
+   controller's old plane, so the driver rewrites it (`docs/eink-controller.md` §6);
+3. the full refresh: stock with the full flag `ctx+0x12` forced; it refreshes its shadow
+   frame, which is the same content here; identical word streams;
+4. a second partial (12:35): ours must be stock's plus `1C[12:34 frame, FF]`, the frame
+   the full left on the panel;
+5. for information, the stock boot clear against our full refresh of an all-off frame.
+
+Stock busy-waits are converted with the cycle counts of the two loops: `disp_t0_delay(N)` = (N+1)·14 cycles, `disp_t0_long_delay(N)` = (N+1)·`0x898`·5
+cycles, both at 16 MHz. The `0x898` constant is read from the literal pool at run time.
+Our delays are the requested `hal_delay_us` values. Instruction time between delays is
+not counted, so in-word timings are only indicative.
+
+## test_eink_job.py
+
+Runs on the `make EINK_TEST=1` image with test_recovery.py's boot harness (real
+`periph_init`, `user_app_init`, kernel-timer model, real `app_main_periph_init` at
+10.01 s). EINK_TEST writes go through the real `app_gatt_validate_write()`; jobs run from
+the real timer callbacks; the wire is decoded with `test_eink_diff.decode()`. Checks: a
+write in the window is refused with `0x83` and drives no pin; during the first clock-face
+job `0x82`, after which the clock face stays suspended (no e-ink pin activity through the
+survived-mark refresh and two minute ticks); full and clear give the word stream of the
+production full (`eink_init(NULL)` + `eink_job_*` in the same emulator); the clock face's
+job is the test job's base (no `eink_job` symbol, `base.prev` holds the face's frame); a
+partial with `PLANE2` = prev the production partial word for word with its two reset
+pulses (`1C[prev, FF]` before `18`); flags 0 the old production partial, the same words
+without the `1C` plane; every job leaves `base.prev` = its frame; `NO_RESET` the old
+words with RST never low and the pins left driven; `NO_PON`, `PLANE2` + pad `00`,
+pad `00`; `RELEASE` leaves every e-ink output an input; `DEEP_SLEEP` ends with `07 A5`
+and blocks `NO_RESET` jobs and reads until a reset; READ (mode 4) against an emulated
+controller (a listener that drives SDA while it is an input): refused before a test job
+drove the pins, after `RELEASE`, in deep sleep and while busy; one CS frame, SDA switched
+to input with pull-down after the 9 command clocks and before the first read clock,
+never written while an input, the bytes in all three framings, `00` from a silent
+controller; `SAMPLE` / `SAMPLE_FLG`: the job's words and duration unchanged, sample
+count, P0_7 / FLG events (P0_7 toggled mid-refresh), both passes of a full, select
+pages; a second write while a job runs is `0x82`; bad lengths `0x0D`, bad parameters
+`0x80` (incl. reads of opcodes off the read list); status counters; DIAG bit6; flash
+invariants. On a production FULL image it checks that no EINK_TEST code or flag is
+present.
+
+## Assumptions
+
+- **The secondary bootloader is modelled in Python (`bootloader_model.py`).** The model reads the full `code_size`. Option `sdk_u16_read_len=True`
+  reproduces the 6.0.12 `FlashRead()` → `spi_flash_read_data(uint16_t size)` truncation:
+  with it, the stock image (70556 B) fails its CRC. Stock boots on real units, so the
+  real bootloader does not truncate.
+- **(e) ROM 0xAB.** `bootloader_model.select_boot_bank(rom_releases_dpd=True)` assumes that
+  the boot ROM sends `0xAB` before it reads the flash; the SDK bootloader's
+  `spi_flash_enable` does it too. This is flagged in the output. The test also reports
+  the result without it.
+- MISO is read as `0xFF` when nothing drives it. On hardware a floating line may read
+  differently.
+- The bank offsets `0x08000`/`0x20000` are made up. Bank capacities fit both images.
+- Stock e-ink: one wake-up reset per update is modelled. Stock's `periph_init` resets the
+  panel on every wake from extended sleep; whether stock sleeps between refresh steps is
+  not modelled.
+- ROM mode: without `rom_patch_windows.txt` the dump is the ROM seen through our patch unit
+  (see "ROM mode in detail").
+  The BLE core model has no AES engine, no event scheduler and no radio, so anything
+  that needs a cipher result, an advertising/connection event to complete or RX data is
+  out of reach; `test_rom.py` stops at what the kernel timer path needs.

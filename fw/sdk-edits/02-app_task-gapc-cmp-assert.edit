@@ -1,0 +1,6 @@
+# An error completion of a GAPC command (for example the disconnect that races the SUOTA
+# reboot) is not fatal: warn instead of asserting. Known upstream as LPCBARESDK-1159.
+target: sdk/app_modules/src/app_common/app_task.c
+sha256: cc451fb47a49aca6e5adf70c014bddd6c6a20608e8cd42b3315c68103ccfda4a
+@replace 299
+                ASSERT_WARNING(0);  // [fw] was a fatal assert

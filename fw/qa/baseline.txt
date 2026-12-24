@@ -1,0 +1,20 @@
+# Accepted findings (make -C fw/qa check). One fingerprint per line, as written to
+# reports/*.findings: tool|file|rule|message (no line numbers). Triage of 2026-12-19.
+
+# ---- CBMC: flash firewall. (Former note on the bootloader area: resolved 2026-12-19,
+# bank headers must lie at >= 0x2000 and nothing below the lowest bank is ever written;
+# proofs P2 / F1 / F5.)
+
+# ---- flawfinder memcpy (CWE-120): reviewed, all fixed-size or length-checked copies.
+flawfinder|app/app_gatt.c|buffer/memcpy|L2
+flawfinder|app/app_logic.c|buffer/memcpy|L2
+flawfinder|app/boot_guard.c|buffer/memcpy|L2
+flawfinder|app/user_app.c|buffer/memcpy|L2
+flawfinder|drivers/eink/eink.c|buffer/memcpy|L2
+flawfinder|lib/bthome/bthome.c|buffer/memcpy|L2
+
+# ---- clang-tidy: false positives / style.
+# app_th_encode(cond ? int16 : 0, ...): the ternary promotes to int and back, value-preserving.
+tidy|app/app_gatt.c|bugprone-narrowing-conversions|narrowing conversion from 'int' to signed type 'int16_t' (aka 'short') is implementation-defined
+# APP_DUMP_* enum with an explicit '= 0xFF' sentinel after implicit values: intended.
+tidy|app/app_logic.h|cert-int09-c|inital values in enum 'enum (unnamed at fw/app/app_logic.h:N:N)' are not consistent, consider explicit initialization of all, none or only the first enumerator
