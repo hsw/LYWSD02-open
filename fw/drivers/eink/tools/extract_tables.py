@@ -28,6 +28,9 @@ N_CELLS = 13
 # Waveform sets: 90 bytes (6 x 15) each, for panel types 0, 2 and 3
 LUT_SRC_REF = 0x07FD032A
 LUT_SETS = [(0, LUT_SRC_REF - 0xB4), (2, LUT_SRC_REF - 0x5A), (3, LUT_SRC_REF)]
+# Panel type 1: single 15-byte tables, one per LUT register, in the order they are sent
+LUT_LN = [("partial", 0x07FD0146, (0x20, 0x23, 0x24, 0x25, 0x26)),
+          ("full, pass 1", 0x07FD01DC, (0x20, 0x23, 0x26))]
 
 IMAGE_SHA256 = "674401d81d98481353b3bf2f192dcc08fa778648e3b7970953e5cc159b2043d0"
 
@@ -126,6 +129,8 @@ def main():
     luts = []
     for ptype, addr in LUT_SETS:
         luts.append((ptype, rd(addr, 90)))
+    luts_ln = [(use, reg, rd(addr + 15 * i, 15))
+               for use, addr, regs in LUT_LN for i, reg in enumerate(regs)]
 
     # every segment may be claimed only once
     used = {}
@@ -169,11 +174,13 @@ def main():
         c.append("    { %s }, /* cell %2d */\n" % (row, i))
     c.append("};\n\n")
     c.append("/* On/off icons: state byte == 1 -> segment(s) lit. */\n")
-    c.append("const eink_icon_t eink_icons[EINK_N_ICONS] = {\n")
+    c.append("const uint8_t eink_icon_state_idx[EINK_N_ICONS] = { %s };\n"
+             % ", ".join("0x%02X" % sidx for sidx, _ in icons))
+    c.append("const uint8_t eink_icon_seg[EINK_N_ICONS][2] = {\n")
     for sidx, segs in icons:
         s2 = segs + [0xFF] * (2 - len(segs))
-        c.append("    { 0x%02X, { %3d, %3s } },\n"
-                 % (sidx, s2[0], "0xFF" if s2[1] == 0xFF else "%d" % s2[1]))
+        c.append("    { %3d, %4s }, /* S[0x%02X] */\n"
+                 % (s2[0], "0xFF" if s2[1] == 0xFF else "%d" % s2[1], sidx))
     c.append("};\n\n")
     c.append("/* S[0x14] battery icon: value 0 -> outline only, 1 -> outline+fill,\n"
              " * 10 -> off. Which segment is the outline is inferred (it is the one lit in the\n"
@@ -199,14 +206,19 @@ def main():
             sl = data[s_ * 15:(s_ + 1) * 15]
             c.append("        { %s },\n" % ", ".join("0x%02X" % x for x in sl))
         c.append("    },\n")
+    c.append("};\n\n")
+    c.append("/* Panel type 1: one table per LUT register. */\n")
+    c.append("const uint8_t eink_lut_ln[EINK_N_LUT_LN][EINK_LUT_LEN] = {\n")
+    for use, reg, data in luts_ln:
+        c.append("    { %s }, /* %s: 0x%02X */\n"
+                 % (", ".join("0x%02X" % x for x in data), use, reg))
     c.append("};\n")
     c.append("\n/* segments the stock tables leave out: %s */\n"
              % ", ".join(str(x) for x in unused))
 
     ref = "".join(c[:lut_start])
-    for n in ("eink_font[", "eink_cell_seg[", "eink_icons[", "eink_batt_seg_", "eink_face_seg["):
+    for n in ("eink_font[", "eink_cell_seg[", "eink_icon_", "eink_batt_seg_", "eink_face_seg["):
         ref = ref.replace("const uint8_t " + n, "const uint8_t stock_" + n)
-        ref = ref.replace("const eink_icon_t " + n, "const eink_icon_t stock_" + n)
     lut = "".join(c[:2]) + "".join(c[lut_start:])
     with open(os.path.join(out_dir, "eink_stock_ref.c"), "w") as f:
         f.write(ref)

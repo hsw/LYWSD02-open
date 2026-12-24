@@ -7,6 +7,8 @@
 #include "hal.h"
 #include "board.h"
 
+static eink_config_t g_cfg = { EINK_PANEL_WF, 3, 2500, 4000, true };
+
 /* ================================================================================
  * Rendering
  * ================================================================================ */
@@ -23,12 +25,13 @@ static void seg_on(uint8_t frame[EINK_FRAME_BYTES], uint8_t seg)
         frame[seg >> 3] |= (uint8_t)(0x80u >> (seg & 7u));
 }
 
-void eink_raw_render(const uint8_t raw[EINK_STATE_BYTES], uint8_t frame[EINK_FRAME_BYTES])
+void eink_map_render(const eink_map_t *map, const uint8_t raw[EINK_STATE_BYTES],
+                     uint8_t frame[EINK_FRAME_BYTES])
 {
     uint8_t c, k, i;
 
-    /* Every frame bit has exactly one owner (checked by extract_tables.py), and the
-     * stock mapper starts from a zeroed buffer, so "set only" reproduces it exactly. */
+    /* Every line has one owner (LN's colon has two, both only light it), and the stock
+     * mapper starts from a zeroed buffer, so "set only" reproduces it exactly. */
     memset(frame, 0, EINK_FRAME_BYTES);
 
     for (c = 0; c < EINK_N_CELLS; c++) {
@@ -39,29 +42,36 @@ void eink_raw_render(const uint8_t raw[EINK_STATE_BYTES], uint8_t frame[EINK_FRA
         mask = eink_font[g];
         for (k = 0; k < 7; k++)
             if (mask & (0x80u >> k))
-                seg_on(frame, eink_cell_seg[c][k]);
+                seg_on(frame, map->cell[c][k]);
     }
 
     for (i = 0; i < EINK_N_ICONS; i++) {
-        if (raw[eink_icons[i].state_idx] == 1) {
-            seg_on(frame, eink_icons[i].seg[0]);
-            if (eink_icons[i].seg[1] != 0xFF)
-                seg_on(frame, eink_icons[i].seg[1]);
-        }
+        uint8_t s = eink_icon_state_idx[i];
+        if (raw[s] != 1)
+            continue;
+        if (s == EINK_S_FLAG16 && map->flag16_needs_1a && raw[EINK_S_FLAG1A] != 1)
+            continue;
+        seg_on(frame, map->icon[i][0]);
+        seg_on(frame, map->icon[i][1]);  /* 0xFF = none: seg_on() ignores it */
     }
 
     /* battery, S[0x14]: 0 -> one segment, 1 -> both, anything else -> none */
     if (raw[EINK_S_BATTERY] == 0 || raw[EINK_S_BATTERY] == 1)
-        seg_on(frame, eink_batt_seg_outline);
+        seg_on(frame, map->batt_outline);
     if (raw[EINK_S_BATTERY] == 1)
-        seg_on(frame, eink_batt_seg_fill);
+        seg_on(frame, map->batt_fill);
 
     /* comfort face, S[0x1d]: switch with cases 0..4 and 10 (= off) */
     if (raw[EINK_S_FACE] <= 4) {
-        const uint8_t *row = eink_face_seg[raw[EINK_S_FACE]];
+        const uint8_t *row = map->face[raw[EINK_S_FACE]];
         for (k = 0; k < 6 && row[k] != 0xFF; k++)
             seg_on(frame, row[k]);
     }
+}
+
+void eink_raw_render(const uint8_t raw[EINK_STATE_BYTES], uint8_t frame[EINK_FRAME_BYTES])
+{
+    eink_map_render(eink_panel_map(g_cfg.panel), raw, frame);
 }
 
 eink_face_t eink_comfort_face(int16_t temp_dc, uint8_t humidity)
@@ -178,8 +188,6 @@ static const hal_pin_t PIN_AUX = { BOARD_EINK_AUX_PORT,    BOARD_EINK_AUX_PIN };
 #define T_AFTER_PON_MS   100u   /* timer 10 after PON before the transfer step       */
 #define T_AFTER_POF_MS   100u   /* timer 10 after POF before finalize / next pass    */
 #define T_FULL_EXTRA_MS  100u   /* step-3 callback adds one more timer 10 before POF */
-
-static eink_config_t g_cfg = { EINK_PANEL_WF, 3, 2500, 4000, true };
 
 #define DC_CMD  false
 #define DC_DATA true

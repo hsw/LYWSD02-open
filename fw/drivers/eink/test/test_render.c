@@ -2,7 +2,7 @@
  *
  *   make -C fw eink-test    (generates the waveform tables from STOCK_IMG first;
  *                            builds test_render.c + eink.c + eink_font.c + eink_lut.c)
- *   make -C fw eink-check   (hand-authored eink_font.c == tables extracted from the stock image)
+ *   make -C fw eink-check   (font and WF map in eink_font.c == tables extracted from the stock image)
  *
  * Expected segment lists below were derived by hand from the panel wiring and
  * 7-segment encoding (eink_font.c) and the stock algorithms
@@ -156,6 +156,13 @@ static void cmp_frame(const char *name, const uint8_t *got, const int *segs)
     frame_from_segs(exp, segs);
     for (i = 0; i < EINK_FRAME_BYTES; i++)
         CHECK(got[i] == exp[i], "%s: byte %d got %02X exp %02X", name, i, got[i], exp[i]);
+}
+
+static int lit_lines(const uint8_t *f)
+{
+    int i, n = 0;
+    for (i = 0; i < EINK_SEGMENTS; i++) n += (f[i >> 3] >> (7 - (i & 7))) & 1;
+    return n;
 }
 
 /* 12:34, 20.1 C, 58 %, comfortable face, no battery / BLE icon.
@@ -323,14 +330,160 @@ static void test_render(void)
      * -> every segment the mapper knows (136 - 20 unused) */
     {
         uint8_t r[EINK_STATE_BYTES];
-        int i, n = 0;
+        int i;
         memset(r, 8, sizeof r);
         r[5] = 1; r[0x0b] = 1;
         for (i = 0x0f; i <= 0x1c; i++) r[i] = 1;
         r[0x1d] = 4;
         eink_raw_render(r, f);
-        for (i = 0; i < EINK_SEGMENTS; i++) n += (f[i >> 3] >> (7 - (i & 7))) & 1;
-        CHECK(n == 116, "all-on pattern lights %d segments (exp 116)", n);
+        CHECK(lit_lines(f) == 116, "all-on pattern lights %d segments (exp 116)", lit_lines(f));
+    }
+}
+
+/* ---------------- segment maps of the other panels ---------------- */
+/* Every line of a map belongs to one element, except `shared` (LN's colon, two flags);
+ * returns how many lines the map uses. */
+static int check_owners(const char *name, const eink_map_t *m, int shared)
+{
+    uint8_t seen[256] = { 0 };
+    int i, k, n = 0;
+
+    for (i = 0; i < EINK_N_CELLS; i++)
+        for (k = 0; k < 7; k++) seen[m->cell[i][k]]++;
+    for (i = 0; i < EINK_N_ICONS; i++) {
+        CHECK(m->icon[i][0] != 0xFF, "%s: icon %d has no line", name, i);
+        seen[m->icon[i][0]]++;
+        if (m->icon[i][1] != 0xFF) seen[m->icon[i][1]]++;
+    }
+    seen[m->batt_outline]++;
+    seen[m->batt_fill]++;
+    for (k = 0; k < 6; k++) seen[m->face[4][k]]++;       /* value 4 = all six */
+    for (i = 0; i < 256; i++) {
+        CHECK(seen[i] <= (i == shared ? 2 : 1), "%s: line %d claimed %d times", name, i, seen[i]);
+        CHECK(i < EINK_SEGMENTS || seen[i] == 0, "%s: no line %d", name, i);
+        n += seen[i] != 0;
+    }
+    /* the other face values use lines of value 4 only */
+    for (i = 0; i < 4; i++)
+        for (k = 0; k < 6 && m->face[i][k] != 0xFF; k++)
+            CHECK(memchr(m->face[4], m->face[i][k], 6) != NULL, "%s: face %d", name, i);
+    return n;
+}
+
+static void test_maps(void)
+{
+    static const eink_panel_t wf_like[] = { EINK_PANEL_WF, EINK_PANEL_W2, EINK_PANEL_W3 };
+    const eink_map_t *wf = eink_panel_map(EINK_PANEL_WF), *ln = eink_panel_map(EINK_PANEL_LN),
+                     *a1 = eink_panel_map(EINK_PANEL_A1);
+    eink_state_t s;
+    uint8_t raw[EINK_STATE_BYTES], f[EINK_FRAME_BYTES], f2[EINK_FRAME_BYTES];
+    int i;
+
+    CHECK(ln != wf && a1 != wf && ln != a1, "LN and A1 have their own maps");
+    for (i = 0; i < 3; i++)
+        CHECK(eink_panel_map(wf_like[i]) == wf, "type %d uses the WF map", (int)wf_like[i]);
+    CHECK(check_owners("WF", wf, -1) == 116, "WF lines");
+    CHECK(check_owners("LN", ln, 103) == 113, "LN lines");
+    CHECK(check_owners("A1", a1, -1) == 114, "A1 lines");
+
+    /* the reference face of exp_1234 */
+    base_state(&s);
+    eink_state_to_raw(&s, raw);
+    eink_map_render(wf, raw, f);
+    eink_raw_render(raw, f2);
+    CHECK(memcmp(f, f2, sizeof f) == 0, "eink_raw_render uses the WF map by default");
+    eink_map_render(ln, raw, f);
+    {
+        static const int e[] = {
+            111, 110,                       /* cell 0 '1': b c */
+            107, 105, 84, 108, 106,         /* cell 1 '2': a b d e g */
+            100, 98, 97, 48, 99,            /* cell 2 '3': a b c d g */
+            92, 88, 95, 93,                 /* cell 3 '4': b c f g */
+            103,                            /* colon, one line */
+            55, 11, 10, 56, 54,             /* cell 8 '5': a c d f g */
+            51, 49, 14, 13, 12, 52, 50,     /* cell 9 '8' */
+            15,                             /* '%' */
+            45, 43, 18, 17, 44,             /* cell 10 '2': a b d e g */
+            41, 39, 22, 21, 20, 42,         /* cell 11 '0': a..f */
+            35, 26,                         /* cell 12 '1': b c */
+            23, 27,                         /* decimal point, degC */
+            28, 29, 32, 33, -1 };           /* face value 0 */
+        cmp_frame("LN 12:34/20.1C/58%", f, e);
+    }
+    eink_map_render(a1, raw, f);
+    {
+        static const int e[] = {
+            51, 52,                         /* cell 0 '1' */
+            55, 58, 57, 54, 56,             /* cell 1 '2' */
+            65, 68, 69, 67, 66,             /* cell 2 '3' */
+            75, 76, 70, 73,                 /* cell 3 '4' */
+            60, 61,                         /* colon dots */
+            2, 6, 4, 0, 3,                  /* cell 8 '5' */
+            9, 12, 13, 11, 8, 7, 10,        /* cell 9 '8' */
+            14,                             /* '%' */
+            18, 21, 20, 17, 19,             /* cell 10 '2' */
+            25, 28, 29, 27, 24, 23,         /* cell 11 '0' */
+            36, 37,                         /* cell 12 '1' */
+            30, 38,                         /* decimal point, degC */
+            40, 41, 44, 45, -1 };           /* face value 0 */
+        cmp_frame("A1 12:34/20.1C/58%", f, e);
+    }
+
+    /* everything on */
+    memset(raw, 8, sizeof raw);
+    raw[EINK_S_FLAG05] = 1; raw[EINK_S_TEMP_100] = 1;
+    memset(&raw[EINK_S_COLON_A], 1, EINK_S_FACE - EINK_S_COLON_A);
+    raw[EINK_S_FACE] = 4;
+    eink_map_render(ln, raw, f);
+    CHECK(lit_lines(f) == 113, "LN all-on pattern lights %d lines", lit_lines(f));
+    eink_map_render(a1, raw, f);
+    CHECK(lit_lines(f) == 114, "A1 all-on pattern lights %d lines", lit_lines(f));
+
+    /* flags 16 and 1A: on LN 16 shows only together with 1A */
+    memset(raw, 10, sizeof raw);
+    raw[EINK_S_FLAG16] = 1;
+    {
+        static const int none[] = { -1 }, wf16[] = { 85, -1 }, a16[] = { 113, -1 };
+        eink_map_render(ln, raw, f); cmp_frame("LN flag 16 alone", f, none);
+        eink_map_render(wf, raw, f); cmp_frame("WF flag 16 alone", f, wf16);
+        eink_map_render(a1, raw, f); cmp_frame("A1 flag 16 alone", f, a16);
+    }
+    raw[EINK_S_FLAG1A] = 1;
+    {
+        static const int both[] = { 57, 58, -1 };
+        eink_map_render(ln, raw, f); cmp_frame("LN flags 16 + 1A", f, both);
+    }
+    raw[EINK_S_FLAG16] = 10;
+    {
+        static const int only[] = { 58, -1 };
+        eink_map_render(ln, raw, f); cmp_frame("LN flag 1A alone", f, only);
+    }
+
+    /* LN's colon line: either flag lights it */
+    for (i = EINK_S_COLON_A; i <= EINK_S_COLON_B; i++) {
+        static const int colon[] = { 103, -1 };
+        memset(raw, 10, sizeof raw);
+        raw[i] = 1;
+        eink_map_render(ln, raw, f); cmp_frame("LN colon", f, colon);
+    }
+}
+
+/* types without a sequence yet are refused, and a refused type changes nothing */
+static void test_init_refuses(void)
+{
+    static const int bad[] = { 1, 4, 5, 6, 7, 8, 9, 10 };
+    eink_state_t s;
+    eink_config_t cfg;
+    uint8_t f[EINK_FRAME_BYTES];
+    unsigned i;
+
+    base_state(&s);
+    eink_default_config(&cfg);
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        cfg.panel = (eink_panel_t)bad[i];
+        CHECK(eink_init(&cfg) == -1, "type %d accepted", bad[i]);
+        eink_render(&s, f);
+        cmp_frame("still WF after a refused type", f, exp_1234);
     }
 }
 
@@ -980,6 +1133,8 @@ static void test_busy_gate(void)
 int main(void)
 {
     test_render();
+    test_maps();
+    test_init_refuses();
     test_bus();
     test_prev();
     test_busy_gate();
