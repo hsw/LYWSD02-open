@@ -4,7 +4,9 @@
 the clock over Web Bluetooth:
 
 - **Check**: says whether the open firmware fits this clock, by the chip (the Dialog update service
-  `0xFEF5`) and the display type (hardware revision `2a27`). A Telink clock is recognised by the Mi
+  `0xFEF5`) and the display type (hardware revision `2a27`). WF fits; LN, W2, W3 and A1 fit too, but
+  the page marks them as experimental, because nobody has tried them on a real clock; other types are
+  not supported. A Telink clock is recognised by the Mi
   standard login service or the comfort limits (`ebe0ccd7`), and its version by the clock correction
   (`ebe0cca5`); the page then links to pvvx's project. A clock with neither set of marks is "unknown".
   It only reads.
@@ -17,9 +19,9 @@ the clock over Web Bluetooth:
   display units °C/°F (`ebe0ccbe`).
 - **Open firmware** (only when the `6e440001` control service is present): running and
   other bank, rollback gesture, survived flag, guard state and the other bank's CRC from
-  BOOT_STATUS; battery voltage, last reset, display, image type, firewall refusals,
+  BOOT_STATUS; battery voltage, last reset, display and panel type, image type, firewall refusals,
   recovery mode and (DIAG format 4, not in MINIMAL) the e-ink refresh-wait counters (ended
-  by BUSY, by the timer, not armed) from DIAG; `REBOOT` and `ROLLBACK` (with a confirmation).
+  by BUSY, by the timer, not armed; on panel type A1 the updates given up on BUSY) from DIAG; `REBOOT` and `ROLLBACK` (with a confirmation).
 
 Time, readings and units use the stock characteristics, so the page works with stock
 firmware too; the firmware section stays hidden there.

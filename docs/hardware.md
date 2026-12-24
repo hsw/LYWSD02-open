@@ -16,7 +16,7 @@ pads numbered, is in [`debug-access.md`](debug-access.md).
 | U2 | Sensirion **SHTC3**, I²C `0x70` | temperature and humidity | package, a [public teardown](https://habr.com/ru/post/452558/), it answers the SHTC3 commands |
 | U3 | **BM8563**, I²C `0x51` (PCF8563-compatible), 32.768 kHz crystal | clock | marking |
 | U4 | Fudan SPI NOR, JEDEC `A1 28 13`, **4 Mbit** | firmware and settings | JEDEC ID; FM25W04 is a guess |
-| – | segment e-ink panel type `WF`, FPC marking `DEP0192 R…` | display, 136 lines | see [`eink-controller.md`](eink-controller.md) |
+| – | segment e-ink panel type `WF`, FPC marking `DEP0192 R…` | display, 136 lines | other clocks have other types: [`eink-controller.md`](eink-controller.md) §1 |
 
 The chip has no internal flash. The boot ROM loads a bootloader from U4, which copies the application
 to RAM. The OTP of our unit is blank, so nothing is locked and SWD works.
@@ -29,7 +29,7 @@ to RAM. The OTP of our unit is blank, so nothing is locked and SWD works.
 | P0_1, P0_2 | sensor I²C SCL, SDA |
 | P1_2, P1_3 | RTC I²C SCL, SDA (the same I²C block, re-muxed) |
 | P2_1 | driven high before a measurement; may be the sensor supply, but a published schematic puts the sensor on the battery rail |
-| P1_0, P2_2, P2_3, P2_4 | e-ink CS, RST, data, clock |
+| P1_0, P2_2, P2_3, P2_4 | e-ink CS, RST, data, clock (panel type A1 uses these pins and P1_1 in other roles: [`eink-controller.md`](eink-controller.md) §8) |
 | P1_1 | e-ink strap or enable, held high |
 | P0_7 | e-ink BUSY (low while refreshing) |
 | P0_4 | UART2 TX, debug log |

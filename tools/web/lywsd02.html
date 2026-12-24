@@ -6,10 +6,10 @@
 <title>LYWSD02 clock</title>
 <style>
   :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --line: #d2d2d7; --bg: #fff;
-          --card: #f5f5f7; --accent: #0071e3; --bad: #c9252d; --ok: #1a7f37; }
+          --card: #f5f5f7; --accent: #0071e3; --bad: #c9252d; --ok: #1a7f37; --warn: #8a5a00; }
   @media (prefers-color-scheme: dark) {
     :root { --fg: #f5f5f7; --muted: #a1a1a6; --line: #3a3a3c; --bg: #111; --card: #1c1c1e;
-            --accent: #2997ff; --bad: #ff6961; --ok: #30d158; } }
+            --accent: #2997ff; --bad: #ff6961; --ok: #30d158; --warn: #ffb340; } }
   * { box-sizing: border-box; }
   body { margin: 0; font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
          color: var(--fg); background: var(--bg); }
@@ -29,10 +29,12 @@
   .grid div:nth-child(odd) { color: var(--muted); }
   .big { font-size: 28px; font-variant-numeric: tabular-nums; }
   .num { font-variant-numeric: tabular-nums; }
-  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .muted { color: var(--muted); }
   #log { font: 12px/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; max-height: 220px;
          overflow: auto; margin: 0; color: var(--muted); }
   .verdict { font-size: 19px; font-weight: 600; margin: 0 0 6px; }
+  .verdict.warn::before { content: "\26A0\FE0E\00A0"; }
+  #verdict.warn + p { border-left: 4px solid var(--warn); padding-left: 12px; }
   #sec-check p { margin-top: 0; } a { color: var(--accent); }
   #panel { display: block; width: 100%; height: auto; border-radius: 10px; background: #dcdcd6; }
   #panel .seg { visibility: hidden; fill: #1b1b1d; } #panel .seg.on { visibility: visible; }
@@ -276,6 +278,10 @@ async function discover() {
 
 // --- which clock is it ------------------------------------------------------------------------
 const TESTED_FW = "1.1.2_0097";
+// display types the firmware drives (the code after "_" in 2a27); only WF was seen on a real clock
+const EXPERIMENTAL = ["LN", "W2", "W3", "A1"];
+const REPORT = { url: "https://github.com/hsw/LYWSD02-open/blob/main/docs/install.md#if-your-display-is-not-wf",
+                 text: "What to look for, and how to report it" };
 const PVVX = { url: "https://pvvx.github.io/LYWSD02MMC/", text: "pvvx's firmware for the Telink clock" };
 
 // f: { suota, open, pvvx, telink, rtccal: true / false / null (could not be checked), hw, fw: string or null }
@@ -302,13 +308,20 @@ function classify(f) {
   if (!panel)
     return { cls: "bad", title: "Right chip, unknown display", chip: "Dialog DA14585",
              more: "The clock did not name its display type, so the screen may stay off. Don't flash it." };
-  if (panel !== "WF")
-    return { cls: "bad", title: `Right chip, but the ${panel} display is not supported yet`, chip: "Dialog DA14585", panel,
+  const experimental = EXPERIMENTAL.includes(panel);
+  if (panel !== "WF" && !experimental)
+    return { cls: "bad", title: `Right chip, but the ${panel} display is not supported`, chip: "Dialog DA14585", panel,
              more: "Bluetooth would work, but the screen would keep its last picture." };
-  const other = f.fw !== TESTED_FW;
+  const version = f.fw === TESTED_FW ? "" :
+    `The install was tested from stock ${TESTED_FW} only, and this clock has ${f.fw || "an unknown version"}. `;
+  if (experimental)
+    return { cls: "warn", title: `The open firmware fits, but the ${panel} display is experimental`,
+             chip: "Dialog DA14585", panel, link: REPORT,
+             more: `This firmware was never tried on a real clock with the ${panel} display, only in an emulator. The screen may stay ` +
+                   "as it is, miss segments or look wrong. " + version +
+                   "If you want to try it, note the display type first, then follow docs/install.md, step by step." };
   return { cls: "ok", title: "Yes, the open firmware fits", chip: "Dialog DA14585", panel,
-           more: (other ? `The install was tested from stock ${TESTED_FW} only, and this clock has ${f.fw || "an unknown version"}. ` : "") +
-                 "Follow docs/install.md, step by step." };
+           more: version + "Follow docs/install.md, step by step." };
 }
 
 // true / false, or null when the answer is an error other than "no such service"
@@ -344,7 +357,7 @@ async function checkDevice() {
   const g = $("check-grid"); g.textContent = "";
   row(g, "Chip", r.chip);
   if (!f.open) {
-    row(g, "Display type", r.panel || "unknown");
+    row(g, "Display type", (r.panel || "unknown") + (r.cls === "warn" ? " (experimental)" : ""), r.cls === "warn" ? "warn" : "");
     row(g, "Hardware revision", f.hw || "not readable");
     row(g, "Stock firmware", f.fw || "not readable");
   }
@@ -548,8 +561,9 @@ $("set-f").onclick = () => setUnits(0x01);
 
 // --- open firmware status --------------------------------------------------------------------
 const RESET = ["unknown", "power-on", "watchdog / fault", "software"];
-const DISPLAY = ["not started yet", "WF panel driven", "other panel (not driven)",
+const DISPLAY = ["not started yet", "driven", "other panel (not driven)",
                  "hardware record unreadable", "none (MINIMAL)"];
+const PANEL = { 0: "WF", 1: "LN", 2: "W2", 3: "W3", 6: "A1" };
 const RECOVERY = ["normal", "recovery window", "held", "debounce", "safe mode"];
 const NOT_ACTIVE = ["", "no flash layout", "own bank unknown", "other bank not bootable",
                     "counters full", "counters unknown", "SUOTA started", "rolled back"];
@@ -591,7 +605,9 @@ async function readFw() {
       row(g, "Battery voltage", mv ? `${mv} mV` : "–");
       row(g, "Last reset", RESET[u8(9)] || u8(9));
       if (dg.byteLength >= 24) {
-        row(g, "Display", DISPLAY[u8(21)] || u8(21));
+        const pt = u8(20) >> 4;       // panel type of the hardware record
+        row(g, "Display", (DISPLAY[u8(21)] || u8(21)) + ([1, 2, 4].includes(u8(21))
+            ? `, panel type ${pt}${PANEL[pt] ? ` (${PANEL[pt]})` : ""}` : ""));
         const bf = u8(22);
         row(g, "Image", (bf & 1 ? "MINIMAL (recovery)" : "FULL") +
             (bf & 0x40 ? ", e-ink test" : "") + (bf & 0x20 ? ", recovery test" : "") +
@@ -603,10 +619,14 @@ async function readFw() {
         row(g, "Recovery mode", `${RECOVERY[u8(24)] || u8(24)}, crash counter ${u8(25)}`);
       if (dg.byteLength >= 34 && !(u8(22) & 1)) {   // e-ink refresh waits since boot (not MINIMAL)
         const na = dg.getUint16(32, true);
-        row(g, "E-ink waits ended by BUSY", String(dg.getUint16(28, true)));
-        row(g, "E-ink waits ended by timer", String(dg.getUint16(30, true)) +
-            " (BUSY late or stuck low)");
-        row(g, "E-ink waits not armed", `${na} (BUSY high at DRF)`, na ? "bad" : "");
+        if (u8(20) >> 4 === 6)        // A1 uses only this counter, and for something else
+          row(g, "E-ink updates given up", `${dg.getUint16(30, true)} (BUSY stayed low)`);
+        else {
+          row(g, "E-ink waits ended by BUSY", String(dg.getUint16(28, true)));
+          row(g, "E-ink waits ended by timer", String(dg.getUint16(30, true)) +
+              " (BUSY late or stuck low)");
+          row(g, "E-ink waits not armed", `${na} (BUSY high at DRF)`, na ? "bad" : "");
+        }
       }
       if (u8(8) === 0xFF) row(g, "RTC", "did not answer at boot", "bad");
       else if (u8(8) === 1) row(g, "RTC", "had lost power at boot (time was unset)");

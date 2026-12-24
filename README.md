@@ -24,9 +24,13 @@ Two different devices are sold as "LYWSD02" / "LYWSD02MMC". Go by the chip, not 
 | `miaomiaoce.sensor_ht.o2`, `miaomiaoce.sensor_ht.t8` | Telink TLSR825x | **no**: see [pvvx's page](https://pvvx.github.io/LYWSD02MMC/) (wired programmer only) |
 
 A Dialog unit exposes the SUOTA service `0xFEF5` over Bluetooth. Its hardware revision (Device
-Information, `2a27`) names the display type: this firmware drives **`F2_WF`** only. With any other
-display (`F2_LN`, for example) the clock would work over Bluetooth, but the screen would keep its last
-picture.
+Information, `2a27`) names the display type after the `_`, for example `F2_WF`:
+
+| Display type | This firmware |
+|---|---|
+| `WF` | works, in daily use |
+| `LN`, `W2`, `W3`, `A1` | **experimental**: checked only in an emulator, never on a real clock. If you try it, [tell us what you see](docs/install.md#if-your-display-is-not-wf) |
+| any other | not supported: the clock would work over Bluetooth, but the screen would keep its last picture |
 
 **The easy way to check:** open the **[LYWSD02 page](https://hsw.github.io/LYWSD02-open/)** in Chrome or
 Edge and connect to the clock. It names the chip and the display and says whether the firmware fits. It changes
@@ -54,8 +58,9 @@ Not implemented: measurement history, Mi Home, the countdown overlay.
   records included. That is how you save your copy of the stock firmware. Keep it on only for the
   install; the clock firmware has no such function.
 - **Tested on one clock.** The upload, both rollback paths, the display and daily use were checked on
-  a single `F2_WF` unit with stock 1.1.2_0097. Other flash layouts are handled and tested only in the
-  emulator.
+  a single `F2_WF` unit with stock 1.1.2_0097. The display types LN, W2, W3 and A1 have only been
+  compared with the stock firmware in the emulator. Other flash layouts are handled and tested only
+  there.
 - **An image that hangs before the boot guard runs can only be fixed over SWD**
   ([`docs/debug-access.md`](docs/debug-access.md)).
 - Battery life has not been measured ([`docs/power.md`](docs/power.md)).

@@ -6,7 +6,10 @@ the next one relies on it. **If a check fails, stop there.**
 
 Before you start:
 
-- Check that the clock is the Dialog variant with a `WF` display ([README](../README.md)).
+- Check that the clock is the Dialog variant and which display it has
+  ([README](../README.md#is-this-your-clock)). The install was tested with a `WF` display only. `LN`,
+  `W2`, `W3` and `A1` are experimental: read [If your display is not WF](#if-your-display-is-not-wf)
+  first. On any other type the clock firmware leaves the screen as it is.
 - Put in fresh CR2032 cells. The boot guard ignores boots below 2.4 V.
 - Close other Bluetooth sessions to the clock: it accepts one connection.
 - Decide what you would do if the clock stops answering. The last resort is SWD
@@ -40,6 +43,10 @@ uv run --with bleak python -I tools/ble/suota_probe.py --address X
 
 The first reads the time, units, battery and live readings. The second checks that the clock accepts
 uploads; it stops before anything is written. The project was tested against stock `1.1.2_0097`.
+
+Write down the hardware revision (`F2_WF`, for example) and the stock version. The
+[LYWSD02 page](https://hsw.github.io/LYWSD02-open/) shows both. Our firmware does not report them: its
+own hardware revision reads `DA14585`.
 
 If you want to keep the measurement history, export it now with `tools/ble/stock_history.py`.
 
@@ -82,7 +89,9 @@ All of this must hold:
 - the other bank is valid, holds the stock version, and its CRC is **OK**;
 - both bank offsets are shown (`0x4000` and `0x1F000` on our unit);
 - the flash JEDEC ID is not all `00` or `FF`, the size is `0x80000`, firewall refusals are 0;
-- the display type is `0` (WF). For another type the clock firmware leaves the screen off.
+- the panel type, after `display: none (MINIMAL)`, is one the clock firmware drives: `0` WF, or the
+  experimental `1` LN, `2` W2, `3` W3 and `6` A1 ([below](#if-your-display-is-not-wf)). On any other type
+  the clock firmware leaves the screen alone.
 
 An inactive guard means there is no way back from this image. Don't go on; open an issue with the
 output, but remove the clock's address from it first.
@@ -128,10 +137,41 @@ retries.
 
 For the first 10 s the clock is in its recovery window. Then the display starts and it advertises as
 `LYWSD02-open`. After 30 s run the two commands of step 4 again: the guard is active and the boot is
-survived.
+survived, and the display is `driven`, with the same panel type in brackets. `skipped` means that
+the firmware leaves the screen alone.
 
 Set the time with [`tools/web`](../tools/web/README.md) or `tools/ble/restore_time.py --address X`. Home Assistant
 finds the clock through its BTHome integration.
+
+## If your display is not WF
+
+The firmware also has code for the display types `LN`, `W2`, `W3` and `A1`. In the emulator the
+updates of `LN` and `A1` are the same as stock's, except that we don't clear the screen at boot and
+don't wait forever for an `A1` display that stays busy. `W2` and `W3` get the sequence that works on
+`WF`, with stock's own waveforms. **Nobody has tried any of them on a real clock.** The screen may
+stay as it is, show a wrong picture or lose segments. Install only if you can live with that until you
+[go back to stock](#back-to-stock), which needs no screen.
+
+We assume that these clocks have the same glass as WF, so the screen should look like the drawing on
+the [LYWSD02 page](https://hsw.github.io/LYWSD02-open/) when you connect to the clock.
+
+What to look at, for at least an hour:
+
+- **The first picture**, about 15 s after the boot. If it has a small digit right of the minutes, a
+  second picture without the digit follows about 15 s later.
+- **Minute updates:** do segments turn on but never off, so that old digits stay under the new ones?
+- **The full refresh** at :00 and :30: does it clean the picture up?
+- **The picture itself:** is it inverted (light digits on a dark screen), faint or uneven? Are segments
+  missing, or lit in the wrong place?
+
+Please [open an issue](https://github.com/hsw/LYWSD02-open/issues), also if everything works. Include:
+
+- the hardware revision `2a27` (`F2_LN`, for example) and the stock version, both from before the
+  install (step 2);
+- the output of the two commands of step 4, **without the clock's address**;
+- what you saw, with photos: one after a minute update and one after a full refresh.
+
+If the picture is wrong, a rollback brings the stock screen back.
 
 ## Later updates
 

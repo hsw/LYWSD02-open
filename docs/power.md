@@ -11,12 +11,12 @@ marked [I]; only a measurement will settle it.
 | wake-ups while idle | about 123 per minute (1 s tick + 1 s advertising) [I] | about 16 per minute [I] |
 | advertising interval | 1000 ms | 5000 ms (100 ms for 10 s after every reset) |
 | advertising data | rewritten every second | rewritten once a minute |
-| panel on per partial update | about 2.6 s, fixed wait | about 1.3 s, ends on BUSY |
+| panel on per partial update (WF) | about 2.6 s, fixed wait | about 1.3 s, ends on BUSY |
 | SPI flash | never in deep power-down outside SUOTA | deep power-down after every access |
 | RTC clock output | left at its power-on state | off |
 | UART log | always on | only in `UART_LOG=1` debug builds |
 | connection parameters | 30-40 ms | 10-20 ms: **worse, to fix** |
-| panel pins between updates | driven | floating inputs: **to fix** |
+| panel pins between updates | driven | WF, W2, W3: floating inputs, **to fix**; LN, A1: driven |
 | sensor and RTC bus pins | parked | floating inputs: **to fix** |
 
 ## Vendor guidance (datasheet 3v4 §3.3/§4.5, DA1458x Known Limitations)

@@ -8,7 +8,8 @@ Our code and documents are [MIT](../LICENSE), with one exception, below. A permi
 a proprietary library, which a copyleft licence would not allow in a distributed binary.
 
 One directory is **not** MIT: `fw/third_party/xiaomi-lywsd02-waveforms/`. It holds the e-ink waveform
-tables, copied from the stock firmware because the display can't be driven without them. Nobody gave
+tables of panel types WF, LN, W2 and W3, copied from the stock firmware because these displays can't be
+driven without them. Nobody gave
 permission for that. Its `LICENSE` says so, `WHENCE` records the source, and a rights holder can have
 it removed by opening an issue. Without the directory the build extracts the same tables from your
 own stock image (`STOCK_IMG`).
