@@ -5,13 +5,15 @@
 #
 # Phase 1 builds MINIMAL, FULL and RECOVERY_TEST images into a fresh fw/out-verify-<ts>/
 # (Docker, make -j), plus FULL with UART_LOG=1 (the debug variant, so the log path keeps
-# building without warnings and booting in the emulator). Phase 2 runs every check against exactly those files: host tests,
-# GATT checks, driver tests, tools/ble pytest, the uploader dry run, every emulator suite,
-# fw/qa (static analysis, sanitizers, fuzzing) and CBMC. The emulator suites run in the
-# bench's default ROM mode: Python stand-ins for the mask ROM, or the real ROM when dumps/
-# holds your own dump of it (tools/emu/README.md); then they run once more with
-# LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader starts every image with
-# the clock's own bootloader (LYWSD02_BOOTLOADER). test_eink_diff needs the stock image (STOCK_IMG). Checks whose private input is missing are listed as skipped.
+# building without warnings and booting in the emulator). Phase 2 runs every check against
+# exactly those files: host tests, GATT checks, driver tests, tools/ble pytest, the uploader
+# dry run, every emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and CBMC. The
+# emulator suites run in the bench's default ROM mode: Python stand-ins for the mask ROM, or
+# the real ROM when dumps/ holds your own dump of it (tools/emu/README.md); then they run
+# once more with LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader
+# starts all four images with the clock's own bootloader (LYWSD02_BOOTLOADER, or the start of
+# the flash dump LYWSD02_DUMP). test_eink_diff needs the stock image (STOCK_IMG). Checks
+# whose private input is missing are listed as skipped.
 #
 # The SDK: sdk/dialog-6.0.12, or SDK_ROOT=<path>.
 # Phase 3 compares fw/qa findings
@@ -24,11 +26,20 @@ set -uo pipefail
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 IMG=lywsd02-build
+# The jobs run in $REPO, so a relative path given by the caller must become absolute here.
+abspath() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+for v in SDK_ROOT STOCK_IMG LYWSD02_ROM LYWSD02_BOOTLOADER LYWSD02_DUMP; do
+    case $v=${!v:-} in
+    "$v=" | LYWSD02_ROM=[oO][fF][fF]) ;;
+    *) export "$v=$(abspath "${!v}")" ;;
+    esac
+done
 export SDK_ROOT=${SDK_ROOT:-$REPO/sdk/dialog-6.0.12}
 export STOCK_IMG=${STOCK_IMG:-$REPO/stock/chameleon_plus_wf.img}
-ROM_DUMP=$REPO/dumps/rom_00000000_00020000.bin
-export LYWSD02_BOOTLOADER=${LYWSD02_BOOTLOADER:-$REPO/dumps/bootloader_00000000_000018b0.bin}
-[ -n "${LYWSD02_ROM:-}" ] && ROM_DUMP=$LYWSD02_ROM
+ROM_DUMP=${LYWSD02_ROM:-$REPO/dumps/rom_00000000_00020000.bin}
+# test_bootloader's input, by the rules of the script itself
+BOOTLOADER=${LYWSD02_BOOTLOADER:-$REPO/dumps/bootloader_00000000_000018b0.bin}
+FLASH_DUMP=${LYWSD02_DUMP:-$REPO/dumps/flash_00000000_00040000.bin}
 RUN=(docker run --rm -v "$REPO":/work -v "$SDK_ROOT":/work/sdk/dialog-6.0.12:ro $IMG)
 md5of() { if command -v md5 >/dev/null; then md5 -q "$1"; else md5sum "$1" | cut -d' ' -f1; fi; }
 sizeof() { wc -c <"$1" | tr -d ' '; }
@@ -89,8 +100,8 @@ run_job() {
         IFS=: read -r _ v t lay rom <<<"$name"
         [ "$v" = min ] && base=lywsd02-rec
         LYWSD02_ROM="${rom:-${LYWSD02_ROM:-}}" LYWSD02_EMU_LAYOUT="${lay:-sdk}" \
-            LYWSD02_ELF="$VERIFY_OUT/$v/$base.elf" uv run --quiet --script \
-            "tools/emu/test_$t.py" >"$log" 2>&1 || rc=$?
+            LYWSD02_ELF="$VERIFY_OUT/$v/$base.elf" LYWSD02_IMG="$VERIFY_OUT/$v/$base.img" \
+            uv run --quiet --script "tools/emu/test_$t.py" >"$log" 2>&1 || rc=$?
         if grep -qE "FINDING|Traceback" "$log"; then rc=${rc/#0/1}; fi
         if [ "$t" = eink_diff ]; then
             msg="$(grep -c 'identical: True' "$log") identical, $(grep -c 'identical: False' "$log") differ"
@@ -98,6 +109,8 @@ run_job() {
         else
             msg=$(grep -E "^ *[0-9]+/[0-9]+ checks passed" "$log" | tail -1 | tr -s ' ')
             grep -qE "^ *([0-9]+)/\1 checks passed" "$log" || rc=${rc/#0/1}
+            # its jobs exist only if it has its input: a skip (0/0) is an error there
+            [ "$t" = bootloader ] && grep -qE "^ *0/0 checks" "$log" && rc=${rc/#0/1}
         fi
         msg="$msg [$(grep -m1 -oE "ROM mode: [a-z]+" "$log")]" ;;
     qa)
@@ -128,12 +141,13 @@ while [ $# -gt 0 ]; do
     --no-qa) QA=0 ;;
     --no-cbmc) CBMC=0 ;;
     --no-emu) EMU=0 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
 [ -d "$SDK_ROOT/sdk" ] || { echo "no Dialog SDK at $SDK_ROOT (see README.md)" >&2; exit 2; }
+[ $EMU = 0 ] || [ -z "${LYWSD02_BOOTLOADER:-}" ] || [ -f "$BOOTLOADER" ] || { echo "no bootloader at $BOOTLOADER" >&2; exit 2; }
 command -v parallel >/dev/null || { echo "GNU parallel missing: brew install parallel" >&2; exit 2; }
 
 export VERIFY_OUT="$REPO/fw/out-verify-$(date +%Y%m%d-%H%M%S)" VERIFY_FUZZ=$FUZZ
@@ -155,18 +169,23 @@ if [ $EMU = 1 ]; then
         [ $v != min ] && jobs+=("emu:$v:eink_busy" "emu:$v:meas")
         [ $v != min ] && [ -f "$STOCK_IMG" ] && jobs+=("emu:$v:eink_diff" "emu:$v:eink_diff:sdk:off")
         [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom")
-        if [ -f "$LYWSD02_BOOTLOADER" ]; then
-            jobs+=("emu:$v:bootloader:sdk" "emu:$v:bootloader:xiaomi")
-            [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:bootloader:sdk:off")
-        fi
     done
     jobs+=("emu:log:recovery:sdk" "emu:log:boot_guard:sdk")   # the UART_LOG=1 debug build
+    if [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ]; then
+        for v in full rt min log; do
+            for lay in sdk xiaomi; do
+                jobs+=("emu:$v:bootloader:$lay")
+                [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:bootloader:$lay:off")
+            done
+        done
+    fi
 fi
 [ $QA = 1 ] && jobs+=(qa)
 [ $CBMC = 1 ] && jobs+=(cbmc)
 
 [ -f "$ROM_DUMP" ] || echo "skipped: test_rom and the native-ROM runs (no ROM dump, $ROM_DUMP)"
-[ -f "$LYWSD02_BOOTLOADER" ] || echo "skipped: test_bootloader (no bootloader, $LYWSD02_BOOTLOADER)"
+[ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ] \
+    || echo "skipped: test_bootloader (no bootloader, $BOOTLOADER, and no flash dump, $FLASH_DUMP)"
 [ -f "$STOCK_IMG" ] || echo "skipped: test_eink_diff and the stock font check (no stock image, $STOCK_IMG)"
 echo "== phase 2: ${#jobs[@]} checks, up to $JOBS at a time"
 "${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-check" "$SELF" job ::: "${jobs[@]}" || fail=1

@@ -23,6 +23,9 @@ no arch_printf and no HAL): arch_printf (captured), patch_func (off mode only),
 hal_delay_us/hal_delay_ms (recorded as markers, the fake clock advances).
 ROM mode (rommodel): the app's arch_rom_init() runs right after the load (system_init
 order: before periph_init), and patch_func() runs natively inside periph_init.
+
+test_bootloader.py is the exception: there the clock's own bootloader loads the image, and
+the firmware is entered at its reset vector (new_emu(rom_init=False)).
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ import zlib
 from pathlib import Path
 from typing import Callable
 
+from bootloader_model import CODE_OFFSET
 from emu_core import REPO, SYSRAM_BASE, POR_TIMER_REG, Emu, ElfImage
 from flashmodel import Da14585Spi, SpiNorFlash, wire_cs
 
@@ -42,7 +46,8 @@ IMG_PATH = Path(os.environ.get("LYWSD02_IMG", ELF_PATH.with_suffix(".img")))
 STOCK_IMG_PATH = Path(os.environ.get("STOCK_IMG", REPO / "stock/chameleon_plus_wf.img"))
 
 # Bank offsets of the synthetic flash of the test benches: the stock image in bank 1
-# (product header offset1), ours in bank 2 (offset2).
+# (product header offset1), ours in bank 2 (offset2). test_bootloader.py puts the lower
+# offset first instead, so there ours is bank 1 in the xiaomi layout.
 #   LYWSD02_EMU_LAYOUT=sdk (default): 0x08000 / 0x20000, the SDK's 32 KB-bootloader layout;
 #   LYWSD02_EMU_LAYOUT=xiaomi: the offsets of the real product header (0x4000, 0x1F000;
 #     the Xiaomi bootloader is 0x18B0 bytes), ours at 0x4000, stock at 0x1F000 (the real
@@ -56,12 +61,13 @@ else:
     raise SystemExit(f"LYWSD02_EMU_LAYOUT={EMU_LAYOUT!r}: use sdk or xiaomi")
 BOOT_END = min(0x6000, STOCK_OFF, OUR_OFF)      # bootloader placeholder [0, BOOT_END)
 # flash dump of a real unit (first 256 KB; private, not in git): skipped when absent
-REAL_DUMP_PATH = Path(os.environ.get("LYWSD02_DUMP",
-                                     REPO / "dumps/flash_00000000_00040000.bin"))
+REAL_DUMP_PATH = Path(os.environ.get("LYWSD02_DUMP")
+                      or REPO / "dumps/flash_00000000_00040000.bin")
 # the clock's own secondary bootloader (private, not in git): test_bootloader.py
-BOOTLOADER_PATH = Path(os.environ.get("LYWSD02_BOOTLOADER",
-                                      REPO / "dumps/bootloader_00000000_000018b0.bin"))
+BOOTLOADER_PATH = Path(os.environ.get("LYWSD02_BOOTLOADER")
+                       or REPO / "dumps/bootloader_00000000_000018b0.bin")
 PROTECTED_STARTS = (0x36000, 0x49000, 0x4C000)
+POR_RESET_VALUE = 0x18        # POR_TIMER_REG after a power-on reset
 
 
 def suota_window(off: int, other: int) -> tuple[int, int]:
@@ -69,6 +75,17 @@ def suota_window(off: int, other: int) -> tuple[int, int]:
     other bank, a protected region, 0x40000 or off + 0x17000, sector aligned)."""
     lim = min([0x40000, off + 0x17000] + [x for x in (other, *PROTECTED_STARTS) if x > off])
     return off, lim & ~0xFFF
+
+
+CRC_BREAK_OFF = 0x1000        # code byte that with_header(break_crc=True) changes
+
+
+def make_image(code: bytes, imageid: int, version: bytes, crc: int | None = None,
+               encryption: int = 0) -> bytes:
+    """A valid Dialog image header, then the code. crc: another CRC than the right one."""
+    head = struct.pack("<2sBBII16sIB", b"pQ", 0xAA, imageid, len(code),
+                       zlib.crc32(code) if crc is None else crc, version, 0, encryption)
+    return head.ljust(CODE_OFFSET, b"\xff") + code
 
 
 def stock_image() -> bytes:
@@ -79,8 +96,21 @@ def stock_image() -> bytes:
     if STOCK_IMG_PATH.is_file():
         return STOCK_IMG_PATH.read_bytes()
     code = b"".join(hashlib.sha256(b"stand-in %d" % i).digest() for i in range(70556 // 32 + 1))[:70556]
-    head = struct.pack("<2sBBII16sIB", b"pQ", 0xAA, 0xFF, len(code), zlib.crc32(code), b"0097", 0, 0)
-    return head.ljust(64, b"\xff") + code
+    return make_image(code, 0xFF, b"0097")
+
+
+def with_header(img: bytes, valid: int | None = None, imageid: int | None = None,
+                break_crc: bool = False) -> bytes:
+    """The image with another valid flag, another image id or code that fails its CRC;
+    everything that is not named stays as it is."""
+    out = bytearray(img)
+    if valid is not None:
+        out[2] = valid
+    if imageid is not None:
+        out[3] = imageid
+    if break_crc:
+        out[CODE_OFFSET + CRC_BREAK_OFF] ^= 0x01
+    return bytes(out)
 
 
 _elf_cache: dict[Path, ElfImage] = {}
@@ -112,7 +142,7 @@ def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = No
         e.stack_top = elf.addr("__StackTop")
     e.load_raw(SYSRAM_BASE, payload)
     if power_on:
-        e.regs[POR_TIMER_REG] = 0x18          # reset value after a power-on reset
+        e.regs[POR_TIMER_REG] = POR_RESET_VALUE
     if elf.has("arch_printf"):
         e.stub_printf(elf.addr("arch_printf"))
     if e.rom is None:
@@ -205,6 +235,16 @@ SYSINIT_STUBS = {
 }
 
 
+def stub_sysinit(e: Emu, extra_stubs: dict[str, str] | None = None) -> dict[str, str]:
+    """Stub SYSINIT_STUBS (and extra_stubs). Returns the stubs used: name -> reason."""
+    used = {}
+    for name, why in {**SYSINIT_STUBS, **(extra_stubs or {})}.items():
+        if e.elf.has(name):
+            e.stub(e.elf.addr(name), name, lambda _e: 0)
+            used[name] = why
+    return used
+
+
 def system_init_native(e: Emu, extra_stubs: dict[str, str] | None = None) -> dict[str, str]:
     """ROM mode: run the SDK's own system_init() natively: watchdog, GPIO, reset cause,
     arch_rom_init, periph_init (patch_func, boot guard), ble_init (rwip_init: kernel,
@@ -212,11 +252,7 @@ def system_init_native(e: Emu, extra_stubs: dict[str, str] | None = None) -> dic
     -> ke_timer_set), lld_sleep_init. Returns the stubs used: name -> reason."""
     if e.rom is None:
         raise RuntimeError("system_init_native needs ROM mode")
-    used = {}
-    for name, why in {**SYSINIT_STUBS, **(extra_stubs or {})}.items():
-        if e.elf.has(name):
-            e.stub(e.elf.addr(name), name, lambda _e: 0)
-            used[name] = why
+    used = stub_sysinit(e, extra_stubs)
     fcall(e, "system_init")
     return used
 

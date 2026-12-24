@@ -244,7 +244,7 @@ class Rx:
             for line in self.e.printf:
                 print(f"      | {line}")
             for op in self.ops():
-                print(f"      flash: {op}")
+                print(f"      flash: {op} {op.sent[:16].hex()}")
 
 
 def xor_all(b: bytes) -> int:

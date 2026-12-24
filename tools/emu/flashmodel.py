@@ -43,12 +43,14 @@ class FlashOp:
     addr: int = 0
     length: int = 0
     detail: str = ""
-    before: bytes = b""          # program: bytes before (for the AND check)
-    after: bytes = b""
+    before: bytes = field(default=b"", repr=False)  # program: bytes before (for the AND check)
+    after: bytes = field(default=b"", repr=False)
+    sent: bytes = field(default=b"", repr=False)    # program: the bytes on the bus, the last 256 at most
 
     def __str__(self):
+        """Addresses and lengths, never the data: failure messages end up in public CI logs."""
         if self.kind in ("program", "erase"):
-            return f"{self.kind:7} {self.addr:#07x}..{self.addr + self.length - 1:#07x} ({self.length} B) {self.detail}"
+            return f"{self.kind:7} {self.addr:#07x}..{self.addr + self.length - 1:#07x} ({self.length} B) {self.detail}".rstrip()
         return f"{self.kind:7} {self.detail}"
 
 
@@ -171,7 +173,7 @@ class SpiNorFlash:
         elif op == 0x01:
             if self.wel and len(c) >= 2:
                 self.status_extra = c[1] & 0xFC
-                self.log.append(FlashOp("wrsr", detail=f"WRSR {c[1:].hex()}"))
+                self.log.append(FlashOp("wrsr", detail=f"WRSR ({len(c) - 1} B)"))
                 self.busy_left = self.busy_polls
             else:
                 self.log.append(FlashOp("refused", detail="WRSR without WEL"))
@@ -206,9 +208,8 @@ class SpiNorFlash:
             after.append(self.data[a])
         wrap = (addr & (PAGE - 1)) + len(payload) > PAGE
         self.log.append(FlashOp("program", addr, len(payload),
-                                f"data {payload[:16].hex()}{'..' if len(payload) > 16 else ''}"
-                                + (" (WRAPPED in page)" if wrap else ""),
-                                bytes(before), bytes(after)))
+                                "(WRAPPED in page)" if wrap else "",
+                                bytes(before), bytes(after), payload))
         self.wel = False
         self.busy_left = self.busy_polls
 

@@ -10,7 +10,8 @@ What is emulated
     set, reset and mode registers, with edge listeners), the SPI controller (via
     flashmodel.Da14585Spi), SYS_CTRL_REG (a software reset stops the run), SYS_STAT_REG
     (every power domain reports "up"); every other register is a plain register file
-    that accepts writes and reads back the last value written;
+    that accepts writes and reads back the last value written, plus the bits a test
+    declares as always set (Emu.status_bits, e.g. a clock-ready flag);
   * the mask ROM, in one of two modes (rommodel.rom_config(), env LYWSD02_ROM):
     - off (no verified dump): 0x07F00000-0x07FBFFFF is NOT available: a code hook traps
       every instruction fetch in that range, runs a Python stub for the ROM symbol (a
@@ -263,7 +264,7 @@ class Emu:
     max_insns: int = 20_000_000
     rom: RomImage | None | bool = True # True: per LYWSD02_ROM; False/None: off; or an image
     poll_limit: int = POLL_LIMIT
-    timeout_s: float | None = None     # wall-clock limit per call(); None: none
+    timeout_s: float | None = None     # wall-clock limit per call() or run(); None: none
 
     def __post_init__(self):
         rommodel.announce()
@@ -388,7 +389,8 @@ class Emu:
         (0x07FC0000 + addr) instead of stopping the run. Opt-in (stock: see
         rommodel.py); every write through the alias is recorded in remap0_writes as
         (addr, size, value, pc). Unicorn does not invalidate translated blocks at
-        0x07FC0000 for a write through the alias (no code is written that way here)."""
+        0x07FC0000 for a write through the alias, so code that has already run must not be
+        replaced that way."""
         self.uc.mem_map_ptr(0, SYSRAM_SIZE, UC_PROT_ALL, ctypes.addressof(self._sysram))
         self.remap0_writes = []
 
@@ -451,15 +453,13 @@ class Emu:
                 return v
         if addr == SYS_STAT_REG:
             return 0x00FF            # every power domain up, XTAL settled
+        def reg16(a):
+            return self.regs.get(a, 0) | self.status_bits.get(a, 0)
         if self.mmio_log is not None:
-            self.mmio_log.append(("r", addr, self.regs.get(addr, 0)))
-        if addr in self.status_bits:
-            return self.regs.get(addr, 0) | self.status_bits[addr]
-        if addr not in self.regs:
+            self.mmio_log.append(("r", addr, reg16(addr)))
+        if addr not in self.regs and addr not in self.status_bits:
             self.unknown_regs[addr] = self.unknown_regs.get(addr, 0) + 1
-        if size == 4:
-            return self.regs.get(addr, 0) | (self.regs.get(addr + 2, 0) << 16)
-        return self.regs.get(addr, 0)
+        return reg16(addr) | (reg16(addr + 2) << 16 if size == 4 else 0)
 
     def _mmio_write(self, uc, off, size, value, _ud):
         if self._poll_v:
@@ -873,6 +873,21 @@ class Emu:
         self.stub(addr, "printf", fn)
 
     # ---- running --------------------------------------------------------------------
+    def _start(self, start: int, stop: int, max_insns: int | None, timeout_s: float | None,
+               what: str = "") -> int:
+        """Run from `start` until PC == stop, a stop request or a limit; return the PC."""
+        uc = self.uc
+        self.reset_requested = False
+        t = timeout_s if timeout_s is not None else self.timeout_s
+        try:
+            uc.emu_start(start | 1, stop & ~1, timeout=int(t * 1e6) if t else 0,
+                         count=max_insns or self.max_insns)
+        except UcError as ex:
+            pc = uc.reg_read(UC_ARM_REG_PC)
+            raise EmuError(f"{what}{ex} at pc={pc:#x} ({self.symbolize(pc)})") from ex
+        self._raise_pending()
+        return uc.reg_read(UC_ARM_REG_PC)
+
     def call(self, addr: int, *args: int, sp: int | None = None, max_insns: int | None = None,
              timeout_s: float | None = None) -> int:
         """Call the Thumb function at `addr` with up to 4 integer args; return r0.
@@ -888,17 +903,8 @@ class Emu:
         for r, v in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
             uc.reg_write(r, v & 0xFFFFFFFF)
         uc.reg_write(UC_ARM_REG_LR, RET_MAGIC | 1)
-        self.reset_requested = False
-        try:
-            t = timeout_s if timeout_s is not None else self.timeout_s
-            uc.emu_start(addr | 1, RET_MAGIC, timeout=int(t * 1e6) if t else 0,
-                         count=max_insns or self.max_insns)
-        except UcError as ex:
-            pc = uc.reg_read(UC_ARM_REG_PC)
-            raise EmuError(f"call {addr:#x} ({self.symbolize(addr)}): {ex} at pc={pc:#x} "
-                           f"({self.symbolize(pc)})") from ex
-        self._raise_pending()
-        pc = uc.reg_read(UC_ARM_REG_PC)
+        pc = self._start(addr, RET_MAGIC, max_insns, timeout_s,
+                         f"call {addr:#x} ({self.symbolize(addr)}): ")
         if pc != RET_MAGIC and not self.reset_requested:
             raise EmuError(f"call {addr:#x} ({self.symbolize(addr)}) did not return: "
                            f"instruction budget {max_insns or self.max_insns} used up at "
@@ -910,15 +916,21 @@ class Emu:
             err, self._pending_error = self._pending_error, None
             raise err
 
+    def run(self, start: int, stop: int, max_insns: int | None = None,
+            timeout_s: float | None = None) -> str:
+        """Run from `start` with the registers as they are. Returns "reached" (PC == stop),
+        "reset" (the code reset the chip) or "hang" (budget or wall-clock limit used up)."""
+        pc = self._start(start, stop, max_insns, timeout_s)
+        if self.reset_requested:
+            return "reset"
+        return "reached" if pc == stop & ~1 else "hang"
+
     def run_until(self, start: int, stop: int, max_insns: int | None = None):
         """Run from `start` until PC == stop (e.g. Keil __scatterload until main)."""
         self.uc.reg_write(UC_ARM_REG_SP, self.stack_top)
         self.uc.reg_write(UC_ARM_REG_LR, RET_MAGIC | 1)
-        self.uc.emu_start(start | 1, stop & ~1, count=max_insns or self.max_insns)
-        self._raise_pending()
-        pc = self.uc.reg_read(UC_ARM_REG_PC)
-        if pc != stop & ~1:
-            raise EmuError(f"run_until {stop:#x} stopped at {pc:#x}")
+        if self.run(start, stop, max_insns) != "reached":
+            raise EmuError(f"run_until {stop:#x} stopped at {self.uc.reg_read(UC_ARM_REG_PC):#x}")
 
     stack_top: int = 0x07FD45F0
 

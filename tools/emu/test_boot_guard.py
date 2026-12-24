@@ -62,7 +62,7 @@ from flashmodel import JEDEC_UNKNOWN_4MBIT, JEDEC_W25X20CL, FlashOp, SpiNorFlash
 from emu_core import EmuError
 from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, OUR_OFF,
                      REAL_DUMP_PATH, STOCK_OFF, build_id, stock_image, elf_payload, fcall,
-                     is_minimal, new_emu, our_elf)
+                     is_minimal, new_emu, our_elf, with_header)
 from fwstatus import (APP_DISP_NONE, APP_DISP_PENDING, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE,
                       APP_DISP_WF, decode_boot_status, decode_diag)
 
@@ -103,15 +103,11 @@ def build_flash(jedec=JEDEC_UNKNOWN_4MBIT, *, other_valid=True, other_crc_ok=Tru
     d[HWCFG:HWCFG + 9] = hwcfg if hwcfg is not None else \
         bytes([0xF2, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])   # byte1 0x00: panel WF
 
-    stock = bytearray(stock_image())
-    if not other_valid:
-        stock[2] = 0x00                                # invalidated header
-    if not other_crc_ok:
-        stock[64 + 0x1000] ^= 0x01                     # code no longer matches its CRC
+    stock = with_header(stock_image(), valid=None if other_valid else 0x00,
+                        break_crc=not other_crc_ok)
     d[BANK_A:BANK_A + len(stock)] = stock
 
-    ours = bytearray(IMG_PATH.read_bytes())
-    ours[3] = 0x00                                     # SUOTA: imageid = other + 1
+    ours = bytearray(with_header(IMG_PATH.read_bytes(), imageid=0x00))   # SUOTA: other + 1
     if our_reserved is not None:
         ours[33:64] = our_reserved
     d[BANK_B:BANK_B + len(ours)] = ours
@@ -348,7 +344,7 @@ def finish(dev: Device):
             for line in b.printf:
                 print(f"      | {line}")
         for op in dev.flash.log:
-            print(f"      flash: {op}")
+            print(f"      flash: {op} {op.sent[:16].hex()}")
 
 
 def scenario_survive():
