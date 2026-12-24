@@ -8,7 +8,8 @@
  *      (same result as the stock clock face)
  *   2. raw state  --eink_raw_render()-->  17-byte segment frame (same result as stock)
  *   3. frame  --eink_job_step() / eink_update()-->  panel (UC81xx-like controller, 9-bit SPI,
- *      panel types 0 "WF" / 1 "LN" / 2 "W2" / 3 "W3"; this unit reports hw "F2_WF" = type 0)
+ *      panel types 0 "WF" / 1 "LN" / 2 "W2" / 3 "W3"; this unit reports hw "F2_WF" = type 0;
+ *      type 6 "A1" has another controller)
  *   4. eink_policy_*: stock partial/full refresh policy.
  *
  * Only hal.h and board.h are used for hardware access.
@@ -131,17 +132,17 @@ typedef enum {
     EINK_PANEL_LN = 1,  /* own segment map, waveforms and sequence */
     EINK_PANEL_W2 = 2,  /* its own waveform set */
     EINK_PANEL_W3 = 3,  /* its own waveform set */
-    EINK_PANEL_A1 = 6   /* another controller, own segment map; eink_init() still rejects
-                         * it, the sequence is missing */
+    EINK_PANEL_A1 = 6   /* another controller: own pin roles, segment map and sequence */
 } eink_panel_t;
 
 typedef struct {
     eink_panel_t panel;
     uint8_t  partial_pll;      /* cmd 0x30 data on partial updates: stock 3 (default) or 5;
-                                * not used by LN */
+                                * not used by LN and A1 */
     uint16_t partial_wait_ms;  /* refresh wait of a partial, see eink_default_config() */
-    uint16_t full_wait_ms;     /* refresh wait of a full (WF, W2, W3: of each pass; LN: of
-                                * the first one, the second always gets 100 ms) */
+    uint16_t full_wait_ms;     /* refresh wait of a full (WF, W2, W3: of each pass; LN, A1:
+                                * of the first one; the second always gets 100 ms on LN and
+                                * partial_wait_ms on A1) */
     bool     busy_wait;        /* WF only: a refresh wait may end when BUSY (P0_7) goes high;
                                 * the fixed wait above stays the ceiling. Default true. */
 } eink_config_t;
@@ -156,17 +157,18 @@ void eink_default_config(eink_config_t *cfg, eink_panel_t panel);
  * kept): right before each eink_job_start(). Not after every wake-up: the HAL restores the
  * pins then (hal_da14585_restore_pads()), and a job sleeps through its waits, so the reset
  * pulse would cut off a running refresh.
- * LN is not reset between updates, as stock: its controller keeps the old image, which a
- * partial needs. There eink_init(NULL) does nothing, and eink_release_pins() leaves the
+ * LN and A1 are not reset between updates, as stock: their controller keeps the old image,
+ * which a partial needs. There eink_init(NULL) does nothing, and eink_release_pins() leaves the
  * pins driven (the HAL restores their levels after a wake-up). */
 int  eink_init(const eink_config_t *cfg);
-/* Send POF (0x02 + data 0x03). The jobs below already end with it. */
+/* Send POF (0x02 + data 0x03; A1: AE 28 AD). The jobs below already end with it. */
 void eink_power_off(void);
-/* Turn all e-ink pins into inputs before long sleep / shutdown (LN: does nothing). */
+/* Turn all e-ink pins into inputs before long sleep / shutdown (LN, A1: does nothing). */
 void eink_release_pins(void);
 
 /* Non-blocking update: start a job, then call eink_job_step() after the returned delay
- * (milliseconds) until it returns 0. Each call does one short bit-banged burst (< ~30 ms).
+ * (milliseconds) until it returns 0. Each call sends its words with
+ * busy waits in between, some tens of ms at most.
  *   partial (stock step 2): reset+PON, 100 ms, partial init+LUT, 1C[prev], 18[frame], DRF,
  *                           wait, POF. The 1C write is not in stock (see eink_job_step).
  *   full    (stock step 3): two passes, LUT set A with ~frame then LUT set B with frame,
@@ -186,7 +188,18 @@ void eink_release_pins(void);
  *            without POF the partial's init ... DRF, 100 ms, POF, 100 ms. Total ~3.8 s.
  * The controller holds the old image, so prev is kept up to date but not sent. If that
  * image is not certain (no job has run to its end since eink_init(cfg), or the last one was
- * abandoned), eink_job_start() turns a partial into a full: see job->full. */
+ * abandoned), eink_job_start() turns a partial into a full: see job->full.
+ *
+ * A1 has stock's own sequence too, and the same rule for the old image and prev:
+ *   partial: init, 100 ms, settings, image, refresh, 1.5 s, power-down, 100 ms.
+ *   full:    reset, then the same with the full's settings and 2.0 s, and right after its
+ *            power-down once more from the partial's settings on. Total ~3.8 s.
+ * The call that sends the image also busy-waits 30 ms after it, as stock.
+ * It needs BUSY high at two places before each image and before each power-down. While
+ * BUSY is low the step goes no further and returns 50 ms: call it again as usual, it goes
+ * on from there. After 60 such waits in a row (3 s) and BUSY still low it gives up:
+ * the job ends (returns 0) without a power-down and without
+ * touching prev, and the next one is a full refresh. prev is set at the power-down here. */
 typedef struct {
     uint8_t frame[EINK_FRAME_BYTES];
     uint8_t full;
@@ -196,16 +209,20 @@ typedef struct {
 
 void     eink_job_start(eink_job_t *job, const uint8_t frame[EINK_FRAME_BYTES], bool full);
 uint32_t eink_job_step(eink_job_t *job);
+/* After eink_job_step() returned 0 and before the next job: A1 gave this job up because BUSY
+ * stayed low (never on the other types). */
+bool     eink_job_gave_up(const eink_job_t *job);
 
 /* Replace the job's frame before it is sent (late render): allowed until the step that
- * writes it, i.e. while eink_job_frame_unsent() (step 1 sends it for both kinds; a full
- * sends the same frame again in pass 2). Returns false, frame unchanged, after that. */
+ * writes it, i.e. while eink_job_frame_unsent() (the second call sends it for both kinds,
+ * on A1 a later one if BUSY was low; a full sends the same frame again in pass 2). Returns
+ * false, frame unchanged, after that. */
 bool     eink_job_frame_unsent(const eink_job_t *job);
 bool     eink_job_set_frame(eink_job_t *job, const uint8_t frame[EINK_FRAME_BYTES]);
 
 /* WF, W2, W3: 1 or 2 while the job is inside the refresh wait of pass 1 or 2 (a full has two,
  * a partial one): the last step sent DRF (0x12) and the next one sends POF; 0 otherwise.
- * LN: always 0. */
+ * LN, A1: always 0. */
 uint8_t  eink_job_in_refresh(const eink_job_t *job);
 
 /* BUSY (P0_7, input without pull): the controller pulls it low from DRF while the
@@ -271,6 +288,8 @@ typedef struct {
     uint8_t    plane2[EINK_FRAME_BYTES];
 } eink_tjob_t;
 
+/* The configured panel takes test jobs: their words are those of WF, W2 and W3. */
+bool     eink_tjob_supported(void);
 /* mode EINK_TJOB_*; flags/pad/plane2 apply to partial only (ignored for full/clear),
  * except EINK_TJOB_DEEP_SLEEP (any mode); plane2 may be NULL unless EINK_TJOB_PLANE2. */
 void     eink_tjob_start(eink_tjob_t *job, uint8_t mode, uint8_t flags, uint8_t pad,

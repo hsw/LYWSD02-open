@@ -40,7 +40,8 @@
 #define BOARD_I2C_SDA_PIN      BOARD_I2C_RTC_SDA_PIN
 
 /* segment e-ink (panel type 0 "WF"): bit-banged 3-wire SPI, 9-bit words (D/C bit first),
- * no BUSY polling for types 0/2/3 — see docs/eink-controller.md */
+ * see docs/eink-controller.md. Types 1, 2 and 3 use the same roles; type 6 "A1" has its own
+ * below. */
 #define BOARD_EINK_CS_PORT     1
 #define BOARD_EINK_CS_PIN      0
 #define BOARD_EINK_BS_PORT     1   /* P1_1: held HIGH at every reset (strap/enable), never low */
@@ -51,8 +52,20 @@
 #define BOARD_EINK_SDA_PIN     3
 #define BOARD_EINK_SCL_PORT    2
 #define BOARD_EINK_SCL_PIN     4
-#define BOARD_EINK_BUSY_PORT   0   /* P0_7: input; read only by panel type 6 */
+#define BOARD_EINK_BUSY_PORT   0   /* P0_7: input, low = busy; stock reads it on type 6 only,
+                                    * our driver on types 0 and 6 */
 #define BOARD_EINK_BUSY_PIN    7
+/* panel type 6 "A1": the same pads in other roles (BUSY the same); SCL idles high */
+#define BOARD_EINK_A1_CS_PORT  2
+#define BOARD_EINK_A1_CS_PIN   2
+#define BOARD_EINK_A1_SDA_PORT 1
+#define BOARD_EINK_A1_SDA_PIN  0
+#define BOARD_EINK_A1_SCL_PORT 1
+#define BOARD_EINK_A1_SCL_PIN  1
+#define BOARD_EINK_A1_RST_PORT 2
+#define BOARD_EINK_A1_RST_PIN  4
+#define BOARD_EINK_A1_NC_PORT  2   /* P2_3: not used by this panel, held low */
+#define BOARD_EINK_A1_NC_PIN   3
 /* deprecated aliases kept for in-flight code */
 #define BOARD_EINK_DCBUSY_PORT BOARD_EINK_BS_PORT
 #define BOARD_EINK_DCBUSY_PIN  BOARD_EINK_BS_PIN
