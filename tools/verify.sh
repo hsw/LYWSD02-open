@@ -5,15 +5,16 @@
 #
 # Phase 1 builds MINIMAL, FULL and RECOVERY_TEST images into a fresh fw/out-verify-<ts>/
 # (Docker, make -j), plus FULL with UART_LOG=1 (the debug variant, so the log path keeps
-# building without warnings and booting in the emulator). Phase 2 runs every check against
-# exactly those files: host tests, GATT checks, driver tests, tools/ble pytest, the uploader
-# dry run, every emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and CBMC. The
-# emulator suites run in the bench's default ROM mode: Python stand-ins for the mask ROM, or
-# the real ROM when dumps/ holds your own dump of it (tools/emu/README.md); then they run
-# once more with LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader
-# starts all four images with the clock's own bootloader (LYWSD02_BOOTLOADER, or the start of
-# the flash dump LYWSD02_DUMP). test_eink_diff needs the stock image (STOCK_IMG). Checks
-# whose private input is missing are listed as skipped.
+# building without warnings and booting in the emulator) and with EINK_TEST=1 (only for the
+# checks of its test jobs). Phase 2 runs every check against exactly those files: host tests
+# (application, drivers, display), GATT checks, tools/ble pytest, the uploader dry run, every
+# emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and CBMC. The emulator suites run in
+# the bench's default ROM mode: Python stand-ins for the mask ROM, or the real ROM when
+# dumps/ holds your own dump of it (tools/emu/README.md); then they run once more with
+# LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader starts the
+# MINIMAL, FULL, RECOVERY_TEST and UART_LOG images with the clock's own bootloader
+# (LYWSD02_BOOTLOADER, or the start of the flash dump LYWSD02_DUMP). test_eink_diff needs
+# the stock image (STOCK_IMG). Checks whose private input is missing are listed as skipped.
 #
 # The SDK: sdk/dialog-6.0.12, or SDK_ROOT=<path>.
 # Phase 3 compares fw/qa findings
@@ -56,6 +57,7 @@ run_job() {
         min) args="MINIMAL=1"; base=lywsd02-rec ;;
         rt) args="RECOVERY_TEST=1" ;;
         log) args="UART_LOG=1 BATT_PCT=1" ;;
+        etest) args="EINK_TEST=1" ;;
         esac
         "${RUN[@]}" \
             make -j6 -C /work/fw $args OUT_DIR=/work/$rel/$v >"$log" 2>&1 || rc=$?
@@ -86,6 +88,12 @@ run_job() {
         "${RUN[@]}" make -C /work/fw/tests >"$log" 2>&1 || rc=$?
         msg=$(grep -E "PASSED|FAILED" "$log" | tail -1)
         grep -q "PASSED" <<<"$msg" || rc=${rc/#0/1} ;;
+    eink-test)                  # twice: as in the production build, and with the EINK_TEST=1 test jobs
+        "${RUN[@]}" make -C /work/fw eink-test OUT_DIR=/work/$rel/eink-test >"$log" 2>&1 || rc=$?
+        local n; n=$(grep -c "^all e-ink tests passed" "$log")
+        msg="$n of 2 builds passed, compiler warnings $(grep -c 'warning:' "$log")"
+        [ "$n" = 2 ] && grep -q "test jobs and read-back checked" "$log" && ! grep -q "warning:" "$log" \
+            || rc=${rc/#0/1} ;;
     pytest)
         (cd tools/ble && uv run --quiet --with bleak --with pytest python -I -m pytest -q \
             -p no:cacheprovider) >"$log" 2>&1 || rc=$?
@@ -96,21 +104,21 @@ run_job() {
         grep -q "^Dry run complete" "$log" || rc=${rc/#0/1}
         msg=$(grep -E "^(Transfer|Bank note: size)" "$log" | tr '\n' ' ') ;;
     emu:*)
-        local v t lay rom base=lywsd02-open
+        local v t lay rom base=lywsd02-open opt=()
         IFS=: read -r _ v t lay rom <<<"$name"
         [ "$v" = min ] && base=lywsd02-rec
+        [ "$v:$t" = etest:eink_panels ] && opt=(--einktest)   # the rest runs on the full image
         LYWSD02_ROM="${rom:-${LYWSD02_ROM:-}}" LYWSD02_EMU_LAYOUT="${lay:-sdk}" \
             LYWSD02_ELF="$VERIFY_OUT/$v/$base.elf" LYWSD02_IMG="$VERIFY_OUT/$v/$base.img" \
-            uv run --quiet --script "tools/emu/test_$t.py" >"$log" 2>&1 || rc=$?
+            uv run --quiet --script "tools/emu/test_$t.py" ${opt[@]+"${opt[@]}"} >"$log" 2>&1 || rc=$?
         if grep -qE "FINDING|Traceback" "$log"; then rc=${rc/#0/1}; fi
         if [ "$t" = eink_diff ]; then
             msg="$(grep -c 'identical: True' "$log") identical, $(grep -c 'identical: False' "$log") differ"
             grep -q "identical: False" "$log" && rc=${rc/#0/1}
         else
             msg=$(grep -E "^ *[0-9]+/[0-9]+ checks passed" "$log" | tail -1 | tr -s ' ')
-            grep -qE "^ *([0-9]+)/\1 checks passed" "$log" || rc=${rc/#0/1}
-            # its jobs exist only if it has its input: a skip (0/0) is an error there
-            [ "$t" = bootloader ] && grep -qE "^ *0/0 checks" "$log" && rc=${rc/#0/1}
+            # a job exists only if the image has the code and the input is there: 0/0 is an error
+            grep -qE "^ *([1-9][0-9]*)/\1 checks passed" "$log" || rc=${rc/#0/1}
         fi
         msg="$msg [$(grep -m1 -oE "ROM mode: [a-z]+" "$log")]" ;;
     qa)
@@ -141,7 +149,7 @@ while [ $# -gt 0 ]; do
     --no-qa) QA=0 ;;
     --no-cbmc) CBMC=0 ;;
     --no-emu) EMU=0 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -156,10 +164,10 @@ P=(parallel --will-cite --group --halt never -j "$JOBS")
 T0=$SECONDS fail=0
 
 echo "== phase 1: build  ->  ${VERIFY_OUT#"$REPO"/}"
-"${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: build:min build:full build:rt build:log || fail=1
+"${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: build:min build:full build:rt build:log build:etest || fail=1
 if [ $fail != 0 ]; then echo "build failed, stopping"; exit 1; fi
 
-jobs=(host-test gatt gatt-min drv-test pytest dry-run)
+jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run)
 if [ $EMU = 1 ]; then
     for v in full rt min; do
         for t in recovery boot_guard suota_fw; do
@@ -167,10 +175,12 @@ if [ $EMU = 1 ]; then
             [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:$t:sdk:off")
         done
         [ $v != min ] && jobs+=("emu:$v:eink_busy" "emu:$v:meas")
+        [ $v = full ] && jobs+=("emu:$v:eink_panels")
         [ $v != min ] && [ -f "$STOCK_IMG" ] && jobs+=("emu:$v:eink_diff" "emu:$v:eink_diff:sdk:off")
         [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom")
     done
     jobs+=("emu:log:recovery:sdk" "emu:log:boot_guard:sdk")   # the UART_LOG=1 debug build
+    jobs+=("emu:etest:eink_job" "emu:etest:eink_panels")       # the EINK_TEST=1 test jobs
     if [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ]; then
         for v in full rt min log; do
             for lay in sdk xiaomi; do
@@ -199,7 +209,7 @@ echo "== timings (s)"
 for j in "$VERIFY_OUT"/logs/joblog-*; do tail -n +2 "$j"; done \
     | awk -F'\t' '{printf "%7.1f  %s\n", $4, $NF}' | sed "s#$SELF job ##" | sort -rn | head -25
 echo "== images"
-for f in "$VERIFY_OUT"/{min,full,rt,log}/*.img; do
+for f in "$VERIFY_OUT"/{min,full,rt,log,etest}/*.img; do
     [ -f "$f" ] && printf '%-40s %6s B  md5 %s\n' "${f#"$REPO"/}" "$(sizeof "$f")" "$(md5of "$f")"
 done
 echo "== total $((SECONDS - T0)) s: $([ $fail = 0 ] && echo ALL PASSED || echo FAILURES, see above)"

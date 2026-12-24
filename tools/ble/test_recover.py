@@ -59,6 +59,11 @@ def test_parse_diag_formats():
     assert (d4.eink_busy_end, d4.eink_cap_end, d4.eink_not_armed) == (1234, 2, 0xFFFF)
     text = d4.describe()
     assert "1234 ended by BUSY" in text and "2 by the timer" in text and "65535 not armed" in text
+    # panel type A1: the second counter is the updates given up, the others are not used
+    a1 = bytearray(diag4(waits=(0, 2, 0)))
+    a1[20] = 0x61
+    text = P.parse_diag(bytes(a1)).describe()
+    assert "updates given up because BUSY stayed low: 2" in text and "refresh waits" not in text
     # format 3 = first 28 bytes with byte 0 = 3
     d = P.parse_diag(diag3(mode=4, count=3, flags=0x03, at_boot=3))
     assert d.eink_busy_end is None and "e-ink" not in d.describe()
@@ -74,6 +79,18 @@ def test_parse_diag_formats():
     d1 = P.parse_diag(bytes([1]) + diag3()[1:12])
     assert d1.fmt == 1 and d1.ffw_refused is None
     assert "recovery" not in d1.describe()
+
+
+@pytest.mark.parametrize("state,hw1,text", [
+    (0, 0x05, "display: pending;"), (1, 0x05, "display: driven (0);"),
+    (1, 0x65, "display: driven (6);"), (2, 0x45, "display: skipped: panel type (4);"),
+    (3, 0xFF, "display: skipped: no hw record;"),
+    (4, 0x05, "display: none (MINIMAL), panel type (0);"),
+    (4, 0x15, "display: none (MINIMAL), panel type (1);")])
+def test_diag_display_names_the_panel_type(state, hw1, text):
+    raw = bytearray(diag4())
+    raw[20], raw[21] = hw1, state
+    assert text in P.parse_diag(bytes(raw)).describe()
 
 
 @pytest.mark.parametrize("raw", [b"", bytes([3]) + bytes(26), bytes([2]) + bytes(22),

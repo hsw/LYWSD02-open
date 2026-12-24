@@ -4,8 +4,9 @@
  * boot guard and its timers live in boot_guard.c / user_app.c.
  *
  * Everything runs from app_easy_timer callbacks (kernel timers, compatible with
- * extended sleep); no callback blocks for more than ~30 ms. Pure logic lives in
- * app_logic.c (host-tested). Behaviour: docs/behaviour.md. */
+ * extended sleep). The longest callbacks are the e-ink steps that send a frame: some tens
+ * of ms of bit-banging and busy waits, on every panel type (interrupts stay on). Pure logic
+ * lives in app_logic.c (host-tested). Behaviour: docs/behaviour.md. */
 #include <string.h>
 
 #include "rwip_config.h"
@@ -59,7 +60,10 @@ static uint8_t  disp_policy         __SECTION_ZERO("retention_mem_area0"); /* AP
 /* display. The job is retained and zeroed at boot: its prev (the frame on the panel, sent
  * as the controller's old plane by every partial) starts all off and survives between
  * updates. The first update after boot is a full refresh, except with the boot-guard hint
- * (a partial from all off, then the full at the end of the window). */
+ * (a partial from all off, then the full at the end of the window). On panel types LN and
+ * A1 the controller itself keeps the old image, and the driver turns a partial into a full
+ * refresh whenever that image is not certain: after boot (so the hint comes with a full
+ * too) and after a job that did not run to its end. */
 #if !APP_EINK_TEST
 static eink_job_t    eink_job       __SECTION_ZERO("retention_mem_area0");
 #define DISP_JOB     (&eink_job)
@@ -75,6 +79,9 @@ static uint8_t  boot_screen         __SECTION_ZERO("retention_mem_area0"); /* ge
  * the EINK_TEST image. */
 static uint8_t  eink_wake_armed;
 static volatile uint8_t eink_wake_fired;
+_Static_assert(APP_PANEL_WF == EINK_PANEL_WF && APP_PANEL_LN == EINK_PANEL_LN &&
+               APP_PANEL_W2 == EINK_PANEL_W2 && APP_PANEL_W3 == EINK_PANEL_W3 &&
+               APP_PANEL_A1 == EINK_PANEL_A1, "panel types");
 
 #if APP_EINK_TEST
 /* EINK_TEST (make EINK_TEST=1): raw test jobs; the clock face stays suspended after the
@@ -327,7 +334,7 @@ static void build_frame(uint8_t frame[EINK_FRAME_BYTES])
 static void eink_timer_cb(void);
 static void eink_advance(void);
 
-/* ---- refresh wait on BUSY ---------------------------------------------------------------
+/* ---- refresh wait on BUSY (panel type WF only) -------------------------------------------
  * After DRF the job step returns the old fixed wait (2.5 s partial, 4.1 s per full pass)
  * and the e-ink timer is set to it, as before: that stays the ceiling. If BUSY (P0_7)
  * reads low then, the controller is running the waveform, and the wake-up controller is
@@ -396,7 +403,12 @@ static void eink_schedule(uint32_t ms)
 {
     eink_timer = app_easy_timer(MS_TO_TICKS(ms ? ms : 10u), eink_timer_cb);
     if (eink_timer == EASY_TIMER_INVALID_TIMER) {
-        /* no free timer: abandon this update, retry at the next request */
+        /* no free timer: abandon this update, retry at the next request (LN, A1: that one
+         * will be a full refresh, the driver sees that this job did not end). A request
+         * already waiting in eink_pending goes out with it, see display_start(); so does
+         * the full refresh this job itself was, however many updates in a row are lost. */
+        if (DISP_JOB->full)
+            eink_pending = 2u;
         eink_busy = 0;
 #if APP_EINK_RELEASE_PINS
         eink_release_pins();
@@ -423,10 +435,13 @@ static bool display_start(bool force_full)
     if (face_suspended)
         return false;           /* an EINK_TEST job owns the panel until the next reset */
 #endif
+    if (eink_pending == 2u)     /* left behind by an update that got no timer: this one */
+        force_full = true;      /* serves it too */
+    eink_pending = 0;
     build_frame(frame);
     full = eink_policy_begin_update(&eink_pol) || force_full;
-    eink_init(NULL);          /* pins -> outputs (driver levels), reset pulse */
-    eink_job_start(DISP_JOB, frame, full);
+    eink_init(NULL);          /* pins -> outputs (driver levels), reset pulse; not LN, A1 */
+    eink_job_start(DISP_JOB, frame, full);   /* LN, A1: may turn a partial into a full */
     eink_busy = 1;
     eink_schedule(eink_job_step(DISP_JOB));
     return eink_busy != 0;
@@ -461,7 +476,7 @@ static void eink_advance(void)
     uint32_t ms;
 
     if (meas_in_job && eink_job_frame_unsent(DISP_JOB)) {
-        /* step 1, 100 ms after PON: the SHTC3 result is ready; publish the readings and
+        /* 100 ms after the first step: the SHTC3 result is ready; publish the readings and
          * render the frame with them (late render, see measure_begin) */
         uint8_t frame[EINK_FRAME_BYTES];
         measure_end();
@@ -473,6 +488,10 @@ static void eink_advance(void)
         eink_schedule(ms);
         return;
     }
+    /* done; or A1 gave up on a BUSY line that stays low (3 s): DIAG counts it, the panel is
+     * left as it is and the next request, at the latest the minute tick, tries a full refresh */
+    if (eink_job_gave_up(DISP_JOB))
+        app_diag_eink_wait_end(APP_EINK_WAIT_CAP);
     eink_busy = 0;
 #if APP_EINK_RELEASE_PINS
     eink_release_pins();
@@ -632,7 +651,7 @@ uint8_t app_main_eink_test_write(const uint8_t *buf, uint16_t len)
     /* periph_ready is set only by app_main_periph_init(), which recovery.c starts when the
      * window closes (later after a HOLD, never in safe mode) */
     sel_page = 0;                 /* every write but a select shows the status again */
-    if (!periph_ready || !eink_ok)
+    if (!periph_ready || !eink_ok || !eink_tjob_supported())
         return eink_test_reject(APP_EINK_W_NOT_READY, APP_EINK_RES_REJ_NOT_READY);
     rc = app_eink_req_decode(buf, len, &r);
     if (rc != APP_EINK_OK)
@@ -822,18 +841,19 @@ void app_main_periph_init(void)
     periph_ready = 1;           /* before measure_end(): it pushes readings to GATT */
     measure_begin();            /* ended by the first display job's step 1, or a timer */
 
-    /* 3. display, only for the panel type our driver implements (type 0, WF, read from
-     *    the hardware record at 0x38400 before any display pin is driven). The first
-     *    frame comes immediately. With the boot-guard gesture armed it is a fast partial
-     *    update showing the hint, and the full refresh (which also clears the panel)
-     *    follows at the end of the window; otherwise it is a full refresh right away. */
+    /* 3. display, only for the panel types our driver has (type read from the hardware
+     *    record at 0x38400 before any display pin is driven). The first frame comes
+     *    immediately. With the boot-guard gesture armed it is a fast partial update showing
+     *    the hint (LN, A1: a full refresh, see eink_job), and the full refresh (which also
+     *    clears the panel) follows at the end of the window; otherwise it is a full refresh
+     *    right away. */
     eink_policy_init(&eink_pol);
     eink_busy = 0;
     eink_pending = 0;
     eink_wake_armed = 0;
     eink_wake_fired = 0;
-    if (disp_policy == APP_DISP_WF) {
-        eink_default_config(&cfg, EINK_PANEL_WF);
+    if (disp_policy == APP_DISP_DRIVEN) {
+        eink_default_config(&cfg, (eink_panel_t)app_diag_panel_type());
         eink_ok = (eink_init(&cfg) == 0) ? 1u : 0u;
         boot_screen = boot_guard_cycles_left() ? 1u : 0u;
         measure_follow(display_request(!boot_screen));

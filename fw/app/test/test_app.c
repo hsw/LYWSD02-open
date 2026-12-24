@@ -263,7 +263,7 @@ static void test_diag(void)
     {
         app_diag_t v;
         static const uint8_t exp2[APP_DIAG_LEN - APP_DIAG_V1_LEN] = {
-            0x03, 0x00, 0x00, 0x80, 0x00, 0x00, FFW_OP_ERASE, 0x2A, 0x05, APP_DISP_WF,
+            0x03, 0x00, 0x00, 0x80, 0x00, 0x00, FFW_OP_ERASE, 0x2A, 0x05, APP_DISP_DRIVEN,
             APP_BUILD_MINIMAL | APP_BUILD_DEEP_PD, APP_PROG_EARLY_GUARD | APP_PROG_DB_READY,
             RC_MODE_SAFE, 4, RC_CB_VALID | RC_CB_SAFE | RC_F_HOLD_SEEN, 3,
             0x34, 0x12, 0x07, 0x00, 0xFF, 0xFF
@@ -278,7 +278,7 @@ static void test_diag(void)
         v.fw_last_op = FFW_OP_ERASE;
         v.hw0 = 0x2A;
         v.hw1 = 0x05;
-        v.display = APP_DISP_WF;
+        v.display = APP_DISP_DRIVEN;
         v.build = APP_BUILD_MINIMAL | APP_BUILD_DEEP_PD;
         v.progress = APP_PROG_EARLY_GUARD | APP_PROG_DB_READY;
         v.rc_mode = RC_MODE_SAFE;
@@ -316,21 +316,32 @@ static void test_diag(void)
 
 static void test_hwcfg(void)
 {
+    /* the types the driver has: WF, LN, W2, W3, A1 */
+    static const uint8_t driven[] = { 0, 1, 2, 3, 6 };
     uint8_t rec[APP_HWCFG_LEN] = { 0x2A, 0x05, 1, 2, 3, 4, 5, 6, 7 };
+    unsigned type, low, i;
 
-    CHECK_EQ(app_hwcfg_display(true, rec), APP_DISP_WF);        /* type 0 = WF */
-    rec[1] = 0x15;
-    CHECK_EQ(app_hwcfg_display(true, rec), APP_DISP_SKIP_TYPE); /* type 1 (LN) */
-    rec[1] = 0xF0;
-    CHECK_EQ(app_hwcfg_display(true, rec), APP_DISP_SKIP_TYPE);
-    rec[1] = 0x05;
-    CHECK_EQ(app_hwcfg_display(false, rec), APP_DISP_SKIP_NOREC);
+    CHECK_EQ(APP_DISP_DRIVEN, 1);                                 /* DIAG byte 21 */
+    CHECK_EQ(APP_DISP_SKIP_TYPE, 2);
+    CHECK_EQ(APP_DISP_SKIP_NOREC, 3);
+    for (type = 0; type < 16; type++) {
+        uint8_t want = APP_DISP_SKIP_TYPE;
+        for (i = 0; i < sizeof(driven); i++)
+            if (driven[i] == type)
+                want = APP_DISP_DRIVEN;
+        for (low = 0; low < 16; low++) {                          /* the low nibble is no type */
+            rec[1] = (uint8_t)(type << 4 | low);
+            CHECK_EQ(app_hwcfg_display(true, rec), want);
+            CHECK_EQ(app_hwcfg_display(false, rec), APP_DISP_SKIP_NOREC);
+        }
+    }
     memset(rec, 0xFF, sizeof(rec));
     CHECK_EQ(app_hwcfg_display(true, rec), APP_DISP_SKIP_NOREC);
     memset(rec, 0x00, sizeof(rec));
     CHECK_EQ(app_hwcfg_display(true, rec), APP_DISP_SKIP_NOREC);
+    CHECK_EQ(app_hwcfg_display(false, rec), APP_DISP_SKIP_NOREC);
     rec[0] = 1;                                                   /* type 0, not blank */
-    CHECK_EQ(app_hwcfg_display(true, rec), APP_DISP_WF);
+    CHECK_EQ(app_hwcfg_display(true, rec), APP_DISP_DRIVEN);
 }
 
 static void dump_req(uint8_t *b, uint8_t region, uint32_t off, uint16_t len)

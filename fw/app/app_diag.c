@@ -169,7 +169,7 @@ void app_diag_report(void)
                 (unsigned)diag_jedec & 0xFFu,
                 (unsigned long)(app_flash_size_from_jedec(diag_jedec) / 1024u));
     arch_printf("hwcfg: %s %02x %02x, panel type %d\r\n", diag_hw_ok ? "ok" : "UNREADABLE",
-                diag_hw[0], diag_hw[1], diag_hw[1] >> 4);
+                diag_hw[0], diag_hw[1], app_diag_panel_type());
 #endif
 }
 
@@ -187,6 +187,11 @@ uint8_t app_diag_read_hwcfg(void)
     if (!ok)
         memset(diag_hw, 0xFF, sizeof(diag_hw));
     return app_hwcfg_display(ok, diag_hw);
+}
+
+uint8_t app_diag_panel_type(void)
+{
+    return (uint8_t)(diag_hw[1] >> 4);
 }
 
 void app_diag_set_display(uint8_t state)

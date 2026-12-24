@@ -185,7 +185,7 @@ uint8_t app_reset_cause(uint16_t por_timer_at_reset, uint32_t mark, uint32_t mar
 /* byte 21: display state */
 enum {
     APP_DISP_PENDING = 0,      /* peripherals not initialised yet (first seconds of a boot) */
-    APP_DISP_WF = 1,           /* panel type 0 (WF): driven */
+    APP_DISP_DRIVEN = 1,       /* a panel type our driver has: driven (the type is in byte 20) */
     APP_DISP_SKIP_TYPE = 2,    /* hardware record names another panel type: not driven */
     APP_DISP_SKIP_NOREC = 3,   /* hardware record unreadable / blank: not driven */
     APP_DISP_NONE = 4,         /* MINIMAL build: no display code */
@@ -226,15 +226,17 @@ typedef struct {
     uint8_t  rc_flags;         /* RC_CB_* | RC_F_* (recovery_logic.h) */
     uint8_t  crash_at_boot;    /* the counter as evaluated at this boot */
     uint16_t eink_busy_end;    /* e-ink refresh waits ended by the BUSY wake */
-    uint16_t eink_cap_end;     /* armed refresh waits ended by the ceiling timer */
+    uint16_t eink_cap_end;     /* armed refresh waits ended by the ceiling timer; A1: updates
+                                * given up on BUSY */
     uint16_t eink_not_armed;   /* refresh waits with BUSY already high at DRF (fixed wait) */
 } app_diag_t;
 
 /* How an e-ink refresh wait that could use BUSY ended (WF panel, busy_wait on; never the
- * W2/W3 panels or the EINK_TEST raw jobs): the DIAG format 4 counters, in this order. */
+ * other panel types or the EINK_TEST raw jobs): the DIAG format 4 counters, in this order.
+ * On A1 only the second one is used: +1 per update given up because BUSY stayed low. */
 enum {
     APP_EINK_WAIT_BUSY = 0,      /* armed after DRF, ended by the BUSY wake */
-    APP_EINK_WAIT_CAP = 1,       /* armed after DRF, ended by the ceiling timer */
+    APP_EINK_WAIT_CAP = 1,       /* armed after DRF, ended by the ceiling timer; A1 gave up */
     APP_EINK_WAIT_NOT_ARMED = 2, /* BUSY read high at DRF: nothing armed, fixed wait */
     APP_EINK_WAIT_KINDS = 3,
 };
@@ -266,11 +268,17 @@ void app_diag_encode(const app_diag_t *d, uint8_t out[APP_DIAG_LEN]);
 
 #define APP_HWCFG_ADDR         0x38400u
 #define APP_HWCFG_LEN          9u
+/* panel type = byte 1, high nibble; the ones the driver has (= EINK_PANEL_*, eink.h) */
 #define APP_PANEL_WF           0u
+#define APP_PANEL_LN           1u
+#define APP_PANEL_W2           2u
+#define APP_PANEL_W3           3u
+#define APP_PANEL_A1           6u
 
-/* Display decision from the record (read_ok = the flash read succeeded): APP_DISP_WF
- * only for panel type 0 (byte 1 high nibble); APP_DISP_SKIP_NOREC for a failed read or a
- * blank record (all 0xFF or all 0x00); APP_DISP_SKIP_TYPE for every other type. */
+/* Display decision from the record (read_ok = the flash read succeeded): APP_DISP_DRIVEN
+ * for the panel types above; APP_DISP_SKIP_NOREC for a failed read or a blank record (all
+ * 0xFF or all 0x00); APP_DISP_SKIP_TYPE for every other type (stock shows nothing on
+ * those either). */
 uint8_t app_hwcfg_display(bool read_ok, const uint8_t rec[APP_HWCFG_LEN]);
 
 /* ---- memory dump (DUMP_REQ 6e440005 / DUMP_DATA 6e440006) ---------------------------- */

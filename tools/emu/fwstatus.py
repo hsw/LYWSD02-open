@@ -14,9 +14,9 @@ BG_REASON = {0: "active", 1: "no layout", 2: "own unknown", 3: "other invalid",
 
 FFW_OP = {0: "none", 1: "erase", 2: "program", 3: "chip erase", 4: "register write",
           5: "write enable", 6: "read beyond 0x80000"}
-DISP = {0: "pending", 1: "WF driven", 2: "skipped: panel type", 3: "skipped: no record",
+DISP = {0: "pending", 1: "driven", 2: "skipped: panel type", 3: "skipped: no record",
         4: "none (MINIMAL)"}
-APP_DISP_PENDING, APP_DISP_WF, APP_DISP_SKIP_TYPE, APP_DISP_SKIP_NOREC, APP_DISP_NONE = range(5)
+APP_DISP_PENDING, APP_DISP_DRIVEN, APP_DISP_SKIP_TYPE, APP_DISP_SKIP_NOREC, APP_DISP_NONE = range(5)
 BUILD = {0x01: "minimal", 0x02: "dev_debug", 0x04: "deep_pd", 0x08: "printf", 0x10: "dump",
          0x20: "recovery_test", 0x40: "eink_test", 0x80: "batt_pct"}
 PROG = {0x01: "early_guard", 0x02: "db_ready", 0x04: "advertising", 0x08: "periph",
