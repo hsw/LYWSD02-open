@@ -833,7 +833,7 @@ void app_main_periph_init(void)
     eink_wake_armed = 0;
     eink_wake_fired = 0;
     if (disp_policy == APP_DISP_WF) {
-        eink_default_config(&cfg);
+        eink_default_config(&cfg, EINK_PANEL_WF);
         eink_ok = (eink_init(&cfg) == 0) ? 1u : 0u;
         boot_screen = boot_guard_cycles_left() ? 1u : 0u;
         measure_follow(display_request(!boot_screen));

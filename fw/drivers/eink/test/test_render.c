@@ -22,6 +22,7 @@ static int failures;
 
 /* ---------------- HAL stub with 9-bit bus decoder ---------------- */
 static bool lvl[5][16];
+static bool is_out[5][16];          /* a level written to an input does not reach the panel */
 static uint16_t words[4096];
 static int n_words;
 static int bitcnt;
@@ -33,15 +34,65 @@ static uint16_t trace[4096];
 static int n_trace;
 static int rst_falls;
 
-static void trace_put(uint16_t w) { if (n_trace < 4096) trace[n_trace++] = w; }
+/* Only while trace_delays is set: T_RST_LOW at the start of a reset pulse, and T_DELAY + ms
+ * for the busy-waits between two entries, added up (below 0.5 ms: none). */
+#define T_RST_LOW 0x401
+#define T_DELAY   0x2000
+static bool trace_delays;
+static uint32_t delay_us_sum;
+
+static void trace_put(uint16_t w)
+{
+    uint32_t ms = (delay_us_sum + 500u) / 1000u;
+    delay_us_sum = 0;
+    if (trace_delays && ms != 0 && n_trace < 4096) trace[n_trace++] = (uint16_t)(T_DELAY + ms);
+    if (n_trace < 4096) trace[n_trace++] = w;
+}
+
+/* The panel's pin roles. */
+typedef struct { hal_pin_t cs, sda, scl, rst; } roles_t;
+static const roles_t roles_wf = {
+    { BOARD_EINK_CS_PORT, BOARD_EINK_CS_PIN }, { BOARD_EINK_SDA_PORT, BOARD_EINK_SDA_PIN },
+    { BOARD_EINK_SCL_PORT, BOARD_EINK_SCL_PIN }, { BOARD_EINK_RST_PORT, BOARD_EINK_RST_PIN } };
+static const roles_t *bus = &roles_wf;
+
+/* The shortest reset pulse, and the shortest time from its end to the next word or pulse,
+ * since reset_times_clear() */
+static uint32_t now_us, rst_edge_us, rst_low_us, rst_settle_us;
+static bool rst_settling;
+
+static void reset_times_clear(void)
+{
+    rst_settling = false;
+    rst_low_us = rst_settle_us = UINT32_MAX;
+}
+
+static void rst_settled(void)
+{
+    if (rst_settling && now_us - rst_edge_us < rst_settle_us) rst_settle_us = now_us - rst_edge_us;
+    rst_settling = false;
+}
+
+static bool pin_out(hal_pin_t p) { return is_out[p.port][p.pin]; }
 
 static void rst_level(bool old, bool hi)
 {
-    if (old && !hi) rst_falls++;
-    if (!old && hi) trace_put(T_RESET);
+    CHECK(old == hi || pin_out(bus->rst), "RST moved while it is an input");
+    if (old && !hi) {
+        rst_falls++;
+        rst_settled();
+        rst_edge_us = now_us;
+        if (trace_delays) trace_put(T_RST_LOW);
+    }
+    if (!old && hi) {
+        if (now_us - rst_edge_us < rst_low_us) rst_low_us = now_us - rst_edge_us;
+        rst_edge_us = now_us;
+        rst_settling = true;
+        trace_put(T_RESET);
+    }
 }
 
-void hal_delay_us(uint32_t us) { (void)us; }
+void hal_delay_us(uint32_t us) { delay_us_sum += us; now_us += us; }
 void hal_delay_ms(uint32_t ms) { total_ms += ms; }
 /* Read-back model: while SDA is an input the "controller" drives it, the first bit
  * right after the MCU releases SDA, the next on every SCL falling edge. */
@@ -56,9 +107,11 @@ static int rd_bit;                  /* next response bit */
 static int clk_since_cs;
 
 static bool is_pin(hal_pin_t p, int port, int pin) { return p.port == port && p.pin == pin; }
+static bool same_pin(hal_pin_t a, hal_pin_t b) { return a.port == b.port && a.pin == b.pin; }
+static bool pin_level(hal_pin_t p) { return lvl[p.port][p.pin]; }
 static void resp_drive(void)
 {
-    lvl[BOARD_EINK_SDA_PORT][BOARD_EINK_SDA_PIN] =
+    lvl[bus->sda.port][bus->sda.pin] =
         rd_bit < 128 && (rd_resp[rd_bit >> 3] & (0x80 >> (rd_bit & 7))) != 0;
     rd_bit++;
 }
@@ -67,8 +120,9 @@ void hal_gpio_cfg_output(hal_pin_t p, bool hi)
 {
     bool old = lvl[p.port][p.pin];
     lvl[p.port][p.pin] = hi;
-    if (p.port == BOARD_EINK_RST_PORT && p.pin == BOARD_EINK_RST_PIN) rst_level(old, hi);
-    if (is_pin(p, BOARD_EINK_SDA_PORT, BOARD_EINK_SDA_PIN)) sda_in = false;
+    is_out[p.port][p.pin] = true;
+    if (same_pin(p, bus->rst)) rst_level(old, hi);
+    if (same_pin(p, bus->sda)) sda_in = false;
 }
 static void sda_release(int mode)
 {
@@ -81,15 +135,22 @@ static void sda_release(int mode)
 void hal_gpio_cfg_input(hal_pin_t p, bool pu)
 {
     (void)pu;
-    if (is_pin(p, BOARD_EINK_SDA_PORT, BOARD_EINK_SDA_PIN)) sda_release(1);
+    is_out[p.port][p.pin] = false;
+    if (same_pin(p, bus->sda)) sda_release(1);
 }
 #if defined (APP_EINK_TEST) && APP_EINK_TEST
 void hal_gpio_cfg_input_pulldown(hal_pin_t p)
 {
-    if (is_pin(p, BOARD_EINK_SDA_PORT, BOARD_EINK_SDA_PIN)) sda_release(2);
+    is_out[p.port][p.pin] = false;
+    if (same_pin(p, bus->sda)) sda_release(2);
 }
 #endif
-bool hal_gpio_read(hal_pin_t p) { return lvl[p.port][p.pin]; }
+static int busy_reads;
+bool hal_gpio_read(hal_pin_t p)
+{
+    if (is_pin(p, BOARD_EINK_BUSY_PORT, BOARD_EINK_BUSY_PIN)) busy_reads++;
+    return lvl[p.port][p.pin];
+}
 int hal_i2c_write(uint8_t a, const uint8_t *b, size_t l) { (void)a; (void)b; (void)l; return -1; }
 int hal_i2c_read(uint8_t a, uint8_t *b, size_t l) { (void)a; (void)b; (void)l; return -1; }
 int hal_i2c_write_read(uint8_t a, const uint8_t *w, size_t wl, uint8_t *r, size_t rl)
@@ -98,42 +159,45 @@ int hal_i2c_write_read(uint8_t a, const uint8_t *w, size_t wl, uint8_t *r, size_
 void hal_gpio_write(hal_pin_t p, bool hi)
 {
     bool old = lvl[p.port][p.pin];
-    if (sda_in && is_pin(p, BOARD_EINK_SDA_PORT, BOARD_EINK_SDA_PIN)) {
+    if (sda_in && same_pin(p, bus->sda)) {
         sda_drive_while_in++;       /* would fight the controller: never allowed */
         return;
     }
-    if (sda_in && is_pin(p, BOARD_EINK_SCL_PORT, BOARD_EINK_SCL_PIN)) {
+    if (sda_in && same_pin(p, bus->scl)) {
         lvl[p.port][p.pin] = hi;
         if (!old && hi) { rd_clocks++; clk_since_cs++; }
         if (old && !hi) resp_drive();
         return;
     }
-    if (sda_in && is_pin(p, BOARD_EINK_CS_PORT, BOARD_EINK_CS_PIN) && !old && hi) {
+    if (sda_in && same_pin(p, bus->cs) && !old && hi) {
         lvl[p.port][p.pin] = hi;    /* end of a read transaction: the command word only */
         if (bitcnt == 9) trace_put((uint16_t)(0x800 | shreg));
         bitcnt = 0;
         return;
     }
     lvl[p.port][p.pin] = hi;
-    if (p.port == BOARD_EINK_SCL_PORT && p.pin == BOARD_EINK_SCL_PIN && !old && hi)
+    if (same_pin(p, bus->scl) && !old && hi)
         clk_since_cs++;
-    if (p.port == BOARD_EINK_CS_PORT && p.pin == BOARD_EINK_CS_PIN && old && !hi) {
+    if (same_pin(p, bus->cs) && old && !hi) {
+        rst_settled();
         cs_falls++;
         clk_since_cs = 0;
     }
-    if (p.port == BOARD_EINK_CS_PORT && p.pin == BOARD_EINK_CS_PIN) {
+    if (same_pin(p, bus->cs)) {
         if (!old && hi) {                    /* CS rising: end of word */
             if (bitcnt == 9 && n_words < 4096) words[n_words++] = shreg;
             if (bitcnt == 9) trace_put(shreg);
             CHECK(bitcnt == 9 || bitcnt == 0, "word with %d bits", bitcnt);
+            CHECK(bitcnt == 0 || (pin_out(bus->cs) && pin_out(bus->sda) && pin_out(bus->scl) &&
+                                  pin_out(bus->rst)), "word sent while a bus pin is an input");
             bitcnt = 0;
         }
         if (old && !hi) { bitcnt = 0; shreg = 0; }
-    } else if (p.port == BOARD_EINK_RST_PORT && p.pin == BOARD_EINK_RST_PIN) {
+    } else if (same_pin(p, bus->rst)) {
         rst_level(old, hi);
-    } else if (p.port == BOARD_EINK_SCL_PORT && p.pin == BOARD_EINK_SCL_PIN) {
-        if (!old && hi && !lvl[BOARD_EINK_CS_PORT][BOARD_EINK_CS_PIN]) {
-            shreg = (uint16_t)((shreg << 1) | (lvl[BOARD_EINK_SDA_PORT][BOARD_EINK_SDA_PIN] ? 1 : 0));
+    } else if (same_pin(p, bus->scl)) {
+        if (!old && hi && !pin_level(bus->cs)) {
+            shreg = (uint16_t)((shreg << 1) | (pin_level(bus->sda) ? 1 : 0));
             bitcnt++;
         }
     }
@@ -468,45 +532,48 @@ static void test_maps(void)
     }
 }
 
-/* types without a sequence yet are refused, and a refused type changes nothing */
-static void test_init_refuses(void)
+/* eink_default_config() for every type code of the hardware record: stock's waits */
+static void test_default_config(void)
 {
-    static const int bad[] = { 1, 4, 5, 6, 7, 8, 9, 10 };
-    eink_state_t s;
-    eink_config_t cfg;
-    uint8_t f[EINK_FRAME_BYTES];
-    unsigned i;
-
-    base_state(&s);
-    eink_default_config(&cfg);
-    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
-        cfg.panel = (eink_panel_t)bad[i];
-        CHECK(eink_init(&cfg) == -1, "type %d accepted", bad[i]);
-        eink_render(&s, f);
-        cmp_frame("still WF after a refused type", f, exp_1234);
+    int t;
+    for (t = 0; t < 16; t++) {
+        unsigned part = 2500, full = 4000;
+        eink_config_t cfg;
+        memset(&cfg, 0xA5, sizeof cfg);
+        eink_default_config(&cfg, (eink_panel_t)t);
+        if (t == EINK_PANEL_LN) { part = 1500; full = 3500; }
+        if (t == EINK_PANEL_A1) { part = 1500; full = 2000; }
+        CHECK(cfg.panel == (eink_panel_t)t, "type %d: panel %d", t, (int)cfg.panel);
+        CHECK(cfg.partial_wait_ms == part && cfg.full_wait_ms == full, "type %d: waits %u / %u",
+              t, cfg.partial_wait_ms, cfg.full_wait_ms);
+        CHECK(cfg.partial_pll == 3 && cfg.busy_wait, "type %d: pll %u, busy_wait %d", t,
+              cfg.partial_pll, cfg.busy_wait);
     }
 }
 
-/* ---------------- bus protocol ---------------- */
+/* ---------------- bus protocol ----------------
+ * A FAIL line names the word, not its value: it may be a byte of a waveform table, and
+ * CI logs are public. */
 static int expect_seq(int pos, const uint16_t *seq, int n, const char *what)
 {
     int i;
     for (i = 0; i < n; i++) {
         if (pos + i >= n_words || words[pos + i] != seq[i]) {
-            CHECK(0, "%s: word %d got %03X exp %03X", what, i,
-                  pos + i < n_words ? words[pos + i] : 0xFFF, seq[i]);
+            CHECK(0, "%s: word %d of %d %s", what, i + 1, n,
+                  pos + i < n_words ? "differs" : "is missing");
             return pos + n;
         }
     }
     return pos + n;
 }
 
-static int expect_lut(int pos, uint8_t reg, uint8_t slice, const char *what)
+/* set: index into eink_lut[] (0 WF, 1 W2, 2 W3) */
+static int expect_lut(int pos, int set, uint8_t reg, uint8_t slice, const char *what)
 {
     uint16_t seq[16];
     int i;
     seq[0] = C(reg);
-    for (i = 0; i < 15; i++) seq[1 + i] = D(eink_lut[0][slice][i]);
+    for (i = 0; i < 15; i++) seq[1 + i] = D(eink_lut[set][slice][i]);
     return expect_seq(pos, seq, 16, what);
 }
 
@@ -520,36 +587,65 @@ static int expect_plane(int pos, uint8_t reg, const uint8_t *f, bool inv, uint8_
     return expect_seq(pos, seq, 19, "plane");
 }
 
-static void test_bus(void)
+/* The busy-waits of 1 ms or more in the trace: exp[k] = the word before it, its ms. */
+static void check_delays(const char *what, const uint16_t (*exp)[2], int n)
+{
+    int i, k = 0;
+    for (i = 0; i < n_trace; i++) {
+        if (trace[i] < T_DELAY) continue;
+        CHECK(k < n && i > 0 && trace[i - 1] == exp[k][0] && trace[i] == T_DELAY + exp[k][1],
+              "%s: busy-wait %d of %d ms at entry %d", what, k, trace[i] - T_DELAY, i);
+        k++;
+    }
+    CHECK(k == n, "%s: %d busy-waits, expected %d", what, k, n);
+    CHECK(delay_us_sum < 500, "%s: busy-wait of %u us at the end", what, (unsigned)delay_us_sum);
+}
+
+/* RST low and the pause after it: about 90 us each in stock */
+static void check_reset_times(const char *what)
+{
+    CHECK(rst_low_us >= 90 && rst_low_us < 1000, "%s: RST low for %u us", what, (unsigned)rst_low_us);
+    CHECK(rst_settle_us >= 90 && rst_settle_us < 1000, "%s: %u us after RST", what,
+          (unsigned)rst_settle_us);
+}
+
+/* One sequence for WF, W2 and W3: only the waveform set differs. */
+static void test_bus(eink_panel_t panel, int set)
 {
     eink_config_t cfg;
     eink_state_t s;
     uint8_t f[EINK_FRAME_BYTES];
-    int p;
+    int p, before = failures;
 
-    eink_default_config(&cfg);
+    CHECK(eink_lut_panel_type[set] == panel, "waveform set %d is of type %d", set,
+          eink_lut_panel_type[set]);
+    eink_default_config(&cfg, panel);
+    reset_times_clear();
+    trace_delays = true;
     CHECK(eink_init(&cfg) == 0, "init");
     CHECK(lvl[BOARD_EINK_DCBUSY_PORT][BOARD_EINK_DCBUSY_PIN], "P1_1 held high after reset");
     CHECK(lvl[BOARD_EINK_RST_PORT][BOARD_EINK_RST_PIN], "RST released");
     base_state(&s);
     eink_render(&s, f);
+    cmp_frame("bus test frame", f, exp_1234);          /* W2 and W3 use WF's map */
 
     /* The production partial = stock's partial plus one plane:
      * 1C[prev, FF] right before 18 (eink_job_step: the reset wipes the controller's old
      * plane, docs/eink-controller.md §6), plus the reset pulses, which the word stream does
-     * not show. The blocking wrappers' job starts all off, so prev = 0 here. */
-    n_words = 0; total_ms = 0;
+     * not show. The blocking wrappers' job is all off here, so prev = 0. */
+    n_words = 0; total_ms = 0; rst_falls = 0; n_trace = 0; delay_us_sum = 0;
     eink_update(f, false);
+    CHECK(rst_falls == 1, "partial: %d resets", rst_falls);
     {
         static const uint8_t off[EINK_FRAME_BYTES];
         static const uint16_t head[] = { C(0x04), C(0x00), D(0x0B), C(0x01), D(0x46), D(0x46),
             C(0x03), D(0x06), C(0x30), D(0x03), C(0x15), D(0x00), D(0x87), D(0x01) };
         p = expect_seq(0, head, (int)(sizeof head / sizeof head[0]), "partial head");
-        p = expect_lut(p, 0x20, 3, "lut20");
-        p = expect_lut(p, 0x23, 3, "lut23");
-        p = expect_lut(p, 0x24, 5, "lut24");
-        p = expect_lut(p, 0x25, 4, "lut25");
-        p = expect_lut(p, 0x26, 3, "lut26");
+        p = expect_lut(p, set, 0x20, 3, "lut20");
+        p = expect_lut(p, set, 0x23, 3, "lut23");
+        p = expect_lut(p, set, 0x24, 5, "lut24");
+        p = expect_lut(p, set, 0x25, 4, "lut25");
+        p = expect_lut(p, set, 0x26, 3, "lut26");
         p = expect_plane(p, 0x1C, off, false, 0xFF);   /* not in stock */
         p = expect_plane(p, 0x18, f, false, 0xFF);
         {
@@ -558,31 +654,78 @@ static void test_bus(void)
         }
         CHECK(p == n_words, "partial: %d words, expected %d", n_words, p);
         CHECK(total_ms == 100 + 2500 + 100, "partial timing %u ms", (unsigned)total_ms);
+        check_delays("partial", NULL, 0);
     }
 
-    n_words = 0; total_ms = 0;
+    n_words = 0; total_ms = 0; rst_falls = 0; n_trace = 0;
     eink_update(f, true);
+    CHECK(rst_falls == 2, "full: %d resets", rst_falls);
     {
         static const uint16_t init[] = { C(0x04), C(0x00), D(0x0B), C(0x01), D(0x46), D(0x46),
             C(0x03), D(0x00), C(0x30), D(0x02) };
         static const uint16_t drf_pof[] = { C(0x12), C(0x02), D(0x03) };
         p = expect_seq(0, init, 10, "full pass1 init");
-        p = expect_lut(p, 0x20, 0, "A20");
-        p = expect_lut(p, 0x23, 1, "A23");
-        p = expect_lut(p, 0x26, 2, "A26");
+        p = expect_lut(p, set, 0x20, 0, "A20");
+        p = expect_lut(p, set, 0x23, 1, "A23");
+        p = expect_lut(p, set, 0x26, 2, "A26");
         p = expect_plane(p, 0x18, f, true, 0xFF);
         p = expect_plane(p, 0x1C, f, true, 0xFF);
         p = expect_seq(p, drf_pof, 3, "pass1 drf/pof");
         p = expect_seq(p, init, 10, "full pass2 init");
-        p = expect_lut(p, 0x20, 3, "B20");
-        p = expect_lut(p, 0x23, 4, "B23");
-        p = expect_lut(p, 0x26, 5, "B26");
+        p = expect_lut(p, set, 0x20, 3, "B20");
+        p = expect_lut(p, set, 0x23, 4, "B23");
+        p = expect_lut(p, set, 0x26, 5, "B26");
         p = expect_plane(p, 0x18, f, false, 0x00);
         p = expect_plane(p, 0x1C, f, false, 0x00);
         p = expect_seq(p, drf_pof, 3, "pass2 drf/pof");
         CHECK(p == n_words, "full: %d words, expected %d", n_words, p);
         CHECK(total_ms == 2 * (100 + 4100 + 100), "full timing %u ms", (unsigned)total_ms);
     }
+    {   /* before the image bytes of pass 1, after each waveform table of pass 2 */
+        const uint16_t waits[][2] = { { C(0x18), 8 }, { C(0x1C), 8 },
+            { D(eink_lut[set][3][14]), 10 }, { D(eink_lut[set][4][14]), 10 },
+            { D(eink_lut[set][5][14]), 10 } };
+        check_delays("full", waits, 5);
+    }
+    eink_clear();                       /* leave the wrappers' prev all off */
+    check_reset_times("bus");
+    trace_delays = false;
+    if (failures != before)
+        printf("  ^ bus test of type %d\n", (int)panel);
+}
+
+/* Only types with a sequence are accepted. A refused type changes nothing: no reset, and
+ * the panel configured before (W2 here, with waits of its own) stays in use. */
+static void test_init_types(void)
+{
+    eink_state_t s;
+    eink_config_t cfg;
+    eink_job_t j;
+    uint8_t f[EINK_FRAME_BYTES];
+    int t;
+
+    base_state(&s);
+    memset(&j, 0, sizeof j);
+    for (t = 0; t < 16; t++) {
+        bool ok = t == EINK_PANEL_WF || t == EINK_PANEL_W2 || t == EINK_PANEL_W3;
+        eink_default_config(&cfg, EINK_PANEL_W2);
+        cfg.partial_wait_ms = 1234;
+        CHECK(eink_init(&cfg) == 0, "init W2");
+        n_trace = 0;
+        eink_default_config(&cfg, (eink_panel_t)t);
+        CHECK(eink_init(&cfg) == (ok ? 0 : -1), "type %d %s", t, ok ? "refused" : "accepted");
+        CHECK(n_trace == (ok ? 1 : 0), "type %d: %d resets", t, n_trace);
+        eink_render(&s, f);
+        cmp_frame("WF map, also after a refused type", f, exp_1234);
+        eink_job_start(&j, f, false);
+        (void)eink_job_step(&j);
+        n_words = 0;
+        CHECK(eink_job_step(&j) == (ok ? 2500u : 1234u), "type %d: whose waits", t);
+        if (!ok)
+            (void)expect_lut(13, 1, 0x20, 3, "still W2's waveforms");   /* after the registers */
+    }
+    eink_default_config(&cfg, EINK_PANEL_WF);
+    CHECK(eink_init(&cfg) == 0, "back to WF");
 }
 
 /* ---------------- prev: the old plane 1C of a partial ---------------- */
@@ -780,7 +923,7 @@ static void check_partial(const char *what, bool reset, bool pon, const uint8_t 
     CHECK(n_trace == n, "%s: %d trace entries, expected %d", what, n_trace, n);
     for (i = 0; i < n && i < n_trace; i++)
         if (trace[i] != exp[i]) {
-            CHECK(0, "%s: entry %d got %03X exp %03X", what, i, trace[i], exp[i]);
+            CHECK(0, "%s: entry %d differs", what, i);
             break;
         }
     CHECK(rst_falls == (reset ? 1 : 0), "%s: %d RST falling edges", what, rst_falls);
@@ -794,7 +937,7 @@ static void test_tjob(void)
     static const uint8_t blank[EINK_FRAME_BYTES];
     int i;
 
-    eink_default_config(&cfg);
+    eink_default_config(&cfg, EINK_PANEL_WF);
     CHECK(eink_init(&cfg) == 0, "init");
     memset(f, 0, sizeof f);
     eink_frame_set_seg(f, 12, true);
@@ -1078,7 +1221,7 @@ static void test_busy_gate(void)
 
     memset(f, 0x5A, sizeof f);
     memset(&j, 0, sizeof j);
-    eink_default_config(&cfg);
+    eink_default_config(&cfg, EINK_PANEL_WF);
     CHECK(cfg.busy_wait, "busy_wait on by default");
     CHECK(eink_init(&cfg) == 0, "init");
     *busy = false;
@@ -1118,15 +1261,30 @@ static void test_busy_gate(void)
     (void)eink_job_step(&j);
     CHECK(eink_job_in_refresh(&j) == 1 && !eink_job_wait_on_busy(&j) && !eink_job_busy_applies(&j),
           "busy_wait off -> fixed wait, not counted");
-    eink_default_config(&cfg);
-    cfg.panel = EINK_PANEL_W2;
-    CHECK(eink_init(&cfg) == 0, "init W2");
-    eink_job_start(&j, f, false);
-    (void)eink_job_step(&j);
-    (void)eink_job_step(&j);
-    CHECK(eink_job_in_refresh(&j) == 1 && !eink_job_wait_on_busy(&j) && !eink_job_busy_applies(&j),
-          "W2 -> fixed wait, not counted");
-    eink_default_config(&cfg);
+    /* W2 and W3: the same steps and waits, but BUSY never shortens one and is not even
+     * read, whatever its level */
+    for (k = 0; k < 8; k++) {
+        eink_panel_t panel = (k & 1) ? EINK_PANEL_W3 : EINK_PANEL_W2;
+        bool full = (k & 2) != 0;
+        const uint8_t *exp = full ? full_exp : part_exp;
+        int n = 0;
+        *busy = (k & 4) != 0;
+        eink_default_config(&cfg, panel);
+        CHECK(cfg.busy_wait && eink_init(&cfg) == 0, "init type %d", (int)panel);
+        busy_reads = 0;
+        eink_job_start(&j, f, full);
+        do {
+            ms = eink_job_step(&j);
+            CHECK(eink_job_in_refresh(&j) == exp[n], "type %d: in_refresh after step %d", (int)panel, n);
+            CHECK(!eink_job_wait_on_busy(&j) && !eink_job_busy_applies(&j),
+                  "type %d: BUSY used after step %d", (int)panel, n);
+            if (exp[n]) CHECK(ms == (full ? 4100u : 2500u), "type %d: refresh wait %u", (int)panel, (unsigned)ms);
+            n++;
+        } while (ms != 0 && n < 7);
+        CHECK(ms == 0 && n == (full ? 7 : 4), "type %d: %d steps", (int)panel, n);
+        CHECK(busy_reads == 0, "type %d: BUSY read %d times", (int)panel, busy_reads);
+    }
+    eink_default_config(&cfg, EINK_PANEL_WF);
     CHECK(eink_init(&cfg) == 0, "re-init WF");
 }
 
@@ -1134,8 +1292,11 @@ int main(void)
 {
     test_render();
     test_maps();
-    test_init_refuses();
-    test_bus();
+    test_default_config();
+    test_bus(EINK_PANEL_WF, 0);
+    test_bus(EINK_PANEL_W2, 1);
+    test_bus(EINK_PANEL_W3, 2);
+    test_init_types();
     test_prev();
     test_busy_gate();
 #if defined (APP_EINK_TEST) && APP_EINK_TEST
