@@ -317,13 +317,25 @@ static void send_plane(uint8_t c, const uint8_t *frame, bool invert, uint8_t pad
 
 static void refresh(void) { cmd(0x12); }                  /* DRF */
 
-void eink_default_config(eink_config_t *cfg)
+void eink_default_config(eink_config_t *cfg, eink_panel_t panel)
 {
-    cfg->panel = EINK_PANEL_WF;
+    cfg->panel = panel;
     cfg->partial_pll = 3;
-    cfg->partial_wait_ms = 2500;
-    cfg->full_wait_ms = 4000;
     cfg->busy_wait = true;
+    switch (panel) {
+    case EINK_PANEL_LN:
+        cfg->partial_wait_ms = 1500;
+        cfg->full_wait_ms = 3500;
+        break;
+    case EINK_PANEL_A1:
+        cfg->partial_wait_ms = 1500;
+        cfg->full_wait_ms = 2000;
+        break;
+    default:                            /* WF, W2, W3 */
+        cfg->partial_wait_ms = 2500;
+        cfg->full_wait_ms = 4000;
+        break;
+    }
 }
 
 int eink_init(const eink_config_t *cfg)

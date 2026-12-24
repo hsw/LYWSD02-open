@@ -451,9 +451,7 @@ class Ours:
                                                                   "eink_job_t"))
         self.layout = structs
         cfg = e.alloc(structs["eink_config_t"]["__size__"][0])
-        fcall(e, "eink_default_config", cfg)
-        off, size = structs["eink_config_t"]["panel"]
-        e.write(cfg + off, ptype.to_bytes(size, "little"))
+        fcall(e, "eink_default_config", cfg, ptype)
         # app_main_periph_init
         assert fcall(e, "eink_init", cfg) == 0, f"eink_init() refuses type {ptype}"
         jsize = structs["eink_job_t"]["__size__"][0]

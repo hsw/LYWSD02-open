@@ -139,13 +139,16 @@ typedef enum {
 typedef struct {
     eink_panel_t panel;
     uint8_t  partial_pll;      /* cmd 0x30 data on partial updates: stock 3 (default) or 5 */
-    uint16_t partial_wait_ms;  /* wait after DRF on partial: stock 2500 (700 in overlay mode) */
-    uint16_t full_wait_ms;     /* wait after DRF on each full pass: stock 4000 */
+    uint16_t partial_wait_ms;  /* refresh wait of a partial, see eink_default_config() */
+    uint16_t full_wait_ms;     /* refresh wait of a full (WF, W2, W3: of each pass) */
     bool     busy_wait;        /* WF only: a refresh wait may end when BUSY (P0_7) goes high;
                                 * the fixed wait above stays the ceiling. Default true. */
 } eink_config_t;
 
-void eink_default_config(eink_config_t *cfg);
+/* Defaults of one panel type, with stock's refresh waits (partial / full, ms):
+ * WF, W2, W3 2500 / 4000 (stock partial in overlay mode: 700), LN 1500 / 3500,
+ * A1 1500 / 2000. Any other type gets WF's values; eink_init() is what refuses a type. */
+void eink_default_config(eink_config_t *cfg, eink_panel_t panel);
 /* Configure pins and pulse reset. Returns 0, or -1 for an
  * unsupported panel type. Call again after every wake-up from deep sleep (stock does it in
  * periph_init). */
