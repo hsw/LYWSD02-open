@@ -47,7 +47,8 @@ control service) comes up before any peripheral driver runs.
 4. 1 s: attempt bit (power-on boots); the background CRC check of the banks starts
    (2 KB per 10 ms kernel tick, about 0.7 s for the stock bank). 10 s (FULL, end of the recovery window; later
    after a `HOLD`, never in safe mode): `app_main_periph_init()` (deferred by one 10 ms
-   kernel tick): RTC, sensor, first measurement, display (only panel type 0 = WF),
+   kernel tick): RTC, sensor, first measurement, display (panel types 0, 1, 2,
+   3 and 6; on any other type, or without a readable record, no display pin is touched),
    minute tick.
 5. Survived bit at the first guard check (15 s, then every second while BLE is not up)
    where the database holds the vendor and SUOTA services, advertising was started
@@ -98,7 +99,7 @@ All periodic work hangs off a few kernel timers (`app_easy_timer`, 10 ms ticks):
 | Timer | Period | Work |
 |---|---|---|
 | minute | aligned to the RTC: fires 50 ms after the next full minute (computed from the RTC seconds, re-read and re-aligned every minute; 60 s free-running if the RTC does not answer) | read RTC, measure (every 60 s), request a display update |
-| e-ink | per driver step (`eink_job_step` returns the delay to the next step); the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s), the CPU sleeps between steps |
+| e-ink | per driver step (`eink_job_step` returns the delay to the next step); on WF the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job, the CPU sleeps between steps. WF: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s). Other types: see the table in "Display" |
 | boot guard | 1 s, then 15 s (re-checked every 1 s while BLE is not up) after boot | arm (power-on boots only; other resets arm at boot) / survived mark, once BLE is up and (FULL) the peripherals ran 15 s, ≈ 25 s after reset; no BLE after 60 s → reset (counted as a failed boot). See "Rollback & recovery" |
 | bank CRC check | every 10 ms from 1 s after boot until done (≈ 36 steps for the 70 KB stock bank, ≈ 0.1 M instructions each); again after a `MEM_DEV` refused with 0x20 | CRC32 of the other bank's code, and of our own bank's when the other one is free; results kept for SUOTA (BOOT_STATUS byte 30 bit6/bit7). See "Self-OTA preconditions" |
 | recovery | 10 s window after every reset (FULL); 10 s debounce after a `HOLD` client disconnects; 15 s after the peripheral start (survive due); 35 min after the peripheral start (crash counter cleared) | see "Recovery window, HOLD and safe mode" |
@@ -116,13 +117,14 @@ request wins over a partial one) and started when the job ends.
   invalid: blanks on the display, omitted from the advert, last good value kept in GATT.
 * **Order, no busy wait.** The minute tick (and the peripheral start) reads the battery
   first, while the panel is still off, then sends the SHTC3 measure command (`0x7866`,
-  no clock stretching) and starts the display job (panel reset, PON). The chip sleeps
-  through the job's 100 ms PON wait; its step 1 reads the SHTC3 result (ready after
-  ≤ 12.1 ms), publishes all readings at once (advert, GATT, DIAG battery) and renders the
-  frame with them before sending it. The measurement thus costs no wake of its own. If no
-  job starts on that tick (a job is still running, the panel is not driven, or the face
-  is suspended in the e-ink test image) a 20 ms kernel timer reads the result instead.
-  Until then every reader sees the previous complete set of readings. Each measurement
+  no clock stretching) and starts the display job (WF, W2, W3: panel reset, PON; LN: PON;
+  A1: its init words). The chip sleeps through the job's first wait of 100 ms; the next step
+  reads the SHTC3 result (ready after ≤ 12.1 ms), publishes all readings at once (advert,
+  GATT, DIAG battery) and renders the frame with them before sending it. The measurement
+  thus costs no wake of its own. If no job starts on that tick (a job is still running, the
+  panel is not driven, or the face is suspended in the e-ink test image) a 20 ms kernel
+  timer reads the result instead. Until then every reader sees the previous complete set of
+  readings. Each measurement
   is about 100 ms later than the tick (the first one, after a reset, likewise).
 * **Battery**: `adc_get_vbat_sample(false)` (VBAT3V input, 3x attenuator, offset
   calibrated), mV = sample × 3600 / 2047 — the same path as the stock
@@ -218,7 +220,7 @@ Mi Home / MIBLE service.
 | `6e440004` DIAG | read | 34 B, format 4, see below (more than ATT MTU 23 − 1: at the default MTU the client reads the rest with Read Blob, as for BOOT_STATUS; the image offers MTU 247) |
 | `6e440005` DUMP_REQ | write with response | MINIMAL and `DIAG_DUMP=1` builds only. 7 B: region u8, offset u32 LE, length u16 LE (other lengths: ATT error `0x0D`); see "Memory dump" |
 | `6e440006` DUMP_DATA | read, notify | MINIMAL and `DIAG_DUMP=1` builds only. Status u8, offset u32 LE, data; up to min(ATT MTU − 3, 240) bytes |
-| `6e440007` EINK_TEST | read, write with response | `make EINK_TEST=1` test images only (see "e-ink test image"). Write: one raw e-ink job, 3 B header (mode, flags, pad) + 17-byte frame + optional 17-byte plane-2 frame (3, 20 or 37 B), a controller read `[4, framing, opcode, n]` (4 B) or a page select `[5, page]` (2 B); other lengths ATT `0x0D`, bad parameters `0x80`, a job running `0x82`, peripherals not started or panel not driven `0x83`. Read: 25-byte status, or the selected 34-byte sample page |
+| `6e440007` EINK_TEST | read, write with response | `make EINK_TEST=1` test images only (see "e-ink test image"). Write: one raw e-ink job, 3 B header (mode, flags, pad) + 17-byte frame + optional 17-byte plane-2 frame (3, 20 or 37 B), a controller read `[4, framing, opcode, n]` (4 B) or a page select `[5, page]` (2 B); other lengths ATT `0x0D`, bad parameters `0x80`, a job running `0x82`, peripherals not started, panel not driven or panel type LN or A1 `0x83`. Read: 25-byte status, or the selected 34-byte sample page |
 
 BOOT_STATUS (format 2; the 22-byte format 1 is its prefix, only byte 0 differs):
 
@@ -316,7 +318,7 @@ byte 0 = 2, format 1 = bytes 0..11 with byte 0 = 1):
 | 14..17 | address of the last refusal, uint32 LE (`0xFFFFFFFF` = none) |
 | 18 | its operation: 0 none, 1 erase, 2 program, 3 chip erase, 4 status/config register write, 5 bare write-enable, 6 read beyond 0x80000 |
 | 19, 20 | hardware record (flash 0x38400) bytes 0 and 1; panel type = byte 20 >> 4 (`0xFF 0xFF` if unreadable) |
-| 21 | display: 0 not initialised yet (recovery window, held, safe mode), 1 panel type 0 (WF) driven, 2 other panel type (not driven), 3 record unreadable or blank (not driven), 4 MINIMAL (no display code) |
+| 21 | display: 0 not initialised yet (recovery window, held, safe mode), 1 driven (panel type 0 WF, 1 LN, 2 W2, 3 W3 or 6 A1: see byte 20), 2 other panel type (not driven), 3 record unreadable or blank (not driven), 4 MINIMAL (no display code) |
 | 22 | build flags: bit0 MINIMAL, bit1 DEV_DEBUG (never on the device), bit2 flash deep power-down, bit3 UART log (`UART_LOG=1` builds only), bit4 DUMP compiled in, bit5 recovery test image (`FAULT` command), bit6 e-ink test image (EINK_TEST characteristic, `make EINK_TEST=1`), bit7 battery % on the panel (`make BATT_PCT=1`) (MINIMAL `0x15`, default FULL `0x04`, e-ink test image `0x44`; `UART_LOG=1` adds `0x08`) |
 | 23 | boot progress: bit0 early guard ran, bit1 BLE database complete (vendor + SUOTA services), bit2 advertising started, bit3 peripherals initialised, bit4 survived check passed, bit5 BLE stack reset done and boot timers re-armed, bit6 guard timer fired (arm step ran). DIAG and BOOT_STATUS are refreshed whenever a bit is added |
 | 24 | recovery mode: 0 normal, 1 window, 2 held (a `HOLD` client is connected), 3 debounce (10 s after it left), 4 safe mode. MINIMAL: always 0 |
@@ -324,15 +326,16 @@ byte 0 = 2, format 1 = bytes 0..11 with byte 0 = 1):
 | 26 | recovery flags: bit0 crash record valid at boot, bit1 safe mode at boot (counter ≥ 3; FULL only), bit2 `HOLD` accepted in this boot, bit3 `RESUME` received, bit4 counter cleared after the clean run, bit5 the peripherals ran the survive time (survived may follow) |
 | 27 | crash counter at boot (after counting this reset) |
 | 28..29 | e-ink refresh waits ended by the BUSY wake (WKUPCT), uint16 LE |
-| 30..31 | e-ink refresh waits armed at DRF (BUSY low) but ended by the ceiling timer (BUSY late or stuck low), uint16 LE |
+| 30..31 | e-ink refresh waits armed at DRF (BUSY low) but ended by the ceiling timer (BUSY late or stuck low); on panel type A1 the updates given up because BUSY stayed low; uint16 LE |
 | 32..33 | e-ink refresh waits with BUSY already high at DRF: nothing armed, the fixed wait ran (a missing or stuck-high BUSY line), uint16 LE |
 
 Bytes 28..33 (see "Refresh wait on BUSY"): each refresh wait that can use BUSY (WF panel)
 is counted once, by how it finally ends; a glitch re-arm is part of the same wait. Waits
-that never use BUSY (W2/W3 panels, the EINK_TEST raw jobs) are not counted. Saturating at
-`0xFFFF`, zero after every reset (like the firewall counters, bytes 12..18), pushed to the
-characteristic at the end of each display job. MINIMAL has no e-ink: format 4 with the
-three counters 0, so every image has the same layout.
+that never end early on BUSY (the LN, W2, W3 and A1 panels, the EINK_TEST raw jobs) are not
+counted. On A1 bytes 30..31 count something else: every update that was given up because BUSY
+stayed low for 3 s. Saturating at `0xFFFF`, zero after every reset (like the firewall counters, bytes
+12..18), pushed to the characteristic at the end of each display job. MINIMAL has no e-ink:
+format 4 with the three counters 0, so every image has the same layout.
 
 Reset cause: `POR_TIMER_REG` holds its reset value 0x18 only after a power-on reset
 (the firmware writes 0x19 once booted); other resets are told apart by a marker in
@@ -392,6 +395,24 @@ SUOTA receiver `0xFEF5` (SDK `suotar`), Device Information `0x180A`, GAP/GATT.
 
 ## Display
 
+The hardware record names the panel type. The firmware drives the types stock drives:
+
+| Panel type | 0 WF | 2 W2, 3 W3 | 1 LN | 6 A1 |
+|---|---|---|---|---|
+| seen working on a real clock | yes | **no, experimental** | **no, experimental** | **no, experimental** |
+| first refresh after boot, no gesture hint | full | full | full | full |
+| first refresh after boot, with the gesture hint | partial | partial | **full** | **full** |
+| partial | ≈ 1.4 s, at most 2.7 s | 2.7 s | 1.7 s | ≈ 1.8 s |
+| full | ≈ 4.2 s, at most 8.6 s | 8.6 s | 3.8 s | ≈ 3.8 s |
+| refresh wait | ends on BUSY | fixed | fixed | fixed, then BUSY must be high |
+| panel reset | before every update | before every update | at boot, before a full | at boot, before a full |
+| panel pins between updates | inputs | inputs | **driven** | **driven** |
+
+The four experimental types were checked in the emulator only, against the stock firmware
+(`tools/emu/test_eink_diff.py`) and with the whole image (`tools/emu/test_eink_panels.py`).
+What an owner can report: [`install.md`](install.md#if-your-display-is-not-wf). On any other
+type the screen keeps its last picture, and everything else works.
+
 Rendered every minute (and after a time or unit write):
 
 * **Clock** `HH:MM` local time; `--:--` while the RTC time is unset (VL flag set:
@@ -414,21 +435,41 @@ Rendered every minute (and after a time or unit write):
   number of quick power cycles, this one included, still needed for a rollback. The
   humidity field is not touched.
 
-Refresh policy (driver `eink_policy_*`): partial updates (≈ 1.4 s), a full two-pass
-refresh (≈ 4.2 s) at :00 and :30. At boot the first frame is a full refresh, which also
-clears the panel; when the gesture hint is shown, the first frame is a fast partial
-update and the full refresh follows at the end of the 15 s window. Unlike stock, each
-partial writes the controller's old plane `1C` with the frame on the panel before the new
-frame `18`: the reset at the start of every update wipes that plane, and without it
-segments would turn on but never off (`docs/eink-controller.md` §6). The driver keeps the
-frame on the panel in the retained job, all off after boot. Each update re-inits
-the panel pins (`eink_init`, which also drives P1_1/BS high through the reset
-sequence); after the job the pins are released to their low-power state
-(`eink_release_pins`). The job is stepped from a timer, so BLE and sleep continue
-during the 1.4–8.6 s.
+Refresh policy (driver `eink_policy_*`): partial updates, a full two-pass refresh at :00
+and :30. At boot the first frame is a full refresh, which also clears the panel; when the
+gesture hint is shown, the first frame is a fast partial update (LN, A1: a full refresh)
+and another full refresh follows at the end of the 15 s window.
 
-**Refresh wait on BUSY.** After DRF the controller holds BUSY (P0_7, input without pull,
-driven by the controller) low while the waveform runs and drives it high when done:
+*WF, W2, W3.* Unlike stock, each partial writes the controller's old plane `1C` with the
+frame on the panel before the new frame `18`: the reset at the start of every update wipes
+that plane, and without it segments would turn on but never off (`docs/eink-controller.md`
+§6). The driver keeps the frame on the panel in the retained job, all off after boot. Each
+update re-inits the panel pins (`eink_init`, which also drives P1_1/BS high through the
+reset sequence); after the job the pins are released to their low-power state
+(`eink_release_pins`).
+
+*LN, A1.* As stock, the controller is not reset between updates and keeps the old image by
+itself, so the pins stay driven, also through sleep: the HAL sets their levels again after
+every wake-up, before the pad latch opens. When the old image is not certain, the driver
+turns a partial into a full refresh, which starts with a reset. That is so after boot and
+after a job that did not reach its end (no free kernel timer, or A1 given up on BUSY).
+
+*No free kernel timer* (every type): the running job is dropped. A refresh requested during it
+is not lost and does not cost a second one: the next update serves it, as a full refresh if one
+was requested. If the dropped job was itself a full refresh, the next update is a full one too, so a
+full refresh stays due until one gets through.
+
+*A1 and BUSY.* The controller must report BUSY high before it gets an image and before the
+power-down. While it is low the job tries again every 50 ms, 60 times at most (3 s) at each
+of these checks. Then the job is given up without a power-down, so the panel may stay
+powered until a later job gets through, and DIAG bytes 30..31 count it. The firmware does not
+retry by itself: the next display request, at the latest the next minute tick, starts a full
+refresh. A request that came while the job was still running starts it at once.
+
+The job is stepped from a timer on every type, so BLE and sleep continue while it runs.
+
+**Refresh wait on BUSY (WF only).** After DRF the controller holds BUSY (P0_7, input without
+pull, driven by the controller) low while the waveform runs and drives it high when done:
 ~1.2 s for a partial, ~2.45 s and ~1.5 s for the full passes, measured on the WF unit
 (`docs/eink-controller.md` §6). Stock type 0 never reads it and waits 2.5 s / 4.1 s.
 `app_main.c` sets the e-ink timer to that old fixed wait as before (the ceiling) and, if
@@ -444,9 +485,10 @@ old time; if BUSY already reads high at DRF, nothing is armed. DIAG bytes 28..33
 which of the three ended each wait. One wake per refresh wait
 either way, as with the fixed wait (no polling); the panel is powered ≈ 1.3 s less per
 partial and ≈ 4.2 s less per full refresh. The WKUPCT has no other user (no button).
-Only for panel type WF (`eink_config_t.busy_wait`); W2/W3 keep the fixed waits. The
-EINK_TEST raw jobs keep the fixed waits too, so the live experiments stay comparable;
-the clock face in that image uses BUSY. Emulator: `tools/emu/test_eink_busy.py`.
+Only for panel type WF (`eink_config_t.busy_wait`), because BUSY was measured only there:
+LN, W2 and W3 keep stock's fixed waits and do not read BUSY, A1 has fixed waits and the BUSY
+checks above. The EINK_TEST raw jobs keep the fixed waits too, so the live experiments stay
+comparable; the clock face in that image uses BUSY. Emulator: `tools/emu/test_eink_busy.py`.
 
 *Fixed: the BUSY wake never ended a wait in the first build.* DIAG
 format 4 read on the clock about a minute after boot showed busy_end 0, cap_end 4,
@@ -509,13 +551,15 @@ or a partial without `NO_RESET`). While it is set, a `NO_RESET` partial is refus
 ATT `0x80` and last result 7.
 
 **Rules.** Accepted only after `app_main_periph_init()` (recovery window closed, not held,
-not safe mode) with the panel driven (DIAG 21 = 1), else ATT `0x83`. One job at a time:
-the job starts inside the write (its first step is the reset/PON burst) and runs from the
-e-ink kernel timer (partial ≈ 2.7 s, full ≈ 8.6 s); a write while it runs, or while a
-clock-face job runs, gets `0x82`. The first well-formed request (even one refused as
-busy) suspends the clock face until the next reset: minute ticks, time/unit writes and
-the survived-mark refresh no longer drive the panel; measurements, BLE and adverts go on.
-`REBOOT` brings the clock face back. Test jobs never touch flash.
+not safe mode) with the panel driven (DIAG 21 = 1) and of type WF, W2 or W3, else ATT `0x83`: a test
+partial sends the words of these types, so on LN and A1 every write is refused and the clock
+face goes on. One job at a time: the job starts inside the write (its first step is the
+reset/PON burst) and runs from the e-ink kernel timer (partial ≈ 2.7 s, full ≈ 8.6 s); a
+write while it runs, or while a clock-face job runs, gets `0x82`. The first well-formed
+request (even one refused as busy) suspends the clock face until the next reset: minute
+ticks, time/unit writes and the survived-mark refresh no longer drive the panel;
+measurements, BLE and adverts go on. `REBOOT` brings the clock face back. Test jobs never
+touch flash.
 
 **Read** (mode 4, experiment (9) of `tools/eink-test/README.md`): `[4, framing, opcode,
 n]`, n = 1..8. Framing bit0 adds a dummy clock before the data, bit1 one clock before
@@ -596,9 +640,9 @@ as unset (and is still advertised); the next clock write sets the time and clear
 * Also on the power budget, not yet tuned (the full comparison with stock is in
   [`power.md`](power.md)):
   - 10 s of 100 ms advertising after every reset (recovery window), and during HOLD;
-  - a partial update wakes the chip three more times (the driver steps), and the panel
-    pins are released to floating inputs and the panel reset twice per update, where
-    stock keeps the pins driven and doesn't reset it;
+  - a partial update wakes the chip three more times (the driver steps), and on WF,
+    W2 and W3 the panel pins are released to floating inputs and the panel reset twice per
+    update, where stock keeps the pins driven and doesn't reset it;
   - the sensor supply P2.1 stays on, and the I2C pins float between transfers;
   - while connected, an RTC read over I2C every second (P1_2/P1_3, see KLL-95 in
     power.md);
@@ -851,8 +895,9 @@ I2C (HAL: enable/disable handshakes with 200 × 1 µs polls instead of the SDK's
 unbounded `i2c_init()`/`i2c_release()` loops; FIFO/idle waits `HAL_I2C_TIMEOUT_US`
 = 2 ms), SysTick delay (iteration cap), SHTC3 (`shtc3_read()`: 6 polls; the app reads once, after
 a kernel-timer or job-step wait), GPADC (SDK `ADC_TIMEOUT`
-loop), e-ink (timer steps; the refresh wait ends on the BUSY wake-up interrupt or at the
-old fixed time, whichever comes first; never a poll). The SDK power-domain wait in
+loop), e-ink (timer steps; the refresh wait ends at a fixed time, on WF also on the BUSY
+wake-up interrupt if that comes first; A1 looks at BUSY once per 50 ms timer step, 60 times
+at most, then gives the job up). The SDK power-domain wait in
 `periph_init()` (`PER_IS_UP`) and the SDK's SPI flash driver polls are unchanged.
 
 ## Flash firewall

@@ -5,7 +5,8 @@ This document describes the e-ink controller of the LYWSD02 and how stock firmwa
 Confidence tags:
 
 - **[C] confirmed**.
-- **[live]**: seen on a real clock.
+- **[live]**: seen on a real clock. All live results are from one clock with a type 0 (WF) panel.
+- **[E]**: stock and the open driver give the same result in the emulator (`tools/emu/test_eink_diff.py`); not seen on a clock.
 - **[I] inferred**.
 - **[?] unknown**.
 
@@ -27,7 +28,7 @@ Timing figures assume a 16 MHz CPU running from zero-wait SysRAM **[I]**.
 - Stock builds the hardware-revision string `"%02X_%s"`, made of record byte 0 in hex, `_`, and the code. It is readable over Bluetooth **[C]**.
 - This unit's live DIS characteristic `2a27` reads **`F2_WF`** ([`ble-api.md`](ble-api.md)). So the record says byte0 = `0xF2` and panel type = **0 (WF)**.
 - pvvx's unit reports `F2_LN`, which is type 1. Xiaomi's cloud ZIP ships two identical images named `…_wf.img` and `…_ln.img`, matching these codes.
-- The display driver only implements types 0/2/3 (one shared UC81xx-like driver), 1 (a different LUT set on the same bus) and 6 ("aoyi"). Types 4, 5 and 7–10 display nothing **[C]**.
+- Stock drives types 0/2/3 (one sequence on a UC81xx-like controller), 1 (the same bus, with its own sequence, waveforms and segment map) and 6 ("aoyi", another controller). Types 4, 5 and 7–10 display nothing **[C]**.
 
 **Read-back does not identify it [live].** Experiment (9) of [`tools/eink-test/README.md`](../tools/eink-test/README.md) sent every read opcode (`70` REV, `71` FLG, `40` TSC of UC81xx; `2D`/`2E`/`2F` of SSD16xx) in all three read framings (plain, dummy clock first, 9-bit words) with SDA switched to input: every answer was `00 00 00 00`. The controller does not drive SDA, so its part number is still **[?]**; the FPC marking (`DEP0192 R…`, §8) is the remaining lead.
 
@@ -40,11 +41,15 @@ Timing figures assume a 16 MHz CPU running from zero-wait SysRAM **[I]**.
 - Ruled out: IST7134 (120 segments, bit-field opcodes); HT16E07 itself (120 segments, other frame commands); UC8151/UC8176 (dot-matrix maps).
 - No public UC8119 datasheet was found; UltraChip hands it out on request.
 
-**Conclusion:** the driver targets the **type-0/2/3 family** and defaults to type 0. Types 2 and 3 differ only in the waveform set, so they are selectable. Types 1 and 6 are documented in §8 but not implemented.
+**Conclusion:** the open driver drives the types stock drives: 0, 1, 2, 3 and 6. The type comes from the hardware record. Types 2 and 3 differ from type 0 only in the waveform set; types 1 and 6 have their own sequences (§8). **Only type 0 has been seen working on a real clock. Types 1, 2, 3 and 6 are experimental:** checked in the emulator only.
+
+§2 to §7 describe types 0/2/3 unless they name another type.
 
 ---
 
 ## 2. Pins (types 0/2/3)
+
+Type 1 uses the same pins in the same roles. Type 6 uses them in other roles (§8).
 
 | Signal | Pin | Evidence |
 |---|---|---|
@@ -53,7 +58,7 @@ Timing figures assume a 16 MHz CPU running from zero-wait SysRAM **[I]**.
 | SCL (idle low) | **P2_4** | **[C]** |
 | RST (active low) | **P2_2** | **[C]** |
 | P1_1 | output, driven **HIGH** at every reset and never driven low by the type-0 code | **[C]**. Its role is **[?]**: likely the BS1 strap (3-wire SPI select) or a panel enable. It is *not* DC and *not* BUSY. |
-| P0_7 | input, no pull | **[C]**. Stock reads it **only for type 6** (BUSY, active low). **On this WF unit it carries BUSY too [live]:** low from DRF while the waveform runs, high when it is done (timings in §6). Stock type 0 ignores it and waits fixed times; the open firmware ends its refresh waits on it (§6, §9). |
+| P0_7 | input, no pull | **[C]**. Stock reads it **only for type 6** (BUSY, active low). **On this WF unit it carries BUSY too [live]:** low from DRF while the waveform runs, high when it is done (timings in §6). Stock type 0 ignores it and waits fixed times; the open firmware ends its refresh waits on it (§6, §9). On types 1, 2 and 3 nobody has measured it **[?]**. |
 
 **Pin configuration.** On every wake-up stock configures P1_1, P1_0, P2_3, P2_4 and P2_2 as `OUTPUT`, driven low, and P0_7 as `INPUT` with no pull. It then pulses reset **[C]**. On a wake from extended sleep the pads are still latched (`PAD_LATCH_EN = 0`) until `periph_init` ends, so the panel sees this pulse only at cold boot; between wakes the pins keep the driven levels they had before sleep **[I: strong]**. All six pins are turned into inputs only once, at boot **[C]**.
 
@@ -65,6 +70,8 @@ Timing figures assume a 16 MHz CPU running from zero-wait SysRAM **[I]**.
 ---
 
 ## 3. Bus framing — 3-wire, 9-bit SPI, bit-banged [C]
+
+Types 0, 1, 2 and 3. Type 6 has 9-bit words too, with another clock polarity (§8).
 
 One word:
 
@@ -123,6 +130,8 @@ Each slice is 5 groups × 3 bytes. The format below comes from the Holtek HT16E0
 
 Check against the live BUSY times (§6) for our type 0 (WF): every group has A = B and repeat 1, and the levels are only VDH and 0 V. Full pass 1 (slices 0–2) is 82 frames; full pass 2 and the partial (slices 3–5) are 50 frames each. The frame ratio 82/50 = 1.64 matches the measured 2.45 s / 1.5 s = 1.63. Both full passes run at PLL `02` and both give ~30 ms per frame (~33 Hz). The partial runs at PLL `03`, 1.2 s / 50 = 24 ms (~42 Hz). HT16E07 maps PLL `03` to 50 Hz and `07` to 100 Hz. If that holds here, 50 frames take 1.0 s and BUSY adds ~0.2 s of overhead. Which reading is right is **[?]**. Types 2 and 3 total 150/102 and 150/58 frames. The LUT bytes are vendored in `fw/third_party/xiaomi-lywsd02-waveforms/eink_lut.c` (not MIT; see its `LICENSE` and `WHENCE`, and [`licensing.md`](licensing.md)). Without that directory the build extracts them from the user's stock image (`STOCK_IMG`).
 
+Type 1 (LN) has 8 tables of 15 bytes instead, one per register: five for a partial, three for the first pass of a full refresh (§8). They are in the same file. Type 6 (A1) gets no waveform tables from the firmware.
+
 **LUT register assignment [C]:**
 
 | Path | `0x20` | `0x23` | `0x24` | `0x25` | `0x26` |
@@ -135,7 +144,7 @@ Check against the live BUSY times (§6) for our type 0 (WF): every group has A =
 
 ---
 
-## 6. Stock update sequences [C]
+## 6. Stock update sequences (types 0/2/3) [C]
 
 ### Partial update (the normal per-minute update)
 
@@ -149,7 +158,7 @@ Check against the live BUSY times (§6) for our type 0 (WF): every group has A =
 
 `PLL` is 3 by default, otherwise 5.
 
-The controller is not reset between minute updates; it keeps its state since cold boot **[I: strong]**. The open driver resets the panel before every update instead (reset + PON first), which is not stock-equivalent: see the partial-update model below.
+The controller is not reset between minute updates; it keeps its state since cold boot **[I: strong]**. On these types the open driver resets the panel before every update instead (reset + PON first), which is not stock-equivalent: see the partial-update model below.
 
 ### Partial-update model [live]
 
@@ -173,7 +182,7 @@ A very faint ghost of a large element ("88") can stay after it turns off. It loo
 
 **Controller deep sleep (`07 A5`) [live]**, experiment (8): full refresh then DSLP; partials with reset + `1C` = previous + DSLP after each, stepping "88  " → blank → "  88" → white. Every step was correct and identical to the same sequence without DSLP. A partial without reset while asleep is refused by the test image, as designed. So DSLP + reset + `1C` = previous works.
 
-So either never reset between partials (stock), or write `1C` = the previously displayed frame before `18` after every reset. Both work on hardware; the open driver does the second, see §9.
+So either never reset between partials (stock), or write `1C` = the previously displayed frame before `18` after every reset. Both work on a WF clock. The open driver does the second on types 0, 2 and 3, and the first on types 1 and 6 (§9).
 
 Polarity: frame bit **1 = black (segment on)** **[live]**, experiment (5) step 1.
 
@@ -187,7 +196,7 @@ P0_7 sampled every 50 ms from DRF (experiment (9), `SAMPLE` flag; full refresh m
 | full, pass 1 (LUT A) | ~2.45 s | 4.1 s |
 | full, pass 2 (LUT B) | ~1.5 s | 4.1 s |
 
-With the fixed waits the panel was powered (between PON and POF) about twice as long as the waveform needs. The open firmware now sends POF as soon as P0_7 goes high, keeping the fixed time as the ceiling: the wake-up controller is armed for BUSY high after DRF, so the chip sleeps and wakes once at the end of the waveform, no polling (`docs/behaviour.md` "Refresh wait on BUSY"). Open: run-to-run spread and cold-room times; the ceiling covers a slower waveform.
+With the fixed waits the panel was powered (between PON and POF) about twice as long as the waveform needs. On type 0 the open firmware now sends POF as soon as P0_7 goes high, keeping the fixed time as the ceiling: the wake-up controller is armed for BUSY high after DRF, so the chip sleeps and wakes once at the end of the waveform, no polling (`docs/behaviour.md` "Refresh wait on BUSY"). Open: run-to-run spread and cold-room times; the ceiling covers a slower waveform.
 
 ### Full refresh
 
@@ -226,7 +235,7 @@ The 18th data byte is `FF` in the partial and inverted passes and `00` in the tr
 
 ## 7. Rendering [C]
 
-**Raw state.** The 30-byte state is `S`; every byte starts as 10 (blank). The 13 glyph cells are `S[0..4]`, `S[6..10]` and `S[12..14]`, which become cells 0..12.
+**Raw state.** It is the same for every panel type; only the segment map differs. The line numbers in this section are those of types 0/2/3, the maps of types 1 and 6 are in [`eink-segment-map.md`](eink-segment-map.md). The 30-byte state is `S`; every byte starts as 10 (blank). The 13 glyph cells are `S[0..4]`, `S[6..10]` and `S[12..14]`, which become cells 0..12.
 
 **Glyph mapping.** For each cell:
 
@@ -261,38 +270,115 @@ The 18th data byte is `FF` in the partial and inverted passes and `00` in the tr
 
 ---
 
-Panel FPC marking: **`DEP0192 R…`** on our `EINK: WF` unit and on a photographed `EINK: LN` unit. The `DEP` prefix suggests a DKE-family part, but that is unconfirmed. Both panel types use the same FPC/panel part; the type code picks the waveform.
+Panel FPC marking: **`DEP0192 R…`** on our `EINK: WF` unit and on a photographed `EINK: LN` unit. The `DEP` prefix suggests a DKE-family part, but that is unconfirmed. The same marking does not mean the same wiring: stock uses another segment map for LN (§8).
 
-## 8. Other panel types (not implemented)
+## 8. Panel types 1 (LN) and 6 (A1)
 
-**Type 1 "LN"** (pvvx unit):
+Words, resets and timer waits below are what stock puts on the pins in the emulator, and the open driver gives the same trace **[E]**. **No LN or A1 clock has run the open driver.** What a command means is **[I]**.
 
-- **Bus:** same bus and pins, same 9-bit framing and the same reset. No BUSY.
-- **Partial setup:** `00[0F] 01[46 46] 03[06] 15[00 87 00] 30[07]`, then LUTs `20/23/24/25/26` from bank 3 or bank 5.
-- **Partial frame:** `18[~frame×17, 80]`, **inverted** data.
-- **Full/clear:** `00[0F] 01[46 46] 03[00] 30[05]`, then `30[07]`, then 3 LUTs, then `18` and `1C`.
-- **Renderer:** its own font and map, with different flag bits.
-- **Timers:** 3.5 s (clear/full), 1.5 s (partial).
+Common to both:
 
-**Type 6 "A1" ("aoyi"):**
+- Stock does not reset the controller between updates. As on type 0 (§2), the pulse it gives at every wake-up is hidden by the pad latch **[I: strong]**.
+- So the controller has to keep the old image by itself, as in run A of §6. That it does so on these panels is an assumption **[I]**.
 
-- **Pins:** CS = P2_2, SDA = P1_0, SCL = P1_1 (idle **high**), RST = P2_4, BUSY = P0_7 (low = busy, no timeout).
-- **Framing:** 9-bit words with no delays.
-- **Init:** `2B, A7, E0`, then temperature presets (`7B 81 E4 E7 0E` at 25 °C).
-- **Mode preset:** clear `82 68 50 E8 D0 A8 65` / full `82 30 40 B0 C0 90 64` / partial `82 80 00 C0 80 80 62`.
-- **Write:** `AC 2B`, `40 A9 A8`, **15 data bytes** + `00`, `AB AA AF`.
-- **Power-down:** after BUSY releases, `AE 28 AD`.
-- **Renderer:** LSB-first, its own font and map.
+### Type 1, LN
+
+Same pins, bus and framing as type 0 (§2, §3). Stock does not read BUSY. On the wire **0 = black [I]** and the pad byte is `80`; `~frame` is the inverted frame.
+
+**Partial:**
+
+1. `04` (PON), wait 100 ms.
+2. The partial block:
+   - `00[0F] 01[46 46] 03[06] 15[00 87 00] 30[07]` (`15` comes before `30`, the other way round than on type 0)
+   - LUTs `20 23 24 25 26`, a table of its own for each
+   - `18[~frame×17, 80]`, then `12`
+3. Wait 1.5 s.
+4. `02[03]` (POF), wait 100 ms.
+
+**Full refresh:** two passes without a power-down between them.
+
+1. Reset, `04`, wait 100 ms.
+2. Pass 1:
+   - `00[0F] 01[46 46] 03[00] 30[05] 30[07]` (`30` is written twice)
+   - LUTs `20 23 26` of the full set
+   - `18[~frame×17, 80]`, `1C[~frame×17, 80]`, then `12`
+3. Wait 3.5 s.
+4. Pass 2: the partial block again, `00` to `12`. No POF, reset or PON before it.
+5. Wait **100 ms**, `02[03]`, wait 100 ms.
+
+The total is about 3.8 s. POF follows the second `12` after 100 ms, although the same block gets 1.5 s in a partial. Why, and what the glass shows then, is **[?]**.
+
+Stock has a second set of partial tables for the faster updates it makes while connected. The open driver does not use it, and it is not in this repository.
+
+### Type 6, A1
+
+Another controller on the same pads, in other roles:
+
+| Signal | Pin |
+|---|---|
+| CS (active low, one frame per 9-bit word) | P2_2 |
+| SDA | P1_0 |
+| SCL (idle **high**) | P1_1 |
+| RST (active low) | P2_4 |
+| BUSY (input, no pull, low = busy) | P0_7 |
+| not used, held low | P2_3 |
+
+- **Framing:** 9-bit words, D/C bit first, then 8 bits MSB first, sampled on the rising edge of SCL. No delays between the edges.
+- **Parameters are command words.** Only the image is sent as data.
+- **Image:** 15 bytes (120 lines), line k = bit `1 << (k & 7)` of byte `k >> 3`, **1 = black [I]**. One data byte `00` follows.
+
+Building blocks:
+
+| Block | Words |
+|---|---|
+| reset | RST, CS and SCL high, ~1 ms, RST low, ~1 ms, RST high |
+| T (waveform temperature) | `7B 81 E4 E7 0E`. Stock sends the set for 25 °C, whatever the temperature |
+| init | `2B`, ~10 ms, `A7`, ~10 ms, `E0`, T |
+| settings, partial | `82 80 00 C0 80 80 62`, T |
+| settings, full | `82 30 40 B0 C0 90 64`, T |
+| transfer | BUSY high, `AC 2B`, BUSY high, `40 A9 A8`, image, `AB AA AF`, ~30 ms |
+| power-down | `AE 28 AD` |
+
+**Partial:** init, wait 100 ms, settings (partial), transfer, wait 1.5 s, power-down, wait 100 ms.
+
+**Full refresh:** reset, init, wait 100 ms, settings (full), transfer, wait 2.0 s, power-down. Then at once, without another init: settings (partial), transfer, wait 1.5 s, power-down, wait 100 ms. The total is about 3.8 s.
+
+Before a transfer stock polls BUSY without a limit. Before a power-down it looks once and leaves the power-down out if BUSY is low. The open driver does both differently (§9).
+
+At boot stock also clears the panel, with the settings `82 68 50 E8 D0 A8 65`. The open driver never sends these.
 
 ---
 
 ## 9. Open driver (`fw/drivers/eink/`)
 
+What it does on each panel type:
+
+| | 0 WF | 2 W2, 3 W3 | 1 LN | 6 A1 |
+|---|---|---|---|---|
+| seen on a real clock | yes | **no** | **no** | **no** |
+| segment map | WF | WF | own | own |
+| waveforms | own set | own set each | own tables | none sent |
+| sequence | stock's (§6), plus a reset and `1C[prev]` | as WF | stock's (§8) | stock's (§8) |
+| reset | before every update | before every update | at boot and before a full refresh | at boot and before a full refresh |
+| pins between updates | inputs | inputs | driven, as stock | driven, as stock |
+| first update after boot | what the caller asks for | what the caller asks for | always a full refresh | always a full refresh |
+| refresh wait, partial | until BUSY is high, at most 2.5 s | 2.5 s | 1.5 s | 1.5 s, then BUSY must be high |
+| refresh wait, full (pass 1 / 2) | until BUSY is high, at most 4.1 s each | 4.1 s each | 3.5 s / 100 ms | 2.0 s / 1.5 s, then BUSY must be high |
+
+**Early end of the refresh wait: WF only.** BUSY was measured on a WF clock (§6). On W2, W3 and LN it has not been measured, so the driver does not read it there and keeps stock's fixed waits.
+
+**LN and A1 are not reset between updates**, because no way is known to give A1 its old image back, and on LN this gives stock's trace. The driver tracks whether the old image in the controller is certain. It is not after boot, nor after a job that did not reach its end. The next job is then a full refresh, whatever the caller asked for.
+
+**BUSY on A1.** The driver needs BUSY high at two places before each image and before each power-down. While it is low, the driver tries again every 50 ms, 60 times at most (3 s) at each place. Then it gives the job up **without a power-down** (`eink_job_gave_up()`; DIAG counts it), and the next job is a full refresh, which starts with a reset. Stock would wait forever before an image, and would skip the power-down after one look.
+
+Files:
+
 | File | Role |
 |---|---|
-| `tools/extract_tables.py` | `python3 -I tools/extract_tables.py stock/chameleon_plus_wf.img <out_dir>`. Checks the image's SHA-256 and that no segment is claimed twice, and writes `eink_lut.c` (waveforms, linked into the build) and `eink_stock_ref.c` (stock font/map/icons, used only by `make eink-check` to verify the hand-authored `eink_font.c`). |
+| `tools/extract_tables.py` | `python3 -I tools/extract_tables.py stock/chameleon_plus_wf.img <out_dir>`. Checks the image's SHA-256 and that no segment is claimed twice, and writes `eink_lut.c` (waveforms of types 0, 1, 2 and 3, linked into the build) and `eink_stock_ref.c` (stock font/map/icons, used only by `make eink-check` to verify the font and the WF map in the hand-authored `eink_font.c`). |
+| `eink_font.c` | Font and the three segment maps (WF, LN, A1). `tools/emu/test_eink_diff.py` compares the frames of every type with stock's. |
 | `eink.h/.c` | Exposes `eink_state_t` → `eink_state_to_raw()` → `eink_raw_render()`. Driver: `eink_init()`, the non-blocking `eink_job_start()/eink_job_step()`, blocking `eink_update()/eink_clear()`, `eink_power_off()` and `eink_release_pins()`. Refresh policy: `eink_policy_*`. |
-| `test/test_render.c` | Host test. It covers expected frames hand-derived from the stock tables (12:34 / 20.1 °C / 58 %, −5.2 °C, °F, 100 °C, "L", 5 %, and the all-segments pattern = 116 segments). A GPIO stub decodes the 9-bit bus and checks the exact command and data sequence and timing of partial and full updates. It also tests the policy. |
+| `test/test_render.c` | Host test. It covers expected frames hand-derived from the stock tables (12:34 / 20.1 °C / 58 %, −5.2 °C, °F, 100 °C, "L", 5 %, and the all-segments pattern = 116 segments). A GPIO stub decodes the 9-bit bus and checks the exact command and data sequence and timing (waits, busy-waits, reset pulses) of partial and full updates on every panel type, and A1 with BUSY late or stuck low. It also tests the policy. |
 
 Build check (docker `lywsd02-build`): `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -Os -Wall -Wextra -c -I/work/fw/include` produces no warnings for `eink.c` and `eink_font.c`. Host test: `make -C fw eink-test` → `all e-ink tests passed`; stock-equality check: `make -C fw eink-check`.
 
@@ -300,9 +386,10 @@ Build check (docker `lywsd02-build`): `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb
 
 - Humidity is clamped to 99 (stock renders 100 as blank+'0').
 - A full refresh uses the given frame, not the shadow.
-- Reset + PON is done inside the partial job (stock does not reset between partials, §6).
-- The refresh wait after DRF ends when BUSY (P0_7) goes high (wake-up controller, app side), with stock's fixed 2.5 s / 4.1 s as the ceiling; `eink_job_wait_on_busy()` says when a wait may end early (WF only, BUSY low at DRF).
-- Because of that reset, every partial first writes `1C[prev×17, FF]`, the frame the driver last sent to the panel, before `18[frame×17, FF]` (§6, partial-update model, variant E). `eink_job_t.prev` lives with the job in retention RAM, starts as all-off at cold boot, and is updated right after each partial's DRF and after a full refresh's second DRF.
+- Types 0/2/3: reset + PON is done inside the partial job (stock does not reset between partials, §6).
+- Type 0: the refresh wait after DRF ends when BUSY (P0_7) goes high (wake-up controller, app side), with stock's fixed 2.5 s / 4.1 s as the ceiling; `eink_job_wait_on_busy()` says when a wait may end early (WF only, BUSY low at DRF).
+- Types 0/2/3: because of that reset, every partial first writes `1C[prev×17, FF]`, the frame the driver last sent to the panel, before `18[frame×17, FF]` (§6, partial-update model, variant E). `eink_job_t.prev` lives with the job in retention RAM, starts as all-off at cold boot, and is updated right after each partial's DRF and after a full refresh's second DRF.
+- Type 6: the bounded BUSY wait described above.
 
 ---
 
@@ -315,6 +402,8 @@ Build check (docker `lywsd02-build`): `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb
 | P1_1 role (BS1 vs enable) | Probe P1_1 with a meter during sleep, or drive it low on a dev unit and see whether the bus still works. |
 | ~~Whether P0_7 carries type-0 BUSY~~ | **Resolved [live]:** yes, low during the waveform (§2, §6). Open: run-to-run spread and temperature dependence of the times. |
 | Actual bus speed and delays on hardware | A logic analyser on P1_0/P2_3/P2_4 during a stock minute update. This also validates the whole command trace in §6 against `test_render.c`. |
-| ~~Exact controller part~~ | **Mostly resolved [I: strong]:** UltraChip UC8119(C) or compatible (§1). To confirm: the COG chip marking under a microscope, or the datasheet from UltraChip. Open: the exact bits of `0x15` (VCOM/timing) and `0x03`, and the PLL → frame-rate map. |
+| Whether LN, W2, W3 and A1 panels show the right picture | A clock with that panel: see [`install.md`](install.md#if-your-display-is-not-wf). Watch for segments that turn on but never off (the old image was lost), an inverted or faint picture, and missing segments. |
+| BUSY on LN, W2 and W3; refresh times of A1 | P0_7 sampled during a refresh on such a clock. On W2 and W3 the `SAMPLE` flag of the e-ink test image does it (as in experiment (9)); that image refuses test jobs on LN and A1. |
+| ~~Exact controller part~~ (type 0) | **Mostly resolved [I: strong]:** UltraChip UC8119(C) or compatible (§1). To confirm: the COG chip marking under a microscope, or the datasheet from UltraChip. Open: the exact bits of `0x15` (VCOM/timing) and `0x03`, and the PLL → frame-rate map. |
 | ~~Pad-byte meaning~~ | **Resolved [live]:** no visible effect, experiment (7) (§6, pad byte). |
 | ~~How a partial knows the old state~~ | **Resolved [live]:** the controller keeps it and updates it itself; a reset wipes it (§6, partial-update model). |

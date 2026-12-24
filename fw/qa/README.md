@@ -89,7 +89,9 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
     `app_dump.c` is modelled with the real `app_dump_parse()` and `app_dump_chunk_len()`.
   * `bthome`: calls `app_build_bthome_svc_data()` and the raw encoder with extreme values
     and buffer capacities.
-  * `eink`: model to raw to frame, the job sequencer on a 9-bit bus decoder, and the policy.
+  * `eink`: model to raw to frame, the job sequencer of every panel type on a 9-bit bus decoder
+    (A1 with BUSY low at any check), and the policy. The panel type codes the driver must refuse
+    are part of the input.
   * `suota_rx_guard`: the SDK SUOTA receiver (`app_suotar.c` and `app_suotar_task.c`,
     unmodified) on a 512 KB flash model, wrapped in the decisions of `suota_guard_logic.c`
     and `flash_fw_logic.c`. It sends sequences of MEM_DEV, GPIO_MAP, PATCH_LEN, PATCH_DATA

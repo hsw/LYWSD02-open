@@ -37,7 +37,7 @@ sample. Base UUID for the Xiaomi service is `ebe0ccXX-7a0a-4b0c-8a1a-6ff2997da3a
 | `2a29` | Manufacturer | `miaomiaoce.com` |
 | `2a24` | Model | `LYWSD02` |
 | `2a25` | Serial | 9 bytes in hex; the first two are the hardware record bytes 0 and 1 |
-| `2a27` | Hardware rev | `F2_WF` (pvvx unit: `F2_LN`) |
+| `2a27` | Hardware rev | `F2_WF` (pvvx unit: `F2_LN`); the part after `_` is the display type, [`eink-controller.md`](eink-controller.md) §1 |
 | `2a26` | Firmware rev | `1.1.2_0097` |
 | `2a28` | Software rev | `0097` |
 | `2a23` | System ID | the MAC address, byte-reversed |

@@ -16,7 +16,10 @@ uv run --with bleak python -I tools/eink-test/eink_test.py <command> ... --dry-r
 ## Before you start
 
 - **Flashing.** The image is `fw/out-einktest/lywsd02-open.img` from the first command above.
-  `tools/verify.sh` doesn't build it. Flash it like any FULL image (`docs/install.md`, step 6).
+  `tools/verify.sh` builds and tests its own copy (`etest`). Flash it like any FULL image
+  (`docs/install.md`, step 6).
+- **Panel type.** Only WF, W2 and W3. On LN and A1 every write is refused with ATT `0x83`, and the
+  clock face goes on. All results so far are from a WF clock.
 - **When to write.** Wait at least 30 s after the image boots. Before about 10 s (the
   recovery window), while `HOLD` is held, and in safe mode, the job is refused with
   ATT `0x83` and no pin is touched. Waiting for the survived mark (about 25 s) also keeps

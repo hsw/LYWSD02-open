@@ -126,7 +126,7 @@ fw/
 | `user_periph_setup.c` | pads (SPI flash; FULL also the HAL's pins), `periph_init()`; its first call of a boot runs `app_diag_early()` + `boot_guard_boot()` (earliest point with a working flash driver) |
 | `user_app.c` | SDK callbacks: boot banner, advertising (BTHome service data via `app_adv_set_payload`, or the recovery Service Data; interval 5000 ms (MINIMAL 1500 ms) / 100 ms set on every start, `app_adv_compose`), connection state, CUSTS1 message routing, SUOTA status (bank forcing, firewall window), boot-guard timers (arm 1 s, survived when BLE is up and, FULL, the peripherals ran 15 s; 60 s deadline) |
 | `recovery.c` / `recovery_logic.c` | recovery window (10 s, no peripherals), CONTROL `HOLD` / `RESUME`, debounce, survive-due timing, crash counter in uninit retained RAM and safe mode (`docs/behaviour.md` "Recovery window, HOLD and safe mode"); starts the FULL peripherals |
-| `app_main.c` | FULL only, application core: peripheral init (from `recovery.c`, when the window closes), minute tick aligned to the RTC, measurement (SHTC3, GPADC VBAT), BTHome payload, non-blocking e-ink jobs (panel type 0 only), settings in RTC registers |
+| `app_main.c` | FULL only, application core: peripheral init (from `recovery.c`, when the window closes), minute tick aligned to the RTC, measurement (SHTC3, GPADC VBAT), BTHome payload, non-blocking e-ink jobs (panel types 0, 1, 2, 3 and 6; only type 0 was seen on a real clock), settings in RTC registers |
 | `app_gatt.c`, `user_custs1_def.[ch]`, `config/user_custs_config.h` | GATT database (Xiaomi `ebe0ccb0` subset in FULL + control service `6e440001`) and write handling, DUMP streaming |
 | `boot_guard.c` / `boot_guard_logic.c` | rollback to the other bank (GATT command, power-cycle gesture, watchdog loops); flash-write safety rules; self-OTA preconditions |
 | `flash_fw.c` / `flash_fw_logic.c` | flash firewall: `--wrap` wrappers of every mutating SPI-flash driver function, chip size pinned to 512 KB, reads bounded; pure policy |
@@ -216,8 +216,8 @@ default), applied immediately while advertising, else at the next adv start.
 
 | Image | text | data | bss | `.bin` | `.img` |
 |---|---|---|---|---|---|
-| FULL `lywsd02-open` | 51374 | 1180 | 7940 | 52636 | 52700 |
-| MINIMAL `lywsd02-rec` | 38542 | 1172 | 7816 | 39796 | 39860 |
+| FULL `lywsd02-open` | 53870 | 1180 | 7892 | 55132 | 55196 |
+| MINIMAL `lywsd02-rec` | 41554 | 1172 | 7984 | 42808 | 42872 |
 | FULL + `DIAG_DUMP=1` | ≈ +1.4 KB | | | | |
 
 FULL layout:
@@ -226,22 +226,23 @@ FULL layout:
 |---|---|---|
 | vectors `ER_IROM1` + patch table `ER_IROM2` | 0x07FC0000 | 0xC0 + 0x50 |
 | TRNG buffer `LR_TRNG_ZI` (must be < 64 KB) | 0x07FC0110 | 0x400 |
-| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCCD9C |
-| `.bss` + non-retained heap `ER_ZI` | 0x07FCCD9C | ends 0x07FCD3B4 |
-| free for growth | 0x07FCD3B4–0x07FD3BD4 | ~26 KB |
+| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCD75C |
+| `.bss` + non-retained heap `ER_ZI` | 0x07FCD75C | ends 0x07FCDC8C |
+| free for growth | 0x07FCDC8C–0x07FD3BD4 | ~24 KB |
 | `RET_DATA_UNINIT` (reset-cause mark + crash record; not in the zero table, below the stack and below the bootloader's RAM at 0x07FD4000, `sdk-edits/03`) | 0x07FD3BD4 | 0x14 (of 0x18) |
 | stack | 0x07FD3BEC–0x07FD41EC | 0x600 |
-| retained `RET_DATA` + `RET_HEAP` | 0x07FD41EC | 0x940 + 0xFFC |
+| retained `RET_DATA` + `RET_HEAP` | 0x07FD41EC | 0x944 + 0xFFC |
 | BLE exchange memory | up to 0x07FD8000 | — |
 
 All four RAM blocks are retained in extended sleep (`CFG_CUSTOM_SCATTER_FILE`);
 `tools/check_ram_layout.py` checks it after every link and prints what the SDK's
 automatic sizing would have retained.
 
-Our code (`size` of the objects, text): app ≈ 10.9 KB (app_main 2.1, boot_guard 2.4 +
-1.1 logic, app_logic 1.1, app_gatt 1.0, user_app 1.1, GATT table 0.6, diag 0.6), CUSTS1
-SDK sources 3.2 KB, HAL 1.3 KB, drivers 4.4 KB (eink 2.3, bm8563 1.2, shtc3 0.6) plus
-generated e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
+Our code (`size` of the objects, text): app ≈ 17.4 KB (app_main 2.5, boot_guard 3.0 + 2.4
+logic, app_logic 1.6, user_app 1.5, flash firewall 1.5, recovery 1.4, app_gatt 1.0, SUOTA
+checks 0.9, diag 0.9, GATT table 0.6), CUSTS1 SDK sources 3.2 KB, HAL 1.7 KB, drivers ≈
+6.2 KB (eink 3.9, its font and segment maps 0.5, bm8563 1.2, shtc3 0.6) plus generated
+e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
 
 ## Deviations from the stock SDK setup
 
@@ -285,8 +286,10 @@ None is stored here except the e-ink waveform tables in `third_party/xiaomi-lyws
 (data only, **not MIT**, own `LICENSE` and `WHENCE`). If that directory is absent,
 `drivers/eink/tools/extract_tables.py` generates `out/gen/eink_lut.c` from your stock image
 (`STOCK_IMG`, default `../stock/chameleon_plus_wf.img`). Glyphs, panel wiring and icon segments are
-hand-authored in `drivers/eink/eink_font.c`. `make -C fw eink-check` (needs `STOCK_IMG`) verifies both
-against the stock image; `make -C fw eink-test` runs the host render test.
+hand-authored in `drivers/eink/eink_font.c`. `make -C fw eink-check` (needs `STOCK_IMG`) verifies
+the waveforms, the font and the WF map against the stock image, `../tools/emu/test_eink_diff.py` the
+maps of every panel type. `make -C fw eink-test` runs the host tests of the display driver, without
+and with the test jobs of `EINK_TEST=1`; `../tools/verify.sh` runs them too.
 
 `tools/check_publishable.sh` checks every tracked file for vendor text, stock-derived data, binaries
 and personal data, and exits non-zero if it finds any. See `../docs/licensing.md`.
