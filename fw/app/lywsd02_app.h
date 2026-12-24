@@ -55,15 +55,16 @@
 #endif
 
 /* After an e-ink update: 1 = all e-ink pins become inputs (eink_release_pins),
- * 0 = keep the driver's output levels. */
+ * 0 = keep the driver's output levels. Panel types LN and A1 always keep them. */
 #define APP_EINK_RELEASE_PINS     1
 
 /* ---- application core (app_main.c) ------------------------------------------------- */
 
 /* FULL build only. When the recovery window closes (recovery.c, kernel timer, BLE up):
- * RTC, sensor, first measurement, display (if the panel is type WF), minute tick. */
+ * RTC, sensor, first measurement, display (if we drive its panel type), minute tick. */
 void app_main_periph_init(void);
-/* Display decision from the hardware record (APP_DISP_*), before app_main_periph_init. */
+/* Display decision from the hardware record (APP_DISP_*), before app_main_periph_init. The
+ * panel type comes from app_diag_panel_type(). */
 void app_main_set_display_policy(uint8_t disp);
 /* End of the boot-guard gesture window (survived mark): normal screen. */
 void app_main_guard_window_end(void);
@@ -96,16 +97,17 @@ int  app_main_set_units(bool fahrenheit);
 
 #if APP_EINK_TEST
 /* EINK_TEST write (make EINK_TEST=1): one raw e-ink job (format: app_logic.h,
- * app_eink_req_decode). Accepted only after app_main_periph_init() with the panel driven
- * and no e-ink job running; the first well-formed request suspends the clock face until
- * the next reset (also when it is rejected as busy). Returns APP_EINK_W_*. */
+ * app_eink_req_decode). Accepted only after app_main_periph_init() with a panel of type WF,
+ * W2 or W3 driven (the test jobs send those types' words) and no e-ink job running; the
+ * first well-formed request suspends the clock face until the next reset (also when it is
+ * rejected as busy). Returns APP_EINK_W_*. */
 enum {
     APP_EINK_W_OK = 0,
     APP_EINK_W_LEN = 1,          /* wrong length for the mode */
     APP_EINK_W_PARAM = 2,        /* mode / flags / pad invalid */
     APP_EINK_W_BUSY = 3,         /* a job (test or clock face) is running: retry later */
     APP_EINK_W_NOT_READY = 4,    /* peripherals not started (window, held, safe mode) or
-                                  * panel not driven */
+                                  * panel not driven or of a type without test jobs */
 };
 uint8_t app_main_eink_test_write(const uint8_t *buf, uint16_t len);
 /* EINK_TEST status (APP_EINK_STATUS_LEN bytes, app_eink_status_encode). */

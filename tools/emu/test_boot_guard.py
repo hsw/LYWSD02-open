@@ -63,8 +63,8 @@ from emu_core import EmuError
 from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, OUR_OFF,
                      REAL_DUMP_PATH, STOCK_OFF, build_id, stock_image, elf_payload, fcall,
                      is_minimal, new_emu, our_elf, with_header)
-from fwstatus import (APP_DISP_NONE, APP_DISP_PENDING, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE,
-                      APP_DISP_WF, decode_boot_status, decode_diag)
+from fwstatus import (APP_DISP_DRIVEN, APP_DISP_NONE, APP_DISP_PENDING, APP_DISP_SKIP_NOREC,
+                      APP_DISP_SKIP_TYPE, decode_boot_status, decode_diag)
 
 VERBOSE = "-v" in sys.argv
 
@@ -608,8 +608,12 @@ def scenario_diag():
         finish(dev)
 
     print("\n== hardware record 0x38400 -> display decision (read-only) ==")
-    cases = [("type 0 (WF), byte1 0x00", None, APP_DISP_WF),
-             ("type 1 (LN), byte1 0x10", bytes([0xF2, 0x10]) + bytes(7), APP_DISP_SKIP_TYPE),
+    def typed(t: int) -> bytes:
+        return bytes([0xF2, t << 4]) + bytes(7)
+    cases = [("type 0 (WF), byte1 0x00", None, APP_DISP_DRIVEN),
+             ("type 1 (LN), byte1 0x10", typed(1), APP_DISP_DRIVEN),
+             ("type 6 (A1), byte1 0x60", typed(6), APP_DISP_DRIVEN),
+             ("type 4, byte1 0x40", typed(4), APP_DISP_SKIP_TYPE),
              ("blank record (all FF)", b"\xff" * 9, APP_DISP_SKIP_NOREC),
              ("blank record (all 00)", b"\x00" * 9, APP_DISP_SKIP_NOREC)]
     for name, rec, want in cases:

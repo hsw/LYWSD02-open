@@ -343,7 +343,16 @@ uint8_t app_hwcfg_display(bool read_ok, const uint8_t rec[APP_HWCFG_LEN])
     }
     if (ff == APP_HWCFG_LEN || zero == APP_HWCFG_LEN)
         return APP_DISP_SKIP_NOREC;
-    return (rec[1] >> 4) == APP_PANEL_WF ? APP_DISP_WF : APP_DISP_SKIP_TYPE;
+    switch (rec[1] >> 4) {
+    case APP_PANEL_WF:
+    case APP_PANEL_LN:
+    case APP_PANEL_W2:
+    case APP_PANEL_W3:
+    case APP_PANEL_A1:
+        return APP_DISP_DRIVEN;
+    default:
+        return APP_DISP_SKIP_TYPE;
+    }
 }
 
 /* ---- memory dump ------------------------------------------------------------------------- */

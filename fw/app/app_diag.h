@@ -59,6 +59,8 @@ void app_diag_report(void);
 /* Read the 9-byte hardware-config record at flash 0x38400 (read-only) and return the
  * display decision (APP_DISP_*, app_logic.h); the bytes are kept for DIAG. */
 uint8_t app_diag_read_hwcfg(void);
+/* Panel type of the record read above (byte 1, high nibble; 15 if it was unreadable). */
+uint8_t app_diag_panel_type(void);
 void app_diag_set_display(uint8_t state);   /* APP_DISP_* (DIAG byte 21) */
 void app_diag_progress(uint8_t flag);       /* APP_PROG_* (DIAG byte 23), OR-ed in */
 uint8_t app_diag_progress_get(void);
@@ -78,8 +80,9 @@ void app_diag_mark_running(void);
 void app_diag_set_rtc_vl(uint8_t vl);      /* 0/1, APP_DIAG_RTC_NO_ANSWER */
 void app_diag_set_batt_mv(uint16_t mv);
 uint16_t app_diag_batt_mv(void);           /* last measurement, 0 = none yet */
-/* An e-ink refresh wait that could use BUSY ended: APP_EINK_WAIT_* (app_logic.h); one
- * call per wait, from kernel context. Saturating u16 counters, DIAG bytes 28..33. */
+/* An e-ink refresh wait that could use BUSY ended, or A1 gave an update up:
+ * APP_EINK_WAIT_* (app_logic.h); one call per wait, from kernel context.
+ * Saturating u16 counters, DIAG bytes 28..33. */
 void app_diag_eink_wait_end(uint8_t how);
 
 void app_diag_get(uint8_t out[APP_DIAG_LEN]);   /* DIAG format 4, app_logic.h */

@@ -102,6 +102,7 @@ class Run:
         self.now = 0                               # ms since reset
         self.timers: dict[int, tuple[int, int, int]] = {}   # handle -> (due, seq, cb)
         self.next_h = 1
+        self.no_timer = lambda cb: False           # true: app_easy_timer has no free slot
         self.seq = 0
         self.adv_starts: list[tuple[int, int, bytes]] = []  # (t, interval, data)
         self.adv_updates: list[tuple[int, bytes]] = []
@@ -111,6 +112,8 @@ class Run:
         self.crashed = False
 
         def timer(em):
+            if self.no_timer(em.arg(1)):
+                return 0                           # EASY_TIMER_INVALID_TIMER
             h = self.next_h
             self.next_h += 1
             self.seq += 1
@@ -270,8 +273,9 @@ def rc_ad(adv: bytes) -> tuple[int, int] | None:
 class Unit:
     """Device with retained-RAM carry-over between boots."""
 
-    def __init__(self, name: str):
-        self.dev = Device(name, build_flash())
+    def __init__(self, name: str, **flash):
+        """flash: build_flash() options, e.g. hwcfg= the 9-byte hardware record."""
+        self.dev = Device(name, build_flash(**flash))
         self.dev.boots = []
         self.uninit: bytes | None = None
         self.runs: list[Run] = []

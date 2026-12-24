@@ -51,8 +51,8 @@ MEAS_TIMER_MS = 20
 
 
 class Bench:
-    def __init__(self, name: str, sensor: bool = True):
-        self.u = Unit(f"meas-{name}")
+    def __init__(self, name: str, sensor: bool = True, **flash):
+        self.u = Unit(name, **flash)
         r = self.r = self.u.boot()
         e = self.e = r.e
         elf = e.elf
@@ -128,7 +128,7 @@ def centi(v: float) -> int:
 
 def scenario_overlap():
     print("\n== overlap: the result is read in the display job's step 1 ==")
-    b = Bench("overlap")
+    b = Bench("meas-overlap")
     r, e = b.r, b.e
     r.run_until(RUN_MS)
     log = b.log
@@ -189,7 +189,7 @@ def scenario_overlap():
 
 def scenario_timer():
     print("\n== timer: display not driven, a 20 ms timer ends the measurement ==")
-    b = Bench("timer")
+    b = Bench("meas-timer")
     r, e = b.r, b.e
     # run to the end of the recovery window (periph init), then stop driving the panel
     while e.u8(e.elf.addr("periph_ready")) == 0 and r.timers:
@@ -223,7 +223,7 @@ def scenario_timer():
 
 def scenario_absent():
     print("\n== absent: no SHTC3 on the bus ==")
-    b = Bench("absent", sensor=False)
+    b = Bench("meas-absent", sensor=False)
     r, e = b.r, b.e
     r.run_until(2 * 60_000 + 15_000)
     steps = [x for x in b.log if x[0] == "step"]

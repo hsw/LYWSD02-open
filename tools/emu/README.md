@@ -26,6 +26,7 @@ uv run --script tools/emu/test_recovery.py       # recovery window, HOLD, surviv
 
 uv run --script tools/emu/test_eink_diff.py      # e-ink bus: stock vs our driver, every panel type  (-v: full decoded traces, --types 0,2: only these)
 uv run --script tools/emu/test_eink_busy.py      # refresh waits end on BUSY (wake-up controller model), fallback, DIAG counters
+uv run --script tools/emu/test_eink_panels.py    # boot, updates, sleep and lost jobs on a clock of each panel type (~90 s)
 uv run --script tools/emu/test_meas.py           # SHTC3 read in the e-ink job's step 1 (no busy wait), timer path
 LYWSD02_ELF=fw/out-einktest/lywsd02-open.elf uv run --script tools/emu/test_eink_job.py   # EINK_TEST jobs (make EINK_TEST=1)
 uv run --script tools/emu/test_rom.py            # native mask ROM: load, guard, kernel timer on the real path
@@ -92,6 +93,7 @@ The tests exit with status 0 only if every check passes.
 | `test_bootloader.py` | the clock's own bootloader against `bootloader_model.py`, then our image from its reset vector: power-on, watchdog resets, rollback |
 | `test_suota_fw.py` | the real SDK SUOTA receiver against the flash firewall and the SUOTA layer; DUMP handlers |
 | `test_eink_diff.py` | differential e-ink bus test, one comparison per panel type stock drives, and a render sweep |
+| `test_eink_panels.py` | the whole FULL firmware on a clock of each panel type (hardware record, first refresh, wake-ups, minute updates, lost jobs, BUSY of A1) |
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | ROM mode: dump checks, trampolines, patch unit, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
 | `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins) |
@@ -238,7 +240,7 @@ guard disarmed; CRC-broken other bank + gesture; exhausted arrays (all used, las
 failed, 118 used + 4 cycles, non-prefix garbage); DIAG format 4 with both JEDEC IDs
 (firewall counters, build flags, early-guard progress bit, driver `chip_size` stays
 0x80000 even on the 256 KB `EF3012` part); hardware record 0x38400 → display decision
-(type 0 → WF driven, type 1 → skipped, blank FF/00 → skipped, never a write); deep
+(types 0, 1, 6 → driven, type 4 → skipped, blank FF/00 → skipped, never a write); deep
 power-down vs the next boot after `REBOOT`. BOOT_STATUS assertions decode format 2
 (bank offsets, reason, flags).
 
@@ -442,6 +444,42 @@ time. Our delays are the requested `hal_delay_us` values. "About as long" means 
 on, and at most 20 % shorter and 30 % longer below that; it covers the pause before every word, reset
 and timer wait, and the shortest and the longest of the words (CS low) and of the SCL phases in them.
 Instruction time between delays is not counted.
+
+## test_eink_panels.py
+
+`test_eink_diff.py` compares the driver with stock; this suite checks what the application
+does with the driver on each panel type (0 WF, 1 LN, 2 W2, 3 W3, 6 A1). It uses
+`test_meas.py`'s boot harness (kernel-timer model, real `app_main_periph_init`, SHTC3 with
+new values every minute), a hardware record that names the type, and P0_7 (BUSY) high unless
+a scenario pulls it low. Before every timer callback the chip "wakes up": the GPIO model goes
+back to its reset state and the real `set_pad_functions()` runs. The pad latch hides this from
+the panel, so it is not in the trace, but every panel pin must come back with the mode and
+level it had.
+
+Each update is compared (words, resets, timer waits) with the driver alone in a second emulator,
+for the same frame and kind of refresh, and the panel's pins must be outputs in every word and
+reset. A chip reset at any time, start-up included, ends the scenario as failed. The frames
+themselves must show `--:--` and the values just measured, drawn with the panel type's segment map.
+Expected per type:
+
+| | WF, W2, W3 | LN, A1 |
+|---|---|---|
+| first update, boot-guard hint on | partial | full |
+| end of the guard window | full | full |
+| minute updates | partial, reset first | partial, RST never moves |
+| pins between updates | inputs | driven |
+| update after a dropped partial (no free timer) | partial | full with a reset |
+| update after a dropped full | full | full with a reset |
+
+Further scenarios: a boot without the hint; BUSY low on LN, W2 and W3 (no effect); requests during a
+job (one update follows, a full one if the window ended meanwhile); a job dropped for lack of a
+timer while a full refresh is requested, then the two updates after it as well (the full refresh
+stays due, and one serves all as soon as there is a timer); A1 with BUSY late (same words) and stuck
+low (the job ends after 60 retries of 50 ms, DIAG counts it, the measurement is published, no retry
+loop, a full refresh once BUSY is back); types 4 and 15 and a blank record (no pin touched,
+measurements go on). On a `make EINK_TEST=1` image: test jobs are refused with `0x83` on LN and A1
+(`--einktest` runs only this part; `verify.sh` does so). A MINIMAL image passes with 0 checks. No
+stock image is needed.
 
 ## test_eink_job.py
 

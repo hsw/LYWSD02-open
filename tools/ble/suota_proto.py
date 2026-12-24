@@ -988,8 +988,8 @@ RECOVERY_FLAG_NAMES = {
 }
 FFW_OPS = {0: "none", 1: "erase", 2: "program", 3: "chip erase", 4: "register write",
            5: "write enable", 6: "read beyond 0x80000"}
-DISPLAY_STATES = {0: "pending", 1: "WF driven", 2: "skipped: panel type",
-                  3: "skipped: no hw record", 4: "none (MINIMAL)"}
+DISPLAY_STATES = {0: "pending", 1: "driven", 2: "skipped: panel type",   # 1, 2, 4: + (type)
+                  3: "skipped: no hw record", 4: "none (MINIMAL), panel type"}
 
 
 class DiagError(ValueError):
@@ -1020,7 +1020,7 @@ class Diag:
     crash_at_boot: Optional[int] = None
     # format 4: e-ink refresh waits that could use BUSY, by how they ended
     eink_busy_end: Optional[int] = None    # the BUSY wake
-    eink_cap_end: Optional[int] = None     # armed, but the ceiling timer came first
+    eink_cap_end: Optional[int] = None     # armed, but the ceiling timer came first; A1: given up
     eink_not_armed: Optional[int] = None   # BUSY already high at DRF: fixed wait
 
     @property
@@ -1037,15 +1037,18 @@ class Diag:
                 f"battery {self.batt_mv} mV, RTC VL {self.rtc_vl}")
         if self.fmt >= 2:
             last = "none" if self.ffw_last_addr is None else f"0x{self.ffw_last_addr:05x}"
+            panel = f" ({self.hw1 >> 4})" if self.display in (1, 2, 4) else ""
             text += (f"\nflash firewall: {self.ffw_refused} refused, last {last} "
                      f"({FFW_OPS.get(self.ffw_last_op, self.ffw_last_op)}); display: "
-                     f"{DISPLAY_STATES.get(self.display, self.display)}; build 0x{self.build:02x}, "
+                     f"{DISPLAY_STATES.get(self.display, self.display)}{panel}; build 0x{self.build:02x}, "
                      f"progress 0x{self.progress:02x}")
         if self.fmt >= 3:
             names = [n for b, n in RECOVERY_FLAG_NAMES.items() if self.rc_flags & b]
             text += (f"\nrecovery mode: {self.mode_name}; crash counter {self.crash_count} "
                      f"(at boot {self.crash_at_boot}); flags: {', '.join(names) or 'none'}")
-        if self.fmt >= 4:
+        if self.fmt >= 4 and self.hw1 >> 4 == 6:       # A1 uses only this counter
+            text += f"\ne-ink updates given up because BUSY stayed low: {self.eink_cap_end}"
+        elif self.fmt >= 4:
             text += (f"\ne-ink refresh waits: {self.eink_busy_end} ended by BUSY, "
                      f"{self.eink_cap_end} by the timer (BUSY late or stuck low), "
                      f"{self.eink_not_armed} not armed (BUSY high at DRF)")
