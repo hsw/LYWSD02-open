@@ -7,8 +7,3 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-  # The QA image. fw/qa/Dockerfile pins package versions too: a new base image may need them bumped.
-  - package-ecosystem: docker
-    directory: /fw/qa
-    schedule:
-      interval: weekly

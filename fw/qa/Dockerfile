@@ -7,8 +7,9 @@
 # cppcheck, gcc 14 (host, coverage), lcov, valgrind, CBMC, AFL++, flawfinder.
 # gcc -fanalyzer for the arm-none-eabi target runs in the firmware build image
 # (lywsd02-build, arm-none-eabi-gcc 12), see README.md.
-# Package versions are pinned; bump them together with the base image digest.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# The base image follows the tag; package versions are pinned (except libc6-dev). Bump one
+# when Debian trixie replaces it, or the build fails.
+FROM debian:trixie-slim
 
 ARG LLVM_VER=1:19.1.7-3+b1
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -13,7 +13,7 @@ and `fw/hal`, and the SDK, are analysed as they are; the harnesses never modify 
 | macOS (Homebrew) | semgrep (`--metrics=off`) | 1.189 | `semgrep` |
 | macOS (Homebrew) | flawfinder | 2.0.20 | `flawfinder` |
 | macOS (uv) | hypothesis + pytest | latest | `pyfuzz` |
-| `lywsd02-qa` image (this Dockerfile, Debian trixie, pinned) | clang-tidy, newlib headers | 19.1.7 | `tidy` |
+| `lywsd02-qa` image (this Dockerfile, Debian trixie, pinned package versions) | clang-tidy, newlib headers | 19.1.7 | `tidy` |
 | `lywsd02-qa` | CBMC | 6.6.0 | `cbmc` |
 | `lywsd02-qa` | AFL++ | 4.21c | `afl` |
 | `lywsd02-qa` | valgrind memcheck | 3.24 | `valgrind` |
