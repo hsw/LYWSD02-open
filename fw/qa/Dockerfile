@@ -8,7 +8,7 @@
 # gcc -fanalyzer for the arm-none-eabi target runs in the firmware build image
 # (lywsd02-build, arm-none-eabi-gcc 12), see README.md.
 # Package versions are pinned; bump them together with the base image digest.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ARG LLVM_VER=1:19.1.7-3+b1
 RUN apt-get update && apt-get install -y --no-install-recommends \
