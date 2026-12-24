@@ -26,8 +26,8 @@ Information, `2a27`) names the display type: this firmware drives **`F2_WF`** on
 display (`F2_LN`, for example) the clock would work over Bluetooth, but the screen would keep its last
 picture.
 
-**The easy way to check:** open the page in [`tools/web`](tools/web/README.md) in Chrome or Edge and
-connect to the clock. It names the chip and the display and says whether the firmware fits. It changes
+**The easy way to check:** open the **[LYWSD02 page](https://hsw.github.io/LYWSD02-open/)** in Chrome or
+Edge and connect to the clock. It names the chip and the display and says whether the firmware fits. It changes
 nothing on the clock.
 
 ## What works

@@ -25,7 +25,7 @@ firmware too; the firmware section stays hidden there.
 ## Use
 
 Web Bluetooth needs Chrome or Edge (macOS, Windows, Linux, Android; not Safari or
-Firefox) and a secure context. Serve the folder on localhost:
+Firefox) and a secure context. Open <https://hsw.github.io/LYWSD02-open/>, or serve the folder on localhost:
 
 ```sh
 python3 -m http.server 8765 --bind 127.0.0.1 -d tools/web
