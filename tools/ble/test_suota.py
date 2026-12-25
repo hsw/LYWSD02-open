@@ -1814,8 +1814,9 @@ def test_upload_result_stands_although_the_last_steps_hang(fake_cli, tmp_path, e
     assert ("upload failed" in captured.err) if rc else ("SUCCESS" in captured.out)
 
 
-@pytest.mark.parametrize("tool,argv", [(U, ["status", "--address", "X"]), (R, [])],
-                         ids=["suota_upload", "recover"])
+@pytest.mark.parametrize("tool,argv", [(U, ["status", "--address", "X"]), (R, []),
+                                       (D, ["--address", "X", "--region", "otp"])],
+                         ids=["suota_upload", "recover", "dump"])
 def test_program_ends_although_a_task_does_not(monkeypatch, ends_in_time, tool, argv):
     tasks = []
 
@@ -1883,7 +1884,8 @@ def test_give_up_after(ends_in_time):
     (U.parse_args, ["rollback", "--address", "X"], "--connect-timeout"),
     (R.build_parser().parse_args, [], "--verify-timeout"),
     (R.build_parser().parse_args, [], "--connect-timeout"),
-    (R.build_parser().parse_args, [], "--timeout")])
+    (R.build_parser().parse_args, [], "--timeout"),
+    (D.build_parser().parse_args, ["--address", "X", "--region", "flash"], "--connect-timeout")])
 def test_a_time_limit_must_be_a_time(capsys, parse, argv, option, value):
     with pytest.raises(SystemExit) as e:
         parse([*argv, f"{option}={value}"])
