@@ -12,9 +12,9 @@ wake-up controller and of the panel's BUSY line (devices.PanelBusy):
   * hal_da14585_wake_arm / hal_da14585_wake_disarm run for real; the model notes the pin,
     the polarity and the interrupt callback (eink_busy_isr); the controller disables
     itself after one event, as WKUP_QUADEC_Handler does;
-  * BUSY follows a per-test waveform relative to DRF (the first arm of a refresh wait):
-    low, then high after `rise` ms (None = stuck low), optionally a short high glitch
-    first; or stuck high (no BUSY line); between refreshes it reads low;
+  * BUSY follows a per-test waveform from the job step that sends DRF: low, then high after
+    `rise` ms, optionally a short high glitch first; between refreshes it reads high. Or it
+    is stuck low or high (no BUSY line);
   * an event while armed with the matching polarity calls the real eink_busy_isr(). The
     SDK message path runs for real: app_easy_wakeup_set() / app_easy_wakeup() are not
     stubbed; only the kernel's ke_msg_send_basic() (ROM) is, and it records the message.
@@ -162,9 +162,9 @@ def main():
         return 0
     measured = {"partial": 1_200, "full1": 2_450, "full2": 1_500}
     scenario("early", Wave(dict(measured)), measured, True, "busy_end")
-    scenario("stuck", Wave({"partial": None, "full1": None, "full2": None}),
+    scenario("stuck", Wave(stuck="low"),
              {"partial": PARTIAL_CAP, "full1": FULL_CAP, "full2": FULL_CAP}, True, "cap_end")
-    scenario("high", Wave({"partial": None, "full1": None, "full2": None}, stuck_high=True),
+    scenario("high", Wave(stuck="high"),
              {"partial": PARTIAL_CAP, "full1": FULL_CAP, "full2": FULL_CAP}, False, "not_armed")
     scenario("glitch", Wave(dict(measured), glitch=300), measured, True, "busy_end",
              glitch=True)

@@ -55,12 +55,12 @@ Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_eink_pan
 """
 from __future__ import annotations
 
-import datetime as dt
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
+from devices import Wave
 from emu_core import ChipReset, dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
 from fwstatus import APP_DISP_DRIVEN, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE
@@ -88,17 +88,16 @@ def record(ptype: int) -> bytes:
 
 
 class Clock(Bench):
-    def __init__(self, name: str, ptype: int, busy_high: bool = True, **flash):
+    def __init__(self, name: str, ptype: int, busy: str = "high", **flash):
         self.ptype = ptype
         self.pins = PANELS[ptype].pins if ptype in PANELS else PANELS[0].pins
-        super().__init__(name, **{"hwcfg": record(ptype), "wave": None, **flash})
+        super().__init__(name, **{"hwcfg": record(ptype), "wave": Wave(stuck=busy), **flash})
         e, elf = self.e, self.e.elf
         e.devices.rtc.held = bytes(7)        # "--:--"; units and clock writes work
-        self.busy(busy_high)
+        self.panel = self.r.panel            # the BUSY line
         self.updates: list[dict] = []        # t, start (event index), state of the pins
         self.wake_errors: list[str] = []
         self.wakes = 0
-        self.arms = 0
         self.fail_eink_timer = -1            # fail the n-th e-ink timer from now (0 = next)
         self.at = 0                          # time of the last step marker
         eink_cb = elf.addr("eink_timer_cb") & ~1
@@ -123,19 +122,10 @@ class Clock(Bench):
             return self.fail_eink_timer < 0
         self.r.no_timer = no_timer
 
-        def arm(_em):
-            self.arms += 1
-            return 1
-        e.stub(elf.addr("hal_da14585_wake_arm"), "wake_arm", arm)
-        e.stub(elf.addr("hal_da14585_wake_disarm"), "wake_disarm", lambda em: None)
         e.probe(elf.addr("eink_init"), init_probe)
         e.probe(elf.addr("eink_job_step"), step_marker)
 
     # ---- pins ---------------------------------------------------------------------------
-    def busy(self, high: bool):
-        g = self.e.gpio.inputs
-        g[0] = g[0] | 0x80 if high else g[0] & ~0x80
-
     def pads(self) -> dict[str, tuple[bool, int]]:
         """name -> (output, level if output) of the panel pins."""
         g = self.e.gpio
@@ -336,7 +326,8 @@ def scenario_run(ptype: int):
           dg["display"] == APP_DISP_DRIVEN and dg["panel_type"] == ptype, dg["display_name"])
     waits = dg["busy_end"], dg["cap_end"], dg["not_armed"]
     check(f"{name}: DIAG counts refresh waits on WF only (BUSY high: none armed)",
-          waits == ((0, 0, 6) if ptype == 0 else (0, 0, 0)) and not b.arms, f"{waits}, {b.arms}")
+          waits == ((0, 0, 6) if ptype == 0 else (0, 0, 0)) and not b.panel.arm_calls,
+          f"{waits}, {b.panel.arm_calls}")
     check(f"{name}: idle at the end", b.idle())
     b.done()
 
@@ -353,14 +344,14 @@ def scenario_plain(ptype: int):
 def scenario_busylow(ptype: int):
     print(f"\n== type {label(ptype)}: BUSY low has no effect ==")
     name = f"busylow {label(ptype)}"
-    b = Clock(f"busylow-{ptype}", ptype, busy_high=False)
+    b = Clock(f"busylow-{ptype}", ptype, busy="low")
     b.run(FIRST_MINUTE + 10_000)
     compare(b, name, [(PERIPH_T, FULL if ptype in KEEPS else PARTIAL), (WINDOW_END, FULL),
                       (FIRST_MINUTE, PARTIAL)])
     dg = b.r.diag()
     check(f"{name}: no wake-up source armed, DIAG counters 0",
-          not b.arms and dg["busy_end"] == dg["cap_end"] == dg["not_armed"] == 0,
-          f"{b.arms} {dg['busy_end']} {dg['cap_end']} {dg['not_armed']}")
+          not b.panel.arm_calls and dg["busy_end"] == dg["cap_end"] == dg["not_armed"] == 0,
+          f"{b.panel.arm_calls} {dg['busy_end']} {dg['cap_end']} {dg['not_armed']}")
     b.done()
 
 
@@ -459,9 +450,9 @@ def scenario_a1busy():
     b = Clock("a1busy", 6)
     # low from the refresh of the first minute's image until 480 ms after its nominal end
     b.run(FIRST_MINUTE + 100)
-    b.busy(False)
+    b.panel.set_busy(False)
     b.run(FIRST_MINUTE + 100 + 1_500 + 480)
-    b.busy(True)
+    b.panel.set_busy(True)
     b.run(FIRST_MINUTE + 10_000)
     late = b.flow(2)
     sent = b.steps(2)[1][2]
@@ -481,7 +472,7 @@ def scenario_a1busy():
     # the line stays low from here on
     t = FIRST_MINUTE + MINUTE
     b.run(t - 10)
-    b.busy(False)
+    b.panel.set_busy(False)
     b.run(t + 1_000)
     b.r.call("app_main_set_units", 1)        # a request while the job waits
     b.run(t + 30_000)
@@ -502,7 +493,7 @@ def scenario_a1busy():
     check("a1busy: pins still driven, RST and CS high", pads["RST"] == (True, 1)
           and pads["CS"] == (True, 1), str(pads))
 
-    b.busy(True)
+    b.panel.set_busy(True)
     b.run(t + 2 * MINUTE + 10_000)
     kinds = b.kinds()[5:]
     check("a1busy: BUSY back: the next minute is a full with a reset, then a partial",

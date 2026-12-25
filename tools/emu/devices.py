@@ -83,16 +83,17 @@ class Devices:
 # ------------------------------------------------------------------------------------
 
 BUSY_PORT, BUSY_PIN = 0, 7
+LN, A1 = 1, 6                                   # panel types
 
 
 @dataclass
 class Wave:
-    """BUSY of a WF panel after a refresh starts: low, then high after `rise` ms (None: never).
-    The default is what was measured on the clock."""
-    rise: dict[str, int | None] = field(          # "partial" / "full1" / "full2" -> ms
+    """What BUSY does: low from the start of a refresh, high `rise` ms later. The default is what
+    was measured on a WF clock. PanelBusy looks at it at each refresh, so a test may change it."""
+    rise: dict[str, int] = field(             # partial, first and second pass of a full -> ms
         default_factory=lambda: {"partial": 1_200, "full1": 2_450, "full2": 1_500})
-    glitch: int | None = None                 # high pulse (50 ms) this long after the start
-    stuck_high: bool = False
+    glitch: int | None = None                 # high for 50 ms, this long after the start
+    stuck: str | None = None                  # "low" or "high": the line does not move
     race: bool = False                        # the timer's callback runs before the message
 
 
@@ -100,14 +101,19 @@ class PanelBusy:
     """BUSY and the wake-up controller for a test_recovery.Run `r`, which asks for next_event()
     and calls fire() and deliver().
 
+    The line is high except while a refresh runs: from the job step that starts it until the
+    waveform is over, a power-off or a reset of the panel. W2 and W3 have WF's steps and, not
+    measured, WF's times. LN and A1 have other steps and the firmware does not look during
+    their fixed waits: there the line is high until a test moves it (set_busy()).
+
     hal_da14585_wake_arm() / _disarm() run for real; the model notes the pin, the polarity and
     the callback. The controller disables itself after one event, as the handler of the SDK
-    does. The first arm of a refresh wait is its start. The kernel's ke_msg_send_basic() is
-    replaced: deliver() gives the messages to TASK_APP as the kernel would."""
+    does. The kernel's ke_msg_send_basic() is replaced: deliver() gives the messages to
+    TASK_APP as the kernel would."""
 
-    def __init__(self, r, wave: Wave, idle_high: bool = False):
+    def __init__(self, r, wave: Wave, ptype: int):
         self.r, self.wave = r, wave
-        self.idle_high = idle_high or wave.stuck_high
+        self.moves = ptype not in (LN, A1)
         self.armed = False
         self.arm_calls = self.disarm_calls = self.rearms = 0
         self.pol_high = True
@@ -116,7 +122,8 @@ class PanelBusy:
         self.posted = 0                       # messages sent (ke_msg_send_basic), delivered
         self.to_app = 0                       # ... of them addressed to TASK_APP
         self.handled = 0                      # runs of eink_busy_msg()
-        self.waiting = False                  # a refresh wait runs
+        self.refreshing = False
+        self.first_arm = False                # the next arm is the first one of this refresh
         self.events: list[tuple[int, str]] = []         # pending (t, what)
         self.steps: list[tuple[int, int, int]] = []     # (t, step, full)
         e = r.e
@@ -130,7 +137,7 @@ class PanelBusy:
         self.job = elf.addr("eink_job") if elf.has("eink_job") else elf.addr("tjob")
         self.off_step, self.off_full = job["step"][0], job["full"][0]
         self.entry = elf.addr("app_entry_point_handler")
-        self.set_busy(self.idle_high)
+        self.set_busy(wave.stuck != "low")
 
         def post(em):                         # ke_msg_send_basic(id, dest, src)
             self.queue.append(tuple(em.arg(i) & 0xFFFF for i in range(3)))
@@ -149,48 +156,44 @@ class PanelBusy:
         p = em.arg(0)
         assert (p & 0xFF, (p >> 8) & 0xFF) == (BUSY_PORT, BUSY_PIN), hex(p)
         self.arm_calls += 1
+        self.rearms += not self.first_arm
+        self.first_arm = False
         self.pol_high = bool(em.arg(1) & 0xFF)
         self.cb = em.arg(2)
         self.armed = True
-        if self.waiting:
-            self.rearms += 1
-            return
-        self.waiting = True                   # first arm of this wait = the refresh starts
-        rise = self.wave.rise[self._wait_kind()]
-        if self.wave.glitch is not None:
-            self.events.append((self.r.now + self.wave.glitch, "glitch"))
-        if rise is not None:
-            self.events.append((self.r.now + rise, "rise"))
 
     def _disarm(self, _em):
         self.disarm_calls += 1
         self.armed = False
-        self._end_wait()
 
     def _step(self, em):
         j = em.arg(0)
-        if j == self.job:
-            step = em.u8(j + self.off_step)
-            self.steps.append((self.r.now, step, em.u8(j + self.off_full)))
-            if step in (2, 5):                # power-off step: the refresh wait is over
-                self._end_wait()
+        if j != self.job:
+            return
+        step, full = em.u8(j + self.off_step), em.u8(j + self.off_full)
+        self.steps.append((self.r.now, step, full))
+        if not self.moves:
+            return
+        if step in (1, 4):                    # sends the image and starts the refresh
+            self._start("partial" if not full else "full1" if step == 1 else "full2")
+        elif self.refreshing:                 # power-off, or the reset of the next job
+            self.refreshing, self.events = False, []
+            if self.wave.stuck is None:
+                self.set_busy(True)
 
-    def _wait_kind(self) -> str:
-        e = self.r.e
-        full, step = e.u8(self.job + self.off_full), e.u8(self.job + self.off_step)
-        return "partial" if not full else ("full1" if step == 2 else "full2")
-
-    def _end_wait(self):
-        if self.waiting:
-            self.waiting = False
-            self.events = []
-            self.set_busy(self.idle_high)
+    def _start(self, kind: str):
+        self.refreshing = self.first_arm = True
+        self.events = []
+        if self.wave.stuck is None:
+            self.set_busy(False)
+            self.events.append((self.r.now + self.wave.rise[kind], "rise"))
+            if self.wave.glitch is not None:
+                self.events.append((self.r.now + self.wave.glitch, "glitch"))
 
     # ---- the line --------------------------------------------------------------------------
     def set_busy(self, high: bool):
-        g = self.r.e.gpio
-        g.inputs[BUSY_PORT] = (g.inputs[BUSY_PORT] | (1 << BUSY_PIN)) if high \
-            else (g.inputs[BUSY_PORT] & ~(1 << BUSY_PIN))
+        g, bit = self.r.e.gpio, 1 << BUSY_PIN
+        g.inputs[BUSY_PORT] = g.inputs[BUSY_PORT] | bit if high else g.inputs[BUSY_PORT] & ~bit
 
     def next_event(self) -> int | None:
         """When the line changes next, ms."""
@@ -212,10 +215,9 @@ class PanelBusy:
         if what == "glitch":
             self.set_busy(False)              # the pulse is over before the kernel runs
         if self.wave.race:                    # the timer of the longest wait is already queued
-            for h, (d, _, cb) in sorted(r.timers.items(), key=lambda x: x[1][:2]):
+            for h, (d, _, _) in sorted(r.timers.items(), key=lambda x: x[1][:2]):
                 if d <= r.now:
-                    r.timers.pop(h)
-                    e.call(cb)
+                    r.expire(h)
         self.deliver()
 
     def deliver(self):

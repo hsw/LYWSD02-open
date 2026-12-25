@@ -36,6 +36,7 @@ Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_recovery
 """
 from __future__ import annotations
 
+import functools
 import os
 import random
 import sys
@@ -85,6 +86,13 @@ def check(name: str, cond: bool, detail: str = ""):
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f" -- {detail}" if detail else ""))
 
 
+@functools.cache
+def command_idx() -> int:
+    """The attribute that takes the CONTROL commands."""
+    _, enums = dwarf_lookup(our_elf().path, ("app_gatt.c",), enumerators=("CTRL_IDX_CMD_VAL",))
+    return enums["CTRL_IDX_CMD_VAL"]
+
+
 MSG_BYTES = 128                       # the longest kernel message of the application
 
 
@@ -92,7 +100,7 @@ class Run:
     """One emulated boot with the kernel-timer / advertising model."""
 
     def __init__(self, dev: Device, reset_kind: str, uninit: bytes | None,
-                 fault: str = "", wave: Wave | None = Wave()):
+                 fault: str, wave: Wave | None):
         self.dev = dev
         f = dev.flash
         if reset_kind == "power":
@@ -216,8 +224,7 @@ class Run:
 
         self.panel = None
         if wave is not None and elf.has("hal_da14585_wake_arm"):
-            a1 = f.data[HWCFG + 1] >> 4 == 6      # panel type A1: BUSY high = ready
-            self.panel = PanelBusy(self, wave, idle_high=a1)
+            self.panel = PanelBusy(self, wave, f.data[HWCFG + 1] >> 4)
 
         with e.reset_expected():          # a rollback
             fcall(e, "periph_init")       # app_diag_early + boot_guard_boot
@@ -262,29 +269,35 @@ class Run:
         self._settle_adv()
         return r
 
+    def expire(self, h: int):
+        """The kernel runs the callback of a timer that is due."""
+        cb = self.timers.pop(h)[2]
+        self.cbs.pop(h, None)
+        self.e.call(cb)
+
     def run_until(self, t_ms: int):
         e = self.e
         while not self.crashed and not e.resets:
-            due = [(d, s, h) for h, (d, s, _) in self.timers.items() if d <= t_ms]
+            t, _, h = min(((d, s, h) for h, (d, s, _) in self.timers.items()),
+                          default=(None, 0, 0))
             busy = self.panel and self.panel.next_event()
-            if busy is not None and busy <= (min(due)[0] if due else t_ms):
-                self.panel.fire()
-                self._scan()
-                self._settle_adv()
-                continue
-            if self.refused and (not due or min(due)[0] > self.now):
+            # a change of BUSY comes before a timer that is due at the same moment
+            line = busy is not None and (t is None or busy <= t)
+            if line:
+                t = busy
+            if self.refused and (t is None or t > self.now):
                 self.refused = False    # after everything else that is due at the same time
                 self.call("user_app_adv_undirect_complete", self.refuse)
                 continue
-            if not due:
+            if t is None or t > t_ms:
                 break
-            d, _, h = min(due)
-            cb = self.timers.pop(h)[2]
-            self.cbs.pop(h, None)
-            self.now = d
-            e.call(cb)
-            if self.panel:
-                self.panel.deliver()
+            if line:
+                self.panel.fire()
+            else:
+                self.now = t
+                self.expire(h)
+                if self.panel:
+                    self.panel.deliver()
             self._scan()
             self._settle_adv()
         if not e.resets:
@@ -305,7 +318,7 @@ class Run:
         self.call("user_app_adv_start")
 
     def command(self, cmd: bytes) -> int:
-        r = gatt_write(self.e, IDX_CMD, cmd)
+        r = gatt_write(self.e, command_idx(), cmd)
         self._scan()
         self._settle_adv()
         return r
@@ -345,11 +358,11 @@ class Unit:
     """Device with retained-RAM carry-over between boots, all chips and the panel working.
     fault: "absent" no RTC chip and no sensor answers, "dead_bus" the I2C controller does not
     either: the methods of devices.Devices, called at each reset. wave: the BUSY line of the
-    panel; None: the test drives it."""
+    panel, by default a new Wave() with the measured times; None: the test drives the line."""
 
-    def __init__(self, name: str, fault: str = "", wave: Wave | None = Wave(), **flash):
+    def __init__(self, name: str, fault: str = "", wave: Wave | str | None = "measured", **flash):
         """flash: build_flash() options, e.g. hwcfg= the 9-byte hardware record."""
-        self.fault, self.wave = fault, wave
+        self.fault, self.wave = fault, Wave() if wave == "measured" else wave
         self.dev = Device(name, build_flash(**flash))
         self.dev.boots = []
         self.uninit: bytes | None = None
@@ -364,9 +377,6 @@ class Unit:
         """The boot ends (crash, watchdog or SW reset): RAM retained for the next one."""
         if r.e is not None:
             self.uninit = r.uninit()
-
-
-IDX_CMD = 0
 
 
 def finish(u: Unit):
@@ -1132,10 +1142,7 @@ def scenario_fault_command():
 
 
 def main():
-    global IDX_CMD
     print(f"build under test: {build_id()}")
-    _, enums = dwarf_lookup(our_elf().path, ("app_gatt.c",), enumerators=("CTRL_IDX_CMD_VAL",))
-    IDX_CMD = enums["CTRL_IDX_CMD_VAL"]
     scenario_layout()
     scenario_startup()
     scenario_fault_command()

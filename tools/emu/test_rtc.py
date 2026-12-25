@@ -113,12 +113,9 @@ class Bench:
 
     def __init__(self, name: str, rec: bytes, start: dt.datetime = START, vl: bool = False,
                  ptype: int = PTYPE):
-        self.u = Unit(f"rtc-{name}", wave=None,
-                      hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
+        self.u = Unit(f"rtc-{name}", hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
         r = self.r = self.u.boot()
         e = self.e = r.e
-        if ptype == A1:
-            self.busy(True)
         rtc = self.rtc = e.devices.rtc
         rtc.base = start
         rtc.regs[SET_REG:SET_LAST + 1] = rec
@@ -323,11 +320,6 @@ class Bench:
 
     def disconnect(self):
         self._gapc("GAPC_DISCONNECT_IND", IDX["APP_CONNECTED"], self.e.alloc(8))
-
-    def busy(self, high: bool):
-        """The panel's BUSY line; only A1 needs it high = idle."""
-        g = self.e.gpio.inputs
-        g[0] = g[0] | 0x80 if high else g[0] & ~0x80
 
     def on_panel(self) -> bool:
         """The frame of the last display job is on the panel, as far as the driver knows."""
@@ -910,7 +902,7 @@ def scenario_dropped():
         b.connect()
         b.heal()
         if ptype == A1:
-            b.busy(False)
+            r.panel.set_busy(False)
         else:
             r.no_timer = lambda cb, eink_cb=eink_cb: cb & ~1 == eink_cb
         n, t = len(b.updates), r.now
@@ -920,7 +912,8 @@ def scenario_dropped():
               b.updates[n:] == [t + CONN_TICK_MS] and not b.updating() and not b.on_panel()
               and b.shown() == want and b.tick_aligned(),
               f"{b.updates[n:]}, {b.shown()}, want {want}, on the panel: {b.on_panel()}")
-        b.busy(ptype == A1)
+        if ptype == A1:
+            r.panel.set_busy(True)
         r.no_timer = lambda cb: False
         tick = r.now + b.tick_ms()
         r.run_until(tick + 10_000)

@@ -19,9 +19,16 @@ Checks:
            timeout of our HAL; after repair() the chips answer as before;
   faults   the same two from the boot on and in the middle of a run: no time and no readings,
            the battery is still measured, and all is back at the first minute tick after
-           repair(). DIAG's RTC byte says what the start of the peripherals found.
+           repair(). DIAG's RTC byte says what the start of the peripherals found;
+  busy     the panel's BUSY line: by default every refresh wait of a WF panel ends by it, in
+           the measured times and none by the time limit; the other panel types keep their
+           fixed waits and never arm the wake-up. A boot that finds the line low, because the
+           panel still runs the refresh that a reset interrupted, ends its first job, or gives
+           it up (A1, longer than 3 s) and shows the next one. A refused advertising start is
+           reported before a later change of the line. How the waits end when the line does
+           something else: test_eink_busy.py, on A1 test_eink_panels.py.
 
-On a MINIMAL image (no RTC, sensor or battery code) the test passes with 0 checks.
+On a MINIMAL image (no RTC, sensor, battery or display code) the test passes with 0 checks.
 
 Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_devices.py
 """
@@ -33,10 +40,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
-from devices import ADC_ATTN3X, ADC_EN, ADC_SE, ADC_SEL_SHIFT, ADC_VBAT3V, BATTERY_MV, START
+from devices import (A1, ADC_ATTN3X, ADC_EN, ADC_SE, ADC_SEL_SHIFT, ADC_VBAT3V, BATTERY_MV,
+                     BUSY_PIN, BUSY_PORT, LN, START, Wave)
 from emu_core import dwarf_lookup
 from fwboard import build_id, elf_payload, fcall, is_minimal, new_emu, our_elf
-from test_recovery import PERIPH_T, RESULTS, Unit, check, finish
+from test_eink_busy import jobs, waits
+from test_recovery import PERIPH_T, RESULTS, SURVIVE_MS, Unit, check, finish
 
 MINUTE = 60_000
 NEW_T = dt.datetime(2027, 12, 31, 23, 58, 30)
@@ -47,6 +56,12 @@ I2C_NO_ANSWER, I2C_TIMEOUT = -2, -1     # hal_da14585.c: HAL_I2C_ENACK, HAL_I2C_
 I2C_TIMEOUT_US = 2000                   # ... HAL_I2C_TIMEOUT_US, for the first byte
 RTC_NO_ANSWER = 0xFF                    # DIAG byte 8: APP_DIAG_RTC_NO_ANSWER
 RTC_FAIL, RTC_OK = 0, 2                 # rtc_state_t
+WF, W2, W3 = 0, 2, 3                    # panel types, with LN and A1
+# ms, partial and full: the refresh waits of WF as measured on the clock; whole updates of the
+# types with fixed waits
+MEASURED = [1_200], [2_450, 1_500]
+FIXED = {LN: (1_700, 3_800), W2: (2_700, 8_600), W3: (2_700, 8_600), A1: (1_700, 3_700)}
+ADV_REFUSED = 0x0C                      # a status that an advertising start can end with
 
 
 def epoch(t: dt.datetime) -> int:
@@ -56,13 +71,18 @@ def epoch(t: dt.datetime) -> int:
 class Bench:
     """One power-on boot and what the application has read from its devices."""
 
-    def __init__(self, name: str, fault: str = ""):
-        self.u = Unit(f"devices-{name}", fault)
-        self.r = self.u.boot()
-        self.e = self.r.e
-        self.dev = self.e.devices
+    def __init__(self, name: str, fault: str = "", ptype: int = WF):
+        self.u = Unit(f"devices-{name}", fault, hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
+        self.boot()
         s, _ = dwarf_lookup(self.e.elf.path, ("app_main.c",), structs=("app_readings_t",))
         self.rd = s["app_readings_t"]
+        s, _ = dwarf_lookup(self.e.elf.path, ("eink.c",), structs=("eink_job_t",))
+        self.job = s["eink_job_t"]
+
+    def boot(self, kind: str = "power"):
+        self.r = self.u.boot(kind)
+        self.e = self.r.e
+        self.dev = self.e.devices
 
     def minutes(self, n: int):
         """n minutes on, to the end of the display job of the last tick."""
@@ -84,6 +104,22 @@ class Bench:
         """The readings are valid and these, to 0.01."""
         ok, t, h = self.readings()
         return ok and abs(t - temp_c) < 0.0101 and abs(h - rh) < 0.0101
+
+    def busy_line(self) -> bool:
+        return bool(self.e.gpio.inputs[BUSY_PORT] >> BUSY_PIN & 1)
+
+    def refresh_waits(self) -> tuple[int, int, int]:
+        """DIAG: ended by BUSY, by the time limit (A1: given up), BUSY high at the start."""
+        d = self.r.diag()
+        return d["busy_end"], d["cap_end"], d["not_armed"]
+
+    def shown(self) -> bool:
+        """No job runs, and as far as the driver knows the frame of the last one is on the
+        panel."""
+        e, job, elf = self.e, self.r.panel.job, self.e.elf
+        frame, prev = (e.read(job + self.job[f][0], self.job["full"][0] - self.job["frame"][0])
+                       for f in ("frame", "prev"))
+        return not e.u8(elf.addr("eink_busy")) and frame == prev != bytes(len(frame))
 
     def set_sensor(self, temp_c: float, rh: float):
         self.dev.sensor.temp_c, self.dev.sensor.rh = temp_c, rh
@@ -242,10 +278,109 @@ def scenario_faults():
             finish(b.u)
 
 
+def scenario_busy():
+    print("\n== busy: the panel's BUSY line ==")
+    b = Bench("busy")
+    r, m = b.r, b.r.panel
+    at_boot = b.busy_line()
+    r.run_until(PERIPH_T + 100 + 1_190)
+    during = b.busy_line()
+    r.run_until(4 * MINUTE + 5_000)
+    js = jobs(m.steps)
+    n = {full: [waits(j) for j in js if j[0][2] == full] for full in (0, 1)}
+    check("busy: high, low while a refresh runs, high again",
+          (at_boot, during, b.busy_line()) == (True, False, True), f"{at_boot} {during}")
+    check("busy: every refresh wait ends in the time measured on the clock",
+          len(n[0]) == 5 and len(n[1]) == 1 and all(w == MEASURED[f] for f in n for w in n[f]),
+          str(n))
+    check("busy: ... by BUSY, says DIAG, and none by the time limit",
+          b.refresh_waits() == (7, 0, 0) and b.shown(), str(b.refresh_waits()))
+    finish(b.u)
+    b.u.wave.rise["partial"] = 1
+    check("busy: each unit has a wave of its own", Unit("devices-other").wave == Wave())
+
+    for ptype in FIXED:
+        b = Bench(f"busy-type{ptype}", ptype=ptype)
+        r, m = b.r, b.r.panel
+        lows = 0
+        for t in range(PERIPH_T, 2 * MINUTE + 5_000, 500):
+            r.run_until(t)
+            lows += not b.busy_line()
+        # the first update, the full one at the end of the boot-guard window, two minutes
+        first = int(ptype in (LN, A1))
+        want = [(full, FIXED[ptype][full]) for full in (first, 1, 0, 0)]
+        got = [(j[0][2], j[-1][0] - j[0][0]) for j in jobs(m.steps)]
+        check(f"busy: panel type {ptype}: fixed waits, the wake-up never armed, DIAG counts none",
+              got == want and b.shown() and m.arm_calls == m.disarm_calls == 0
+              and b.refresh_waits() == (0, 0, 0),
+              f"{got}, {m.arm_calls} arms, DIAG {b.refresh_waits()}")
+        check("busy: ... and the line " + ("stays high" if first else "was low meanwhile"),
+              (lows == 0) == bool(first), f"{lows} times low")
+        finish(b.u)
+
+
+def scenario_busy_reset():
+    print("\n== busy: a reset during a refresh, the next boot finds the line low ==")
+    for name, ptype, rest in (("WF", WF, 900), ("A1", A1, 1_700), ("A1, too long", A1, 10_000)):
+        b = Bench(f"busy-reset-{ptype}-{rest}", ptype=ptype)
+        b.r.run_until(PERIPH_T + 100 + 300)     # 300 ms after the start of the refresh
+        t, step, _ = b.r.panel.steps[-1]
+        running = (t, step) == (PERIPH_T + 100, 1)
+        b.u.end(b.r)
+        b.boot("sw")
+        r, m = b.r, b.r.panel
+        m.set_busy(False)
+        m.events.append((rest, "rise"))
+        # else the first job comes after the recovery window: the refresh is over by then
+        rc = r.command(b"RESUME")
+        r.run_until(100)
+        start, low = m.steps[0][0], not b.busy_line()
+        check(f"busy: {name}: the first job starts while the line is low",
+              running and rc == 0 and low, f"rc {rc}, start {start}, low {low}")
+        r.run_until(9_000)
+        js, got = jobs(m.steps), b.refresh_waits()
+        length = js[0][-1][0] - js[0][0][0]
+        if ptype == WF:
+            check("busy: ... and ends as usual, by BUSY",
+                  len(js) == 1 and b.shown() and waits(js[0]) == MEASURED[js[0][0][2]]
+                  and got == (len(waits(js[0])), 0, 0), f"{js}, DIAG {got}")
+        elif rest < 3_000:
+            late = length - FIXED[A1][1]        # looks every 50 ms from 100 ms after the start
+            check("busy: ... and ends, as much later as it had to wait for BUSY",
+                  len(js) == 1 and b.shown() and 0 <= start + 100 + late - rest < 50
+                  and got == (0, 0, 0), f"{length} ms, DIAG {got}")
+        else:
+            check("busy: ... and is given up after 3 s, says DIAG",
+                  len(js) == 1 and length == 3_100 and not b.shown()
+                  and not b.e.u8(b.e.elf.addr("eink_busy")) and got == (0, 1, 0),
+                  f"{length} ms, DIAG {got}")
+            r.run_until(rest + SURVIVE_MS)
+            js = jobs(m.steps)
+            check("busy: ... the next update shows the time, as a full refresh",
+                  len(js) == 2 and js[1][0][2] == 1 and b.shown()
+                  and b.refresh_waits() == (0, 1, 0), str(js[1:]))
+        finish(b.u)
+
+
+def scenario_order():
+    print("\n== busy: a refused advertising start comes before a later change of the line ==")
+    b = Bench("order")
+    r = b.r
+    r.run_until(PERIPH_T + 200)
+    ends: list[int] = []
+    b.e.probe(b.e.elf.addr("user_app_adv_undirect_complete"), lambda _em: ends.append(r.now))
+    r.refuse, r.refused = ADV_REFUSED, True
+    r.run_until(PERIPH_T + 1_500)
+    check("busy: the application hears of it at once, not after the refresh",
+          ends[:1] == [PERIPH_T + 200] and b.refresh_waits() == (1, 0, 0),
+          f"{ends}, DIAG {b.refresh_waits()}")
+    finish(b.u)
+
+
 def main():
     print(f"build under test: {build_id()}")
     if is_minimal():
-        print("  (no RTC, sensor or battery code in this build)")
+        print("  (no RTC, sensor, battery or display code in this build)")
         print("\n0/0 checks passed")
         return 0
     scenario_clock()
@@ -253,6 +388,9 @@ def main():
     scenario_battery()
     scenario_bus()
     scenario_faults()
+    scenario_busy()
+    scenario_busy_reset()
+    scenario_order()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     return 1 if failed else 0
