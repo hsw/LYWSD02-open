@@ -136,6 +136,10 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
   * `cbmc/ffw_proofs.c`: the firewall properties F1 to F5.
   * `cbmc/eink_proofs.c`: the display renderer, E1 (any state bytes, every panel map) and E2
     (any display state). They cover the call chain that `analyzer` gives up on.
+  * `cbmc/suota_proofs.c`: the decisions of the SUOTA session guard, G1 to G4.
+  * `cbmc/recovery_proofs.c`: the recovery state machine, R1 to R6, for any order of up to
+    16 events.
+  * `cbmc/dump_proofs.c`: D1, a memory dump request stays inside its region.
 * **coverage:** builds the host tests and every harness with gcc `--coverage` and replays
   each corpus file in its own process. It writes `reports/coverage.txt` and an HTML report,
   including the uncovered branches of `boot_guard_logic.c`.

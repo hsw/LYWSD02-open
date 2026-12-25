@@ -1,5 +1,5 @@
-/* CBMC proof harnesses for the flash firewall policy fw/app/flash_fw_logic.c and the
- * SUOTA session guard fw/app/suota_guard_logic.c (all inputs).
+/* CBMC proof harnesses for the flash firewall policy fw/app/flash_fw_logic.c
+ * (all inputs).
  *
  *   make -C fw/qa cbmc      (QA image)
  *

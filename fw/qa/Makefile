@@ -327,6 +327,8 @@ CBMC_BG_PROOFS := proof_write_allowed proof_bit_program proof_counter proof_plan
                   proof_crc_cache
 CBMC_FFW_PROOFS := proof_ffw_check proof_ffw_window
 CBMC_EINK_PROOFS := proof_eink_map proof_eink_render
+CBMC_SUOTA_PROOFS := proof_suota_first_block proof_suota_command proof_suota_block \
+                     proof_suota_img_end
 CBMC_UNWIND ?= 130
 # $(1)=proofs $(2)=proof file and sources $(3)=more options
 define cbmc_run
@@ -349,6 +351,9 @@ cbmc: fresh-cbmc
 	$(call cbmc_run,$(CBMC_FFW_PROOFS),$(QA)/cbmc/ffw_proofs.c $(FW)/app/flash_fw_logic.c $(FW)/app/boot_guard_logic.c)
 	$(call cbmc_run,$(CBMC_EINK_PROOFS),$(QA)/cbmc/eink_proofs.c $(FW)/drivers/eink/eink.c \
 	  $(FW)/drivers/eink/eink_font.c,-I$(FW)/drivers/eink -I$(FW)/hal -I$(FW)/include --conversion-check)
+	$(call cbmc_run,$(CBMC_SUOTA_PROOFS),$(QA)/cbmc/suota_proofs.c $(FW)/app/suota_guard_logic.c)
+	$(call cbmc_run,proof_recovery,$(QA)/cbmc/recovery_proofs.c $(FW)/app/recovery_logic.c)
+	$(call cbmc_run,proof_dump_request,$(QA)/cbmc/dump_proofs.c $(FW)/app/app_logic.c,-DAPP_MINIMAL=1)
 	@$(QAPY) findings cbmc $(REPORTS)/cbmc.flist $(REPORTS)/cbmc.findings
 
 # One AFL++ run (H=): persistent mode via the libFuzzer entry point, fresh output dir.
