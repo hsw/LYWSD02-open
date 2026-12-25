@@ -23,7 +23,7 @@ async def main():
     # returns as soon as it is seen; 30 s covers several 5 s advert intervals
     dev=await BleakScanner.find_device_by_address(a.address, timeout=30.0)
     if not dev: print("NOT FOUND"); return
-    print("connecting",dev.name,dev.address)
+    print("connecting",repr(dev.name),dev.address)
     async with BleakClient(dev, timeout=30.0) as c:
         print("connected:",c.is_connected)
         svc=next((s for s in c.services if s.uuid.lower()==FEF5),None)

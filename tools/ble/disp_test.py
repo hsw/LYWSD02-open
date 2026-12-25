@@ -20,7 +20,7 @@ async def main():
     dev = await BleakScanner.find_device_by_address(a.address, timeout=30.0)
     if not dev:
         print("NOT FOUND within 30 s"); return
-    print("found:", dev.name, dev.address)
+    print("found:", repr(dev.name), dev.address)
     async with BleakClient(dev, timeout=30.0) as c:
         print("connected:", c.is_connected)
         payload = struct.pack("<ib", epoch_for(hh, mm), 0)

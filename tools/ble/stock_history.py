@@ -4,9 +4,9 @@
 Writes are RAM-only: the history read cursor (ebe0ccba) and the notify packet size
 (ebe0ccc2, reset to 23 by stock on every connect). Nothing in flash is changed.
 
-    uv run --with bleak python -I tools/ble/stock_history.py [--address MAC] [--out DIR]
+    uv run --with bleak python -I tools/ble/stock_history.py --address <MAC|uuid> [--out DIR]
 
-Output: <out>/history-<UTC timestamp>.csv and .json (raw records + counters).
+Output: <out>/history-<UTC timestamp>.csv and .json (raw records, newest index and count).
 """
 import argparse, asyncio, csv, json, os, struct, time
 from datetime import datetime, timezone
@@ -38,8 +38,8 @@ async def main():
             recs[idx] = (ts, tmax / 100, hmax, tmin / 100, hmin)
 
     async with BleakClient(dev, timeout=30) as c:
-        total, current = struct.unpack("<II", await c.read_gatt_char(CNT))
-        print(f"counters: total={total} current={current}")
+        newest, count = struct.unpack("<II", await c.read_gatt_char(CNT))
+        print(f"history: newest index={newest}, count={count}")
         try:
             await c.write_gatt_char(PKT, bytes([247]), response=True)
         except Exception as e:  # optional speed-up only
@@ -62,7 +62,7 @@ async def main():
             w.writerow([idx, ts, datetime.fromtimestamp(ts, timezone.utc).isoformat(),
                         tmax, hmax, tmin, hmin])
     with open(base + ".json", "w") as f:
-        json.dump({"address": a.address, "counters": [total, current], "start": a.start,
+        json.dump({"address": a.address, "counters": [newest, count], "start": a.start,
                    "notifications": raw}, f, indent=1)
     if recs:
         lo, hi = min(recs), max(recs)

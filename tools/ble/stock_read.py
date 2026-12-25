@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Read-only dump of the stock LYWSD02 GATT values that need no Mi Home auth.
 
-Reads clock, units, battery, comfort range, ebe0ccc2, history counters and the last
-history record, then listens to live T/RH (ebe0ccc1) and the history stream (ebe0ccbc)
-for --listen seconds. Writes nothing.
+Reads clock, units, battery, display-refresh settings, history packet size, newest history index
+and count and one history record (docs/ble-api.md), then listens to live T/RH (ebe0ccc1) and the
+history stream (ebe0ccbc) for --listen seconds. Writes nothing.
 
-  uv run --with bleak python -I stock_read.py --listen 15
+  uv run --with bleak python -I tools/ble/stock_read.py --listen 15
 """
 import argparse, asyncio, struct, time
 from datetime import datetime, timezone
 from bleak import BleakClient, BleakScanner
 
 U = lambda s: f"ebe0cc{s}-7a0a-4b0c-8a1a-6ff2997da3a6"
-READS = [("b7", "clock"), ("be", "units"), ("c4", "battery %"), ("c3", "comfort range"),
-         ("c2", "ebe0ccc2 (interval?)"), ("b9", "history counters"), ("bb", "last record")]
+READS = [("b7", "clock"), ("be", "units"), ("c4", "battery %"), ("c3", "refresh settings"),
+         ("c2", "history packet size"), ("b9", "history index, count"), ("bb", "history record")]
+REFRESH = ("max_acc", "ext_refresh_one_hour", "min_update")   # of c3, each enable + value
 
 def decode(k, v):
     try:
@@ -23,9 +24,9 @@ def decode(k, v):
         if k == "be": return {0x01: "°F", 0xFF: "°C"}.get(v[0], hex(v[0]))
         if k == "c4": return f"{v[0]} %"
         if k == "b9":
-            a, b = struct.unpack_from("<II", v); return f"total/next={a}, current={b}"
+            newest, count = struct.unpack_from("<II", v); return f"newest index={newest}, count={count}"
         if k == "c3" and len(v) >= 6:
-            return f"T {struct.unpack_from('<h', v, 0)[0]/100:.2f}..{struct.unpack_from('<h', v, 2)[0]/100:.2f} °C?, RH {v[4]}..{v[5]} %? (raw guess)"
+            return ", ".join(f"{name} {v[2 * i + 1] if v[2 * i] else 'off'}" for i, name in enumerate(REFRESH))
     except Exception as e:
         return f"decode error {e}"
     return ""
@@ -58,4 +59,5 @@ async def main():
         await asyncio.sleep(a.listen)
     print("disconnected")
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
