@@ -373,6 +373,8 @@ afl-one: $(FUZZ_DEPS)
 
 # ============================================================================= coverage
 # gcc --coverage: host tests + every fuzz corpus replayed through the standalone driver.
+# -O0 comes after the flags of the tests, or it is lost: optimised code has fewer branches.
+# "JSON::PP 4" (a module and its lowest version): lcov warns that JSON::PP alone is slow.
 COV := $(OUT)/cov
 # One harness (H=) under gcc --coverage, replayed over its corpus (this OUT's and the native
 # one) and its seeds. Clang-only flags are dropped.
@@ -388,15 +390,16 @@ cov-one: $(FUZZ_DEPS)
 
 coverage: dirs $(GEN)/eink_lut.c $(STOCK_REF)
 	@rm -f $(COV)/*.gcda $(COV)/*/*.gcda 2>/dev/null; mkdir -p $(COV)/tests
-	-@cd $(FW)/app/test && $(HOST_GCC) --coverage -O0 -g $(APP_TEST_FLAGS) $(APP_TEST_SRCS) \
+	-@cd $(FW)/app/test && $(HOST_GCC) --coverage -g $(APP_TEST_FLAGS) -O0 $(APP_TEST_SRCS) \
 	  -o $(COV)/tests/test_app && $(COV)/tests/test_app > /dev/null
-	-@cd $(FW)/tests && $(HOST_GCC) --coverage -O0 -g $(DRV_TEST_FLAGS) $(DRV_TEST_SRCS) \
+	-@cd $(FW)/tests && $(HOST_GCC) --coverage -g $(DRV_TEST_FLAGS) -O0 $(DRV_TEST_SRCS) \
 	  -o $(COV)/tests/test_drivers && $(COV)/tests/test_drivers > /dev/null
 	-@cd $(COV)/tests && $(HOST_GCC) --coverage -O0 -g -std=c99 -I$(FW)/include -I$(FW)/drivers/eink \
 	  $(FW)/drivers/eink/test/test_render.c $(FW)/drivers/eink/eink.c $(FW)/drivers/eink/eink_font.c \
 	  $(GEN)/eink_lut.c -o $(COV)/tests/test_render && cd $(FW) && $(COV)/tests/test_render > /dev/null
 	@for h in $(FUZZERS); do $(MAKE) --no-print-directory -f $(QA)/Makefile cov-one H=$$h; done
-	@lcov --quiet --capture --directory $(COV) --rc branch_coverage=1 --ignore-errors inconsistent,unused,mismatch,negative,empty \
+	@lcov --quiet --capture --directory $(COV) --rc 'lcov_json_module=JSON::PP 4' --rc branch_coverage=1 \
+	  --ignore-errors inconsistent,unused,mismatch,negative,empty \
 	  --output-file $(COV)/all.info >/dev/null
 	@lcov --quiet --extract $(COV)/all.info '*/fw/app/*' '*/fw/lib/*' '*/fw/drivers/*' \
 	  --exclude '*/test/*' --exclude '*/tests/*' --rc branch_coverage=1 \
