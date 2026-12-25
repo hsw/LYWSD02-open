@@ -26,9 +26,9 @@ sample. Base UUID for the Xiaomi service is `ebe0ccXX-7a0a-4b0c-8a1a-6ff2997da3a
 | `0000180a` | 9–23 | Device Information |
 | `0000fe95` | 93–109 | Xiaomi MIBLE secure-auth service (pairing / token / beaconkey) |
 | `ebe0ccb0-7a0a-4b0c-8a1a-6ff2997da3a6` | 60–89 | Xiaomi environment service (sensor, clock, display, history, settings) |
-| `0000fef5` | 25–43 | **Dialog SUOTA — firmware upload** (see `docs/install.md`) |
-| `2b43ccc0-2506-415c-a16c-e4cc5f52ef78` | 45–58 | Vendor service, purpose unconfirmed (6 chars) |
-| `fafafa00-fafa-fafa-fafa-fafafafafafa` | 91–92 | Single-char vendor service, purpose unconfirmed |
+| `0000fef5` | 25–43 | **Dialog SUOTA — firmware upload** (see [below](#suota-service-0xfef5--present)) |
+| `2b43ccc0-2506-415c-a16c-e4cc5f52ef78` | 45–58 | Vendor service, 6 chars: countdown / stopwatch overlay, see [below](#vendor-services) |
+| `fafafa00-fafa-fafa-fafa-fafafafafafa` | 91–92 | Factory test function, one char: **don't write to it**, see [below](#vendor-services) |
 
 ## Device Information (`0x180A`)
 
@@ -187,28 +187,28 @@ SUOTA.
 
 ## SUOTA service (`0xfef5`) — present
 
-Firmware-upload service exposed by stock firmware. Full characteristic map and
-the upload procedure are documented separately in **`docs/install.md`**.
-Quick facts from the live device:
+Firmware-upload service exposed by stock firmware. How the uploader uses these characteristics is in
+[`tools/ble/README.md`](../tools/ble/README.md#suota_uploadpy--suota-firmware-uploader), how to install
+our firmware in [`install.md`](install.md). Quick facts from the live device:
 
 | Char | Handle | Meaning | Sample |
 |---|---|---|---|
 | `8082caa8` | 26 | MEM_DEV (target memory select) | write |
 | `724249f0` | 28 | GPIO map (SPI pins) | write |
 | `6c53db25` | 30 | MEM_INFO | read |
-| `9d84b9a3` | 32 | PATCH_DATA (image block sink) | write |
-| `457871e8` | 34 | SERV_STATUS (ack/notify) | notify |
+| `9d84b9a3` | 32 | PATCH_LEN (block size) | write |
+| `457871e8` | 34 | PATCH_DATA (image block sink) | write |
 | `5f78df94` | 36 | SERV_STATUS (ack/notify) | `00` |
 | `64b4e8b5` | 39 | SUOTA protocol version | `0d` → v1.3 |
-| `42c3dfdd` | 41 | Default block (patch) length | `f400` → 244 bytes |
-| `b7de1eea` | 43 | L2CAP PSM / MTU hint | `f700` → 247 |
+| `42c3dfdd` | 41 | largest PATCH_DATA write | `f400` → 244 bytes |
+| `b7de1eea` | 43 | ATT MTU | `f700` → 247 |
 
-## Vendor services (purpose unconfirmed)
+## Vendor services
 
 **`2b43ccc0-2506-415c-a16c-e4cc5f52ef78`** — 6 characteristics `2b43ccc1`…`2b43ccc6`
 (handles 46–58). Only `2b43ccc1` is readable (`FE-FE-FE-FE-FE-FE`); the rest are
-read-not-permitted. Role unknown — possibly a factory/test or vendor-diagnostic
-service. **Unconfirmed.**
+read-not-permitted. `2b43ccc2` and `2b43ccc3` draw an overlay on the screen, see below; the
+role of the others is unconfirmed.
 
 ### Verified live (2026-12-18, stock 1.1.2_0097, no Mi Home auth)
 

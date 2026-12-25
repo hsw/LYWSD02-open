@@ -16,7 +16,9 @@ Before you start:
 - Decide what you would do if the clock stops answering. The last resort is SWD
   ([`debug-access.md`](debug-access.md)): two wires on pads inside the case.
 
-`X` below is the clock's address: the MAC on Linux and Windows, the CoreBluetooth UUID on macOS.
+`X` below is the clock's address: the MAC on Linux and Windows, the CoreBluetooth UUID on macOS. The
+first command of step 2 needs no address and prints it: `connected X`. It takes the first LYWSD02
+that it finds, so take the cells out of any other one nearby.
 Run everything from the repository root.
 
 ## 1. Build and test
@@ -48,10 +50,14 @@ The first reads the time, units, battery and live readings. The second checks th
 uploads; it stops before anything is written. The project was tested against stock `1.1.2_0097`.
 
 Write down the hardware revision (`F2_WF`, for example) and the stock version. The
-[LYWSD02 page](https://hsw.github.io/LYWSD02-open/) shows both. Our firmware does not report them: its
-own hardware revision reads `DA14585`.
+[LYWSD02 page](https://hsw.github.io/LYWSD02-open/) shows both. Our firmware reports neither: it has no
+hardware revision, only the model number `DA14585`, and its firmware revision is the version of the SDK.
 
-If you want to keep the measurement history, export it now with `tools/ble/stock_history.py`.
+If you want to keep the measurement history, export it now:
+
+```sh
+uv run --with bleak python -I tools/ble/stock_history.py --address X
+```
 
 ## 3. Upload the recovery image
 
@@ -75,7 +81,9 @@ uv run --with bleak python -I tools/ble/suota_upload.py upload --address X --ima
 The stock receiver normally picks the older bank, so the running stock image is not touched. Within
 about 30 s the clock advertises as **`LYWSD02-rec`**. The screen keeps its last picture.
 
-If neither `LYWSD02-rec` nor `LYWSD02` shows up within 2 minutes, do the battery gesture from step 5.
+If neither `LYWSD02-rec` nor `LYWSD02` shows up within 4 minutes, do the battery gesture from step 5. The
+clock may still come back by itself before that: a boot without Bluetooth ends after 60 s, and after
+three of them the next one switches to the other bank.
 
 ## 4. Check the recovery image
 
@@ -106,7 +114,9 @@ function, and the dump holds your copy of the stock firmware ([Back to stock](#b
 uv run --with bleak python -I tools/ble/dump.py --address X --region flash
 ```
 
-Keep the file to yourself: it also holds the clock's keys.
+Keep the file to yourself: it also holds the clock's keys. One dump is enough: when you repeat this step
+later, leave it out (the tool refuses to overwrite the file). The file name is the same for every clock,
+so give each its own folder, for example `--out dumps/kitchen`.
 
 ## 5. Prove both ways back
 
@@ -116,8 +126,9 @@ Keep the file to yourself: it also holds the clock's keys.
 uv run --with bleak python -I tools/ble/suota_upload.py rollback --address X
 ```
 
-It must say the rollback is verified: the clock is back on stock. Upload the recovery image again
-(step 3).
+It must say `VERIFIED`: the clock is back on stock, with the version that the other bank had. If it says
+`UNCERTAIN`, look at the clock with the [LYWSD02 page](https://hsw.github.io/LYWSD02-open/) and go on
+only if it shows the stock version from step 2. Upload the recovery image again (step 3).
 
 **With the batteries:** insert the cells, wait about 2 s, take them out, wait about 10 s. Do this three
 times, then insert them and leave them in. The clock must come back as `LYWSD02`.
@@ -125,7 +136,7 @@ times, then insert them and leave them in. The clock must come back as `LYWSD02`
 If it looks dead afterwards, take the cells out for a few seconds and put them back: a bouncing supply
 can lock this chip until the next clean power-up.
 
-Upload the recovery image once more and repeat step 4.
+Upload the recovery image once more and repeat the checks of step 4, without the dump.
 
 ## 6. Upload the clock firmware
 
@@ -134,17 +145,18 @@ uv run --with bleak python -I tools/ble/suota_upload.py upload --address X --ima
 uv run --with bleak python -I tools/ble/suota_upload.py upload --address X --image $FULL
 ```
 
-Our receiver is running now. It writes only to its own bank, never over stock, and refuses to start
-unless the stock bank passes its CRC. Status `0x20` means that check is still running; the tool
-retries.
+Our receiver is running now. While the stock bank is intact, it writes only to its own bank, never over
+stock. The tool uploads only after the stock bank has passed its CRC. Status `0x20` means that check is
+still running; the tool retries.
 
 For the first 10 s the clock is in its recovery window. Then the display starts and it advertises as
 `LYWSD02-open`. After 30 s run the two commands of step 4 again: the guard is active and the boot is
 survived, and the display is `driven`, with the same panel type in brackets. `skipped` means that
 the firmware leaves the screen alone.
 
-Set the time with [`tools/web`](../tools/web/README.md) or `tools/ble/restore_time.py --address X`. Home Assistant
-finds the clock through its BTHome integration.
+Set the time with [`tools/web`](../tools/web/README.md) or `tools/ble/restore_time.py --address X`.
+The clock does not know summer time: set it again after each change. Home Assistant finds the clock
+through its BTHome integration.
 
 ## If your display is not WF
 
@@ -186,8 +198,9 @@ After the update, `recover.py ... --action diag` (step 4) shows the reset cause 
 
 - Builds with SDK 6.0.24 have run on one clock only, for a few hours: they started, connected, refreshed
   the display, and one updated the clock to the next. Going back to v0.1.0 or to stock from them, starts
-  after the batteries were out, and the battery life have not been tested there. Make sure first that you
-  can [go back to stock](#back-to-stock).
+  after the batteries were out, and the battery life have not been tested there. The recovery image
+  (`MINIMAL=1`) of these sources has not run on a clock at all. Make sure first that you can
+  [go back to stock](#back-to-stock).
 - The sources need SDK 6.0.24 now: get it and run `tools/setup_sdk.sh` again ([README](../README.md)).
 - Both builds call themselves 0.1.0. The software revision in Device Information (`2a28`) tells them
   apart: `v_6.0.24.1464` is the new one, v0.1.0 has `v_6.0.12.1020.2`.
@@ -207,12 +220,13 @@ uv run --with bleak python -I tools/ble/suota_upload.py rollback --address X
 The battery gesture of step 5 does the same without Bluetooth.
 
 **If `status` says the other bank is not valid or its CRC failed**, there is nothing to switch to, and
-the rollback is refused. Upload the stock image instead. This path has only been tried as a dry run,
+the rollback is refused. Upload the stock image instead. This path has only been tried in the emulator,
 not on a clock.
 
 1. Cut the stock image out of the dump from step 4. `0x1F000` is where stock was on our unit; use the
-   offset of the other bank that `status` showed in step 4. The script stops if there is no intact
-   image at that offset.
+   offset of the other bank that `status` showed in step 4. If you gave the dump its own folder with
+   `--out`, use that path, for example `dumps/kitchen/flash_00000000_00080000.bin`, and take the dump of
+   this clock. The script stops if there is no intact image at that offset.
 
    ```sh
    mkdir -p stock
@@ -238,8 +252,10 @@ not on a clock.
    uv run --with bleak python -I tools/ble/suota_upload.py upload --address X --image stock/stock.img --bank N
    ```
 
-   If the tool refuses because that bank "holds a valid image", although `status` says its CRC failed,
-   add `--allow-overwrite-other`. Don't add it in any other case.
+   If the bank holds a damaged copy of this same image, the receiver first refuses with `SAME_IMG_ERR`: it
+   compares only the headers. The tool then sends the image again by itself, with one bit of the build
+   time changed; the code stays the same. If the tool asks for `--allow-overwrite-other`, stop: the bank
+   holds an intact image, or its check has not finished. Run `status` again.
 
 The clock should come back as `LYWSD02`.
 
@@ -249,7 +265,7 @@ The clock should come back as `LYWSD02`.
 |---|---|
 | the clock runs, but you want stock back | [Back to stock](#back-to-stock) |
 | it crashes some time after the start | it enters safe mode after three crashes and stays reachable; `recover.py --address X` offers rollback |
-| it never appears over Bluetooth | wait 2 minutes: three failed boots roll back by themselves. Then the battery gesture |
+| it never appears over Bluetooth | wait 4 minutes: three failed boots of up to 60 s each roll back by themselves. Then the battery gesture |
 | nothing helps | SWD, [`debug-access.md`](debug-access.md) §7 |
 
 What the guard, the recovery window and safe mode do exactly is in [`behaviour.md`](behaviour.md).

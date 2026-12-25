@@ -322,4 +322,7 @@ maps of every panel type. `make -C fw eink-test` runs the host tests of the disp
 and with the test jobs of `EINK_TEST=1`; `../tools/verify.sh` runs them too.
 
 `tools/check_publishable.sh` checks every tracked file for vendor text, stock-derived data, binaries
-and personal data, and exits non-zero if it finds any. See `../docs/licensing.md`.
+and personal data, and exits non-zero if it finds any. Outside CI it also looks at the commits that are
+not in `origin/main`: their author and committer addresses must end in `@users.noreply.github.com` (the
+committer may also be GitHub itself, `noreply@github.com`). `tools/test_check_publishable.py` tests that
+part. See `../docs/licensing.md`.

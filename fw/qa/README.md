@@ -64,7 +64,7 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
   `out/ccdb/compile_commands.json`. It covers our sources only, with the exact flags, defines
   and `-include` pre-includes. It needs the SDK, and so do cppcheck, tidy and the analyzer.
   `tools/verify.sh` runs tidy and the analyzer in Docker; in CI all three run in the job
-  `firmware`.
+  `static analysis`.
 * **cppcheck:** runs over the ccdb with `--enable=warning,portability,performance
   --inline-suppr` and platform arm32. It gets the compiler's macros and the forced includes
   explicitly: without them it breaks off in an SDK header and says so only there. Such an abort is

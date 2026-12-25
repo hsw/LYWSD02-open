@@ -7,9 +7,8 @@ Hardware recovery path, for when no BLE path back to the stock image is left.
 ## Why SWD works on this unit
 - The OTP is blank (dump: app flags 0, SWD flag at 0xFFF8 = 0x00), so the boot ROM runs
   in development mode and leaves SWD enabled on P1_4/SWCLK and P1_5/SWDIO.
-- Our firmware never clears `SYS_CTRL_REG[DEBUGGER_ENABLE]`. The SDK does that only in
-  `arch_set_deep_sleep`, which we don't use, and with a debugger attached it keeps the
-  system awake.
+- Our firmware never clears `SYS_CTRL_REG[DEBUGGER_ENABLE]`, nor does any SDK function that it uses.
+  With a debugger attached the SDK keeps the system awake.
 
 ## Wiring (Raspberry Pi GPIO, OpenOCD `linuxgpiod`)
 
@@ -25,9 +24,8 @@ Hardware recovery path, for when no BLE path back to the stock image is left.
   within the 3.5 V operating maximum), or put a level shifter
   supplied from the clock's rail in between. A series resistor (330 Ω–1 kΩ) limits the current into
   the pin but doesn't bring the level within the limit.
-- **Pads.** The five round pads on the back of the PCB, under the SoC, are the likely
-  programming header. Confirm with a continuity meter against QFN40 pins 25/26 before
-  connecting anything.
+- **Pads.** SWCLK is pad ⑧ and SWDIO pad ⑦ on the back of the board
+  ([`debug-access.md`](../../docs/debug-access.md) §1, with a photo). Never touch pad ②.
 
 ## Procedure
 

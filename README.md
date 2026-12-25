@@ -33,7 +33,7 @@ Information, `2a27`) names the display type after the `_`, for example `F2_WF`:
 
 | Display type | This firmware |
 |---|---|
-| `WF` | works: v0.1.0 is in daily use. Later builds: see [Known limits](#known-limits-read-before-flashing) |
+| `WF` | works, checked on one clock: see [Known limits](#known-limits-read-before-flashing) |
 | `LN`, `W2`, `W3`, `A1` | **experimental**: checked only in an emulator, never on a real clock. If you try it, [tell us what you see](docs/install.md#if-your-display-is-not-wf) |
 | any other | not supported: the clock would work over Bluetooth, but the screen would keep its last picture |
 
@@ -61,12 +61,14 @@ Not implemented: measurement history, Mi Home, the countdown overlay.
   or upload firmware. The stock firmware accepts uploads from anyone too.
 - **The recovery image lets anyone in range read the whole flash**, the clock's keys and stored
   records included. That is how you save your copy of the stock firmware. Keep it on only for the
-  install; the clock firmware has no such function.
+  install. The clock firmware has no such function, but it doesn't remove the risk: uploads need no
+  password, so anyone in range can upload the recovery image and then read the flash.
 - **Tested on one clock.** The upload, both rollback paths, the display and daily use were checked on
   a single `F2_WF` unit with stock 1.1.2_0097. The display types LN, W2, W3 and A1 have only been
   compared with the stock firmware in the emulator. Other flash layouts are handled and tested only
-  there. The checks on the clock were made with builds up to v0.1.0, which use SDK 6.0.12. **The
-  current sources use SDK 6.0.24 and have run only in the emulator**, which models neither the radio
+  there. The checks on the clock were made with builds up to v0.1.0, which use SDK 6.0.12. **Builds of
+  the current sources, with SDK 6.0.24, have run on one clock only, for a few hours**
+  ([what was and was not tested](docs/install.md#later-updates)); the emulator models neither the radio
   nor the current.
 - **An image that hangs before the boot guard runs can only be fixed over SWD**
   ([`docs/debug-access.md`](docs/debug-access.md)).
@@ -76,11 +78,11 @@ Not implemented: measurement history, Mi Home, the countdown overlay.
 
 | Item | Where from |
 |---|---|
-| Docker, `bash`, `unzip`; `uv` for the Python tools | your package manager |
+| Docker, `bash`, `unzip`; `uv` for the Python tools; GNU `parallel` for `tools/verify.sh` | your package manager |
 | Dialog SDK `6.0.24.1464` (`SDK_6.0.24.1464.zip`) | [Renesas](https://www.renesas.com/en/products/da14585), free account. **Proprietary: not in this repository, and it can't be** |
 | your clock's stock image (optional) | only for the comparison tests, as `stock/chameleon_plus_wf.img` |
 
-There are no prebuilt images: they contain a closed Dialog library
+The releases hold the sources only, no images: an image contains a closed Dialog library
 ([`docs/licensing.md`](docs/licensing.md)).
 
 ## Build
@@ -110,7 +112,9 @@ rollback to stock to prove the way back, and only then the clock firmware.
 | [`tools/web/`](tools/web/README.md) | Web Bluetooth page: does the firmware fit, time, status |
 | [`docs/`](docs) | [behaviour](docs/behaviour.md), [stock BLE API](docs/ble-api.md), [hardware](docs/hardware.md), [e-ink controller](docs/eink-controller.md), [segment map](docs/eink-segment-map.md) |
 
-`tools/verify.sh` builds every variant and runs all the tests.
+`tools/verify.sh` builds every variant and runs the host tests, the emulator suites, the tests of the
+Bluetooth tools, the static analysis, the fuzzers and the proofs. It lists the checks that it skips because
+a private input is missing. The tests of `tools/eink-test` run only in CI.
 
 Pull requests from forks are tested without the SDK: host tests, fuzzing, proofs, Python tools,
 flawfinder and our semgrep rules. They neither build the firmware nor run the emulator or the other

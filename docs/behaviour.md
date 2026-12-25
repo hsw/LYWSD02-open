@@ -14,7 +14,7 @@ What the open firmware (`fw/`) does at run time. Build, memory layout and TODOs 
 | Advertising | connectable, every `APP_ADV_INTERVAL_MS` = 5000 ms (MINIMAL: 1500 ms; 100 ms in the recovery window / held / debounce); BTHome v2 service data in the advert (recovery Service Data instead while the peripherals are held off), name `LYWSD02-open` in the scan response |
 | GATT | Xiaomi-compatible clock/units/T-RH/battery subset (`ebe0ccb0`), our control service (`6e440001`), SUOTA (`0xFEF5`), DIS |
 | Display | updated every minute: partial refresh, full refresh at :00 and :30 (left out if the RTC does not give the time then, see "Display") |
-| Updates | SUOTA receiver (dual bank, only into our own bank, self-OTA preconditions); flash firewall on every erase/program; boot guard for rollback to the other (stock) bank |
+| Updates | SUOTA receiver (dual bank; into our own bank, or into the other one if that holds nothing bootable; self-OTA preconditions); flash firewall on every erase/program; boot guard for rollback to the other (stock) bank |
 | Sleep | extended sleep between events, all RAM retained; every timer is an `app_easy_timer` (kernel timer, sleep-compatible) |
 | Watchdog | SDK watchdog enabled (production build: timeout → NMI → software reset → boot ROM) |
 | Crash loop | 3 watchdog/HardFault resets in a row (counted in retained RAM, no flash write) → safe mode: BLE only, peripherals never started, until `RESUME` or a power-on reset |
@@ -369,7 +369,9 @@ written there is no lock, and a new upload can start.
 
 The version of an uploaded image is not checked: an older one, the stock one and one with any
 other text are accepted (only an image with the version **and** the time stamp of the one in
-the target bank is refused, status `0x15`). A version is not signed, so a check would keep out
+the target bank is refused, status `0x15`). The receiver compares only the headers, so it also refuses
+the intact copy of an image whose code is damaged in the target bank; the uploader then changes one bit of
+the time stamp ([`tools/ble`](../tools/ble/README.md)). A version is not signed, so a check would keep out
 nobody. The 31 reserved bytes of the image header are stored as `0xFF` whatever the peer sent:
 the boot guard keeps its marks there.
 

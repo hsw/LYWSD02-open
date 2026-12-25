@@ -3,7 +3,7 @@
  *   eink_font.c   hand-authored: 7-segment glyphs, segment map of each panel layout
  *   eink_lut.c    waveform sets, vendored in fw/third_party/xiaomi-lywsd02-waveforms
  *                 (not MIT, see its LICENSE/WHENCE), or extracted from the stock image
- *                 by tools/extract_tables.py (see fw/README.md "Publishing") */
+ *                 by tools/extract_tables.py (see fw/README.md "Vendor material") */
 #ifndef EINK_TABLES_H
 #define EINK_TABLES_H
 
