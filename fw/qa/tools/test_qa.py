@@ -165,6 +165,9 @@ class Ccdb(Base):
         rc, out = self.ccdb_of(line, "fw/app/a.c", "fw/app/b.c")
         self.assertEqual(rc, 1)
         self.assertIn("app/b.c", out)
+        # a command of several lines with "gcc" in a path and " -c " is no compile line
+        other = "\tpython3 /gcc14/check.py -c x \\\n\t  y\n"
+        self.assertEqual(self.ccdb_of(other + line, "fw/app/a.c")[0], 0)
         self.assertEqual(self.ccdb_of("\techo nothing\n")[0], 1)
         self.assertEqual(self.ccdb_of("nonsense\n")[0], 1)
 

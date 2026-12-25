@@ -43,8 +43,8 @@ def cmd_ccdb(fw, out, sdk_root, expected):
     entries = []
     for line in p.stdout.splitlines():
         line = line.strip().lstrip("@")
-        if "gcc" not in line or " -c " not in line:
-            continue
+        if not line.split(" ", 1)[0].endswith("gcc") or " -c " not in line:
+            continue  # not a compile line, even if a path in it contains "gcc"
         args = shlex.split(line)
         try:
             src = args[args.index("-c") + 1]
