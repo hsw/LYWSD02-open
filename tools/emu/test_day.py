@@ -44,13 +44,13 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
 from fwboard import build_id, is_minimal
-from fwstatus import decode_diag
+from fwstatus import decode_bthome, decode_diag
 from i2cmodel import I2cSlave
 from panel import Picture, Screen
 from test_battery import LOW_MV, SAMPLES, measured, percentage
-from test_faults import LONGEST_JOB_MS, bthome, look
-from test_recovery import PERIPH_T, RESULTS, SURVIVE_MS, check, finish
-from test_rtc import NO_TIME, Bench, epoch, load_ids, local, record
+from test_eink_busy import COUNTERS
+from test_recovery import LONGEST_JOB_MS, PERIPH_T, RESULTS, SURVIVE_MS, check, finish
+from test_rtc import MINUTE_CB, NO_TIME, Bench, epoch, load_ids, local, record
 
 TZ = 2
 # The minute tick is set to 50 ms after a full minute, from the whole seconds of the RTC. So it
@@ -123,7 +123,7 @@ class Day(Bench):
         self.dev.sensor.temp_c, self.dev.sensor.rh = new.t / 100, new.rh / 100
         self.dev.battery_mv = new.mv
 
-    def picture(self) -> Picture:
+    def want_picture(self) -> Picture:
         """What the panel must show now: the time of the RTC and the last measurement."""
         air, rh = self.measured[-1], percent(self.measured[-1].rh)
         # the humidity has two digits; the face goes by the whole percent
@@ -134,7 +134,7 @@ class Day(Bench):
                        f"{min(rh, 99)} %", "(^_^)" if good else "(-^-)", "low" if low else "",
                        ble=self.ble)
 
-    def advert(self) -> dict[str, int]:
+    def want_advert(self) -> dict[str, int]:
         """What the advertisement must have now."""
         air = self.measured[-1]
         mv = measured(air.mv)
@@ -153,7 +153,7 @@ class Day(Bench):
         self.r.run_until(PERIPH_T + 5_000)
         self.measured.append(self.air)
         self.change()
-        first = look(self.screen), replace(self.picture(), hint="3")
+        first = self.screen.seen(), replace(self.want_picture(), hint="3")
         self.r.run_until(PERIPH_T + SURVIVE_MS + LONGEST_JOB_MS)
         return first
 
@@ -176,9 +176,10 @@ class Day(Bench):
         r.run_until(at + LONGEST_JOB_MS)
         self.measured.append(self.air)
         self.change()
-        return Minute(self.rtc.now(), [t - at for t in self.ticks[ticks:]], look(self.screen),
-                      self.picture(), self.new_updates(),
-                      [(t - at, bthome(adv)) for t, adv in r.adv_updates[adverts:]], self.advert())
+        return Minute(self.rtc.now(), [t - at for t in self.ticks[ticks:]], self.screen.seen(),
+                      self.want_picture(), self.new_updates(),
+                      [(t - at, decode_bthome(adv)) for t, adv in r.adv_updates[adverts:]],
+                      self.want_advert())
 
     def gatt(self) -> tuple[bytes, ...]:
         """Time, T/RH, unit and battery as a client reads them."""
@@ -193,19 +194,19 @@ class Day(Bench):
     def follows(self, name: str):
         """A write just now: the panel shows the change after one update."""
         self.r.run_until(self.r.now + 5_000)
-        kinds, seen = self.new_updates(), look(self.screen)
-        check(name, kinds == ["partial"] and seen == self.picture() and self.tick_aligned(),
+        kinds, seen = self.new_updates(), self.screen.seen()
+        check(name, kinds == ["partial"] and seen == self.want_picture() and self.tick_aligned(),
               f"{kinds}, {seen}, tick in {self.tick_ms()} ms")
 
     def left_over(self) -> dict[str, object]:
         """What still runs or waits, but the minute timer; nothing in an idle clock."""
-        r, tick = self.r, self.e.elf.addr("minute_timer_cb") & ~1
-        cbs = [cb & ~1 for _, _, cb in r.timers.values()]
+        r, timers = self.r, [name for _, name in self.timers()]
         flags = {n: self.e.u8(self.e.elf.addr(n)) for n in ("eink_busy", "eink_pending",
                                                             "eink_wake_armed", "meas_pending")}
-        out = {"minute timers": cbs.count(tick) - 1, "BUSY events": r.panel.events,
+        out = {"minute timers": timers.count(MINUTE_CB) - 1, "BUSY events": r.panel.events,
                "basic messages": r.panel.queue, "advertising": r.stop_pending or r.refused,
-               "other timers": [hex(cb) for cb in cbs if cb != tick], **flags}
+               "other timers": [name for name in timers if name != MINUTE_CB],
+               "panel power": self.screen.powered, **flags}
         return {k: v for k, v in out.items() if v}
 
 
@@ -236,9 +237,9 @@ def scenario_day():
     r = d.r
     seen, want = d.start()
     check("day: the first picture, with the digit of the boot guard", seen == want, str(seen))
-    kinds, seen = d.new_updates(), look(d.screen)
+    kinds, seen = d.new_updates(), d.screen.seen()
     check("day: ... which goes with one full refresh at the end of the window",
-          kinds == ["partial", "full"] and seen == d.picture(), f"{kinds}, {seen}")
+          kinds == ["partial", "full"] and seen == d.want_picture(), f"{kinds}, {seen}")
     minutes, left = [], {}
     for n in range(1, 271):
         minutes.append(d.minute())
@@ -272,7 +273,7 @@ def scenario_day():
           f"{allocated} allocated, {sent} sent")
     diag = decode_diag(d.read("CTRL_IDX_DIAG_VAL"))
     refreshes = sum(2 if kind == "full" else 1 for _, kind, _ in d.screen.updates)
-    waits = {k: diag[k] for k in ("busy_end", "cap_end", "not_armed")}
+    waits = {k: diag[k] for k in COUNTERS}
     check("day: DIAG counts the refreshes that the panel saw, each ended by BUSY",
           waits == {"busy_end": refreshes, "cap_end": 0, "not_armed": 0} and refreshes > 270,
           f"{waits}, {refreshes} seen")
@@ -329,14 +330,14 @@ def scenario_client():
           f"{r.adv_starts[starts:]}, {r.adv_updates[updates:]}")
 
     d.disconnect()
-    got = [(t - r.now, bthome(adv)) for t, _, adv in r.adv_starts[starts:]]
+    got = [(t - r.now, decode_bthome(adv)) for t, _, adv in r.adv_starts[starts:]]
     check("client: it leaves: at once the last measurement is advertised, with its packet id",
-          got == [(0, d.advert())]
-          and d.advert()["packet"] == before[-1].want_advert["packet"] + 4, str(got))
+          got == [(0, d.want_advert())]
+          and d.want_advert()["packet"] == before[-1].want_advert["packet"] + 4, str(got))
     r.run_until(r.now + 5_000)
-    seen, kinds = look(d.screen), d.new_updates()
+    seen, kinds = d.screen.seen(), d.new_updates()
     check("client: ... the panel stays as it is until the next minute",
-          seen == d.picture() and not kinds, f"{kinds}, {seen}")
+          seen == d.want_picture() and not kinds, f"{kinds}, {seen}")
     d.ble = False
     after = [d.minute() for _ in range(31)]     # 4:32 to 5:02
     bad = wrong(after, picture_wrong) or wrong(after, updates_wrong) or wrong(after, advert_wrong)

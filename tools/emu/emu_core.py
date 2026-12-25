@@ -466,6 +466,8 @@ class Emu:
         if GPIO_REGS <= addr < GPIO_REGS + 0x100:
             v = self.gpio.read(addr - GPIO_REGS)
             if v is not None:
+                if self.mmio_log is not None and addr - GPIO_REGS in GPIO_PORT_BASE.values():
+                    self.mmio_log.append(("r", addr, v))    # Px_DATA: the levels of the pins
                 return v
         if addr == SYS_STAT_REG:
             return 0x00FF            # every power domain up, XTAL settled
@@ -490,8 +492,12 @@ class Emu:
                 self.mmio_log.append(("w", addr, value))
             self.i2c.write(addr - I2C_REGS, value & 0xFFFF)
             return
-        if GPIO_REGS <= addr < GPIO_REGS + 0x100 and self.gpio.write(addr - GPIO_REGS, value):
-            return
+        if GPIO_REGS <= addr < GPIO_REGS + 0x100:
+            n = len(self.events)
+            if self.gpio.write(addr - GPIO_REGS, value):
+                if self.mmio_log is not None and len(self.events) == n:
+                    self.mmio_log.append(("w", addr, value))    # no change: not in events
+                return
         if self.mmio_log is not None:
             self.mmio_log.append(("w", addr, value))
         # the register is the upper half of its word: a wider or narrower write reaches it too

@@ -22,11 +22,14 @@ by the rules in docs/behaviour.md (Measurement, Display), not by its own functio
   guard    present behaviour: the 2.4 V limit of the boot guard does not work after an ordinary
            power-on. The attempt is written after 1 s, the first measurement comes after 10 s. Only
            RESUME in the first second brings the measurement first: then the attempt is not
-           written, and neither is the survived mark.
+           written, and neither is the survived mark. After a reset that is no power-on the attempt
+           is written at once.
 
-On a MINIMAL image, which does not measure the battery, the test passes with 0 checks.
+On a MINIMAL image, which does not measure the battery, the test passes with 0 checks, but not
+with --batt-pct.
 
-Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_battery.py
+Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_battery.py [--batt-pct]
+--batt-pct: this has to be a BATT_PCT=1 image, so that `percent` cannot be left out unnoticed.
 """
 from __future__ import annotations
 
@@ -37,11 +40,10 @@ from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
-from fwboard import build_id, fcall, is_minimal
-from fwstatus import decode_boot_status, decode_diag
+from fwboard import build_id, is_minimal
+from fwstatus import decode_boot_status, decode_bthome, decode_diag
 from panel import Picture, Screen
-from test_faults import LONGEST_JOB_MS, bthome, look
-from test_recovery import PERIPH_T, RESULTS, SURVIVE_MS, Unit, check, finish
+from test_recovery import LONGEST_JOB_MS, PERIPH_T, RESULTS, SURVIVE_MS, Unit, check, finish
 from test_rtc import Bench, load_ids, record
 
 CURVE = ((2000, 0), (2390, 4), (2785, 28), (3000, 100))     # mV, percent; straight in between
@@ -72,16 +74,15 @@ class Row:
     diag: int                           # DIAG, mV
     advert: tuple[int, int]             # mV and percentage in the advertisement
     gatt: int                           # percentage, read by a client
-    low: bool                           # the sign is on the panel
-    shown: str                          # the percentage on the panel
+    seen: Picture | str                 # on the panel: the sign, the percentage; or an error
 
 
 class Battery(Bench):
     """A power-on boot with a battery of `mv`."""
 
     def __init__(self, name: str, mv: int):
-        super().__init__(f"battery-{name}", record(2, False))
-        self.r.e.devices.battery_mv = self.mv = mv
+        super().__init__(f"battery-{name}", record(2, False), battery_mv=mv)
+        self.mv = mv
         self.rows: list[Row] = []
         self.early: list[str] = []      # values that changed before the measurement
         self.with_percent = "batt_pct" in self.r.diag()["build_names"]
@@ -90,7 +91,7 @@ class Battery(Bench):
         """DIAG (mV) and the percentage as a client reads them, and the advertisement."""
         adv = self.r.adv_updates[-1][1] if self.r.adv_updates else b""
         diag = decode_diag(self.read("CTRL_IDX_DIAG_VAL"))
-        return diag["batt_mv"], bthome(adv), self.read("ENV_IDX_BATT_VAL")
+        return diag["batt_mv"], decode_bthome(adv), self.read("ENV_IDX_BATT_VAL")
 
     def start(self):
         """The first measurement, with the start of the peripherals."""
@@ -112,12 +113,8 @@ class Battery(Bench):
 
     def _note(self):
         diag, adv, gatt = self.says()
-        pic = look(self.screen)
-        if not isinstance(pic, Picture):
-            pic = Picture(battery=pic, percent=pic)     # an error: neither value is right
-        assert pic.battery in ("", "low"), pic.battery
         self.rows.append(Row(measured(self.mv), diag, (adv.get("mv", -1), adv.get("percent", -1)),
-                             gatt[0] if len(gatt) == 1 else -1, pic.battery == "low", pic.percent))
+                             gatt[0] if len(gatt) == 1 else -1, self.screen.seen()))
 
     # ---- what it has to be -------------------------------------------------------------------
     def averages(self) -> list[int]:
@@ -127,8 +124,14 @@ class Battery(Bench):
         return [sum(s) // len(s) for s in last]
 
     def signs(self) -> str:
-        """The sign after each measurement: L is on, a dot is off."""
-        return "".join("L" if row.low else "." for row in self.rows)
+        """The sign after each measurement: L is on, a dot is off, ? is anything else."""
+        return "".join({"": ".", "low": "L"}.get(row.seen.battery, "?")
+                       if isinstance(row.seen, Picture) else "?" for row in self.rows)
+
+    def errors(self) -> str:
+        """The first picture that cannot be read, for the text of a check."""
+        return next((f", measurement {n}: {row.seen}" for n, row in enumerate(self.rows, 1)
+                     if isinstance(row.seen, str)), "")
 
     def expected_signs(self) -> str:
         return "".join("L" if n >= SAMPLES and avg <= LOW_MV else "."
@@ -146,7 +149,8 @@ class Battery(Bench):
         return [f"{p} %" for p in out]
 
     def shown(self) -> list[str]:
-        return [row.shown for row in self.rows]
+        return [row.seen.percent if isinstance(row.seen, Picture) else row.seen
+                for row in self.rows]
 
 
 def scenario_curve():
@@ -175,7 +179,7 @@ def scenario_curve():
     half = len(down)
     check("curve: the sign comes on the way down and goes on the way up, by the average",
           b.signs() == b.expected_signs() and "L" in b.signs()[:half]
-          and b.signs()[-1] == ".", b.signs())
+          and b.signs()[-1] == ".", b.signs() + b.errors())
     check("curve: the panel shows the " + ("percentage of the average" if b.with_percent
                                            else "field of the percentage blank"),
           b.shown() == b.expected_shown(), " ".join(p.removesuffix(" %") for p in b.shown()))
@@ -189,7 +193,7 @@ def signs(name: str, what: str, want: str, first: int, *voltages: int):
     b.minutes(*voltages)
     ok = all(row.diag == row.mv for row in b.rows)
     check(what, ok and b.signs() == want == b.expected_signs(),
-          f"{b.signs()}, last average {b.averages()[-1]} mV")
+          f"{b.signs()}, last average {b.averages()[-1]} mV{b.errors()}")
     finish(b.u)
 
 
@@ -218,7 +222,7 @@ def scenario_noise():
     s = b.signs()
     changes = sum(x != y for x, y in zip(s, s[1:]))
     check("noise: 12 mV up and down around the limit: the sign follows the average each time",
-          s == b.expected_signs(), s)
+          s == b.expected_signs(), s + b.errors())
     check("noise: ... and so comes and goes many times in 45 minutes", changes >= 6,
           f"{changes} changes")
     finish(b.u)
@@ -253,9 +257,7 @@ def scenario_percent():
 
 
 def boot_status(r) -> dict:
-    buf = r.e.alloc(40)
-    fcall(r.e, "boot_guard_status", buf)
-    return decode_boot_status(r.e.read(buf, 34))
+    return decode_boot_status(r.dev.status(r.e))
 
 
 def scenario_guard():
@@ -278,15 +280,30 @@ def scenario_guard():
           f"{dev.counters()[2]}, DIAG {r.diag()['batt_mv']} mV, {st['flag_names']}")
     finish(b.u)
 
-    u = Unit("battery-cycles")
+    u = Unit("battery-cycles", battery_mv=2_300)
     for _ in range(3):
         r = u.boot()
-        r.e.devices.battery_mv = 2_300
         r.run_until(PERIPH_T + 1_990)
     marks, r = u.dev.counters()[2], u.boot()
     check("guard: ... so three short boots at 2.3 V count, and the other firmware comes back",
           marks == "xxx" and r.reset_at_boot and u.dev.next_bank(rom_releases_dpd=False).bank == 1,
           f"{marks}, {u.dev.next_bank(rom_releases_dpd=False)}")
+    finish(u)
+
+    u = Unit("battery-reset", battery_mv=2_300)
+    r = u.boot()
+    r.run_until(PERIPH_T + 5_000)
+    u.end(r)                                    # by the watchdog, the battery is measured
+    r = u.boot("wdog")
+    marks, mv, names = u.dev.counters()[2], r.diag()["batt_mv"], boot_status(r)["flag_names"]
+    r.run_until(PERIPH_T + SURVIVE_MS)
+    end = boot_status(r)["flag_names"]
+    check("guard: 2.3 V, a watchdog reset: the attempt is written at boot, before a measurement",
+          (marks, mv) == ("xx", 0) and "armed" in names and not {"por", "low_vbat"} & set(names),
+          f"{marks}, DIAG {mv} mV, {names}")
+    check("guard: ... this boot survives at the usual time, 2.3 V is measured, no low_vbat",
+          u.dev.counters()[2] == "xS" and r.diag()["batt_mv"] == measured(2_300)
+          and "survived" in end and "low_vbat" not in end, f"{u.dev.counters()[2]}, {end}")
     finish(u)
 
     # 2400 mV is read as 2398, 2402 mV as 2402
@@ -318,14 +335,22 @@ def main():
     print(f"build under test: {build_id()}")
     if is_minimal():
         print("  (no battery code in this build)")
+        if "--batt-pct" in sys.argv:
+            print("  FAIL: this is no BATT_PCT=1 image")
+            return 1
         print("\n0/0 checks passed")
         return 0
     load_ids()
     scenario_curve()
     scenario_sign()
     scenario_noise()
-    if "batt_pct" in Unit("battery-image").boot().diag()["build_names"]:
+    with_percent = "batt_pct" in Unit("battery-image").boot().diag()["build_names"]
+    if "--batt-pct" in sys.argv:
+        check("percent: this is a BATT_PCT=1 image", with_percent)
+    if with_percent:
         scenario_percent()
+    else:
+        print("\n(percent skipped: not a BATT_PCT=1 image)")
     scenario_guard()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

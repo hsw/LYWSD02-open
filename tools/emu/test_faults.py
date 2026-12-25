@@ -15,10 +15,12 @@ Scenarios, each for every fault from the boot on, the first one also for a silen
 sensor in the middle of a run:
   life      the boot survives at the usual time. The picture and the advertisement show what is
             left: "--:--" without the RTC, no temperature, humidity and face without the sensor. A
-            client connects, reads its values and DIAG, and leaves. No timer stays behind. After
-            the repair all is back with the next minute tick;
+            client connects, gets T/RH notifications if there is a measurement, reads its values
+            and DIAG, and leaves. No timer stays behind. After the repair all is back with the next
+            minute tick;
   upload    a client uploads an image across a minute tick with its display refresh: the image is
-            valid and the bootloader takes it, nothing else in the flash changed;
+            valid and the bootloader takes it, nothing else in the flash changed, and the reset
+            when the client leaves changes nothing at all;
   rollback  ROLLBACK after the peripherals started brings the other firmware back;
   cycles    and so do three power cycles, each cut in the 15 s after the peripherals started. The
             digit for the user counts down on the panel.
@@ -30,6 +32,7 @@ There is no watchdog here, so "no reset" says little about a wait that is too lo
 tick, the steps of its display job and the connection tick therefore have a budget each: the time
 that the kernel, and with it the connection, waits for them.
 
+Meant for images without BATT_PCT=1: the percentage on the panel is not expected here.
 MINIMAL image: it never touches the I2C block, the ADC or a pin of the panel (one check).
 
 Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_faults.py
@@ -44,22 +47,24 @@ from dataclasses import dataclass, replace
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
 from bootloader_model import select_boot_bank
-from devices import BATTERY_MV, Wave
+from devices import ADC_STEP_MV, BATTERY_MV, DRF_STEPS, Wave
 from fwboard import build_id, count_insns, is_minimal
-from fwstatus import decode_diag
-from panel import PanelError, Picture, Screen
-from test_recovery import NORMAL_SLOTS, PERIPH_T, RESULTS, SURVIVE_MS, Unit, check, finish
-from test_rtc import NO_TIME, Bench, epoch, load_ids, local, record
+from fwstatus import decode_bthome, decode_diag
+from panel import Picture, Screen
+from test_battery import measured, percentage
+from test_eink_busy import COUNTERS
+from test_recovery import (LONGEST_JOB_MS, NORMAL_SLOTS, PERIPH_T, RESULTS, SURVIVE_MS, Unit, check,
+                           finish)
+from test_rtc import (CLEAN_CB, IDX, MINUTE_CB, NO_TIME, Bench, epoch, load_ids, local,
+                      record)
 from test_suota_fw import RunRx, make_image, st_names
 
 TZ = 2
-LONGEST_JOB_MS = 9_000                  # a full refresh that waits for its time limits
 BLOCKED_MS = {"minute tick": 20, "display step": 70, "connection tick": 10}     # budgets
 CYCLES_PER_INSN, CYCLES_PER_MS = 1.8, 16_000    # Cortex-M0 at 16 MHz, the high end
 RTC_NO_ANSWER = 0xFF                    # DIAG byte 8
-ADC_STEP_MV = 4
-DRF_STEPS = (1, 4)                      # of a display job: they start a refresh
 BLOCK_BYTES = 512
+PERCENT = percentage(measured(BATTERY_MV))
 
 
 @dataclass(frozen=True)
@@ -76,29 +81,6 @@ NO_SENSOR = Fault("sensor silent", "no_sensor", sensor=False)
 FAULTS = (NO_RTC, NO_SENSOR, Fault("both silent", "absent", rtc=False, sensor=False),
           Fault("dead bus", "dead_bus", rtc=False, sensor=False),
           Fault("BUSY stuck low", stuck="low"), Fault("BUSY stuck high", stuck="high"))
-
-
-def bthome(adv: bytes) -> dict[str, int]:
-    """The objects of a BTHome v2 advertisement that consists of its service data only; none
-    if there is no advertisement."""
-    if not adv:
-        return {}
-    assert adv[0] == len(adv) - 1 and adv[1:5] == b"\x16\xd2\xfc\x40", adv.hex()
-    objects = {0x00: ("packet", "<B"), 0x01: ("percent", "<B"), 0x02: ("temperature", "<h"),
-               0x03: ("humidity", "<H"), 0x0C: ("mv", "<H")}
-    out, i = {}, 5
-    while i < len(adv):
-        name, fmt = objects[adv[i]]
-        out[name], = struct.unpack_from(fmt, adv, i + 1)
-        i += 1 + struct.calcsize(fmt)
-    return out
-
-
-def look(screen: Screen) -> Picture | str:
-    try:
-        return screen.read()
-    except PanelError as ex:
-        return str(ex)
 
 
 class Watch:
@@ -150,16 +132,13 @@ class Clock(Bench):
             self.r.panel.set_busy(True)
 
     def picture(self) -> Picture | str:
-        return look(self.screen)
-
-    def timers(self) -> list[str]:
-        """The running timers, by their callbacks."""
-        names = {self.e.elf.addr(n) & ~1: n for n in ("minute_timer_cb", "rc_timer_cb")}
-        return sorted(names.get(cb & ~1, hex(cb)) for _, _, cb in self.r.timers.values())
+        return self.screen.seen()
 
     def idle(self) -> bool:
-        """Only the timers of an idle clock run: the next minute, the end of the clean run."""
-        return self.timers() == ["minute_timer_cb", "rc_timer_cb"]
+        """Only the timers of an idle clock run: the next minute, the end of the clean run. The
+        panel is switched off."""
+        return sorted(name for _, name in self.timers()) == [MINUTE_CB, CLEAN_CB] \
+            and not self.screen.powered
 
     def blocked(self, until: int) -> dict[int, float]:
         """Run on; time -> how long the kernel was busy with what was due then, ms."""
@@ -176,9 +155,7 @@ class Clock(Bench):
 
     def next_tick(self) -> int:
         """When the next minute tick is due; a minute from now if none is."""
-        cb = self.e.elf.addr("minute_timer_cb") & ~1
-        return min((t for t, _, c in self.r.timers.values() if c & ~1 == cb),
-                   default=self.r.now + 60_000)
+        return next((t for t, name in self.timers() if name == MINUTE_CB), self.r.now + 60_000)
 
     def minute(self) -> tuple[int, dict[int, float]]:
         """The next minute tick with its display job: (when, blocked())."""
@@ -209,9 +186,10 @@ def scenario_life(f: Fault, boot: bool):
 
     def advert(adv: bytes, sensor: bool) -> bool:
         """It carries the battery, and the sensor's values only if they were measured."""
-        got = bthome(adv)
+        got = decode_bthome(adv)
         return got.keys() == {"packet", "percent", "mv"} | ({"temperature", "humidity"} if sensor
                                                             else set()) \
+            and got["percent"] == PERCENT \
             and abs(got["mv"] - BATTERY_MV) <= ADC_STEP_MV and (not sensor or (
                 got["temperature"], got["humidity"]) == (2010, 5800))
 
@@ -226,7 +204,7 @@ def scenario_life(f: Fault, boot: bool):
         good = b.picture()
         known = b.utc()
         b.break_it()
-    ticks, last = len(b.ticks), bthome(b.advert()[1])
+    ticks, last = len(b.ticks), decode_bthome(b.advert()[1])
     t, spent = b.minute()
     ok, seen = b.watch.used()
     check(f"life: {name}: the broken part was in use", ok, seen)
@@ -242,13 +220,15 @@ def scenario_life(f: Fault, boot: bool):
           f"ticks {b.ticks[ticks:]}, {b.picture()}")
     at, adv = b.advert()
     check("life: ... the advertisement goes on with the values that are left",
-          at == t + 100 and advert(adv, f.sensor) and bthome(adv)["packet"] == last["packet"] + 1,
-          f"at {at}: {bthome(adv)}")
+          at == t + 100 and advert(adv, f.sensor)
+          and decode_bthome(adv)["packet"] == last["packet"] + 1,
+          f"at {at}: {decode_bthome(adv)}")
     tick, steps = spent.pop(t, 0), list(spent.values())
     check("life: ... the kernel does not wait long for the tick and the steps of its display job",
           within("minute tick", [tick]) and within("display step", steps),
           f"{tick:.1f} ms, " + " ".join(f"{ms:.1f}" for ms in steps) + " ms")
-    check("life: ... no timer is left behind", b.idle(), str(b.timers()))
+    check("life: ... no timer is left behind, the panel is off", b.idle(),
+          f"{b.timers()}, powered: {b.screen.powered}")
 
     t = r.now
     b.connect()
@@ -257,21 +237,24 @@ def scenario_life(f: Fault, boot: bool):
           list(spent) == [t + 1_000, t + 2_000, t + 3_000]
           and within("connection tick", list(spent.values())),
           ", ".join(f"{ms:.1f} ms at +{at - t}" for at, ms in spent.items()))
+    th = struct.pack("<hB", 2010, 58)
+    check("life: ... with each of them a T/RH notification, none without the sensor",
+          b.notified == [(at, IDX["ENV_IDX_TH_VAL"], th) for at in spent if f.sensor],
+          str([(at - t, v.hex()) for at, _, v in b.notified]))
     # present behaviour: without an answer from the RTC the last known time, 0 if there never was
     # one; without the sensor 0.00 deg C and 0 %, also after good values: the format has no
     # "invalid", so a read cannot be told from a real measurement
     utc = epoch(dev.rtc.now()) if f.rtc else 0 if boot else known
     zone = 0 if boot and not f.rtc else TZ
     want = (struct.pack("<Ib", utc, zone),
-            struct.pack("<hB", *((2010, 58) if f.sensor else (0, 0))),
-            b"\xff", bytes([bthome(adv).get("percent", 0)]))
+            th if f.sensor else bytes(3), b"\xff", bytes([PERCENT]))
     got = tuple(b.read(f"ENV_IDX_{v}_VAL") for v in ("TIME", "TH", "UNITS", "BATT"))
     check("life: ... it reads the clock, the measurement, the unit and the battery", got == want,
           " ".join(v.hex() for v in got))
     d = decode_diag(b.read("CTRL_IDX_DIAG_VAL"))
     refreshes = sum(s in DRF_STEPS for _, s, _ in r.panel.steps)
     ends = {"low": "cap_end", "high": "not_armed"}.get(f.stuck, "busy_end")
-    waits = {k: d[k] for k in ("busy_end", "cap_end", "not_armed")}
+    waits = {k: d[k] for k in COUNTERS}
     check("life: ... and DIAG, which names the fault: RTC, how the refresh waits ended",
           d["rtc_vl"] == (RTC_NO_ANSWER if boot and not f.rtc else 0)
           and waits == {**dict.fromkeys(waits, 0), ends: refreshes}
@@ -292,7 +275,7 @@ def scenario_life(f: Fault, boot: bool):
           b.picture() == face(True, True) and advert(adv, True) and b.idle() and b.tick_aligned()
           and after["busy_end"] > d["busy_end"]
           and [after[k] for k in ("cap_end", "not_armed")] == [d["cap_end"], d["not_armed"]],
-          f"{b.picture()}, {bthome(adv)}")
+          f"{b.picture()}, {decode_bthome(adv)}")
     finish(b.u)
 
 
@@ -304,30 +287,38 @@ def scenario_upload(f: Fault):
     tick = b.next_tick()
     r.run_until(tick - 3_000)
     b.connect()
-    steps, rx = len(r.panel.steps), RunRx(r)
+    n, rx = len(b.screen.updates), RunRx(r)
     sts = rx.upload(make_image(16_000), block=BLOCK_BYTES)
     ok, seen = b.watch.used()
     check(f"upload: {f.name}: the broken part was in use", ok, seen)
-    # partial refresh: step 1 starts it, step 2 comes when it is over
-    at = {step: t for t, step, _ in r.panel.steps[steps:]}
-    start, end = at.get(1, 0), at.get(2, 0)
+    # the refresh as the panel got it, not the steps of the job
+    updates = [(t - r.panel.wave.rise[kind], t) for t, kind, _ in b.screen.updates[n:]
+               if kind == "partial"]
+    start, end = updates[0] if len(updates) == 1 else (0, 0)
     during = [t for t in rx.blocks if start < t < end]
     check("upload: ... a minute tick and a refresh fall into it, blocks arrive during the refresh",
-          rx.blocks[0] < tick < start < end < rx.blocks[-1] and during and b.ticks[-1] == tick,
-          f"blocks {rx.blocks[0]}..{rx.blocks[-1]}, tick {tick}, refresh {start}..{end}")
+          rx.blocks[0] < tick < start < end < rx.blocks[-1] and during and b.ticks[-1] == tick
+          and not b.screen.powered,
+          f"blocks {rx.blocks[0]}..{rx.blocks[-1]}, tick {tick}, refresh {start}..{end}, "
+          f"powered: {b.screen.powered}")
     d = select_boot_bank(rx.flash, rom_releases_dpd=False)
     check("upload: ... it completes, the image is valid and selected",
+          # IMG_STARTED, then CMP_OK for each block and for IMG_END
           sts == [0x10] + [0x02] * (len(rx.blocks) + 1) and d.bank == 2
           and d.headers[2].version == "9.9.9-emu", f"{st_names(sts[-1:])}, {d}")
     check("upload: ... nothing outside our bank was written or refused",
           rx.ops() and not rx.outside_window() and not rx.protected_intact() and not rx.refused(),
           f"{len(rx.ops())} operations, {rx.protected_intact()}, refused {rx.refused()}")
+    uploaded, n = bytes(rx.flash.data), len(rx.ops())
     rx.mem_dev(0xFD000000)                      # REBOOT: at the disconnect
     before = list(r.e.resets)
     with r.e.reset_expected():
         b.disconnect()
     check("upload: ... the client leaves: a reset, with the flash awake",
           not before and [dpd for _, dpd in r.e.dpd_at_reset] == [False], f"{r.e.dpd_at_reset}")
+    ops = rx.ops()[n:]
+    check("upload: ... which, with the request for it, left the flash as it was after the upload",
+          not ops and bytes(rx.flash.data) == uploaded, f"{len(ops)} operations {ops[:2]}")
 
 
 def scenario_rollback(f: Fault):
@@ -358,7 +349,7 @@ def scenario_cycles(f: Fault):
         watch, screen = Watch(r, f), Screen(r)
         r.run_until(PERIPH_T + 1_990)           # 12 s: too early for the survived mark
         used.append(watch.used())
-        pic = look(screen)
+        pic = screen.seen()
         hints.append(pic.hint if isinstance(pic, Picture) else pic)
     check(f"cycles: {f.name}: the broken part was in use in each of three boots of 12 s",
           all(ok for ok, _ in used), used[-1][1])
@@ -373,15 +364,17 @@ def scenario_cycles(f: Fault):
 
 
 def scenario_minimal():
-    print("\n== MINIMAL: no device is touched ==")
+    print("\n== MINIMAL: no device is touched, from the reset on ==")
     u = Unit("minimal", "dead_bus")
     r = u.boot()
     r.run_until(60_000)
     r.connect()
     r.run_until(120_000)
     r.disconnect()
+    # its early boot sets up the pins of the flash only, so nothing is allowed there either
+    access = r.early_access + r.periph_access
     check("MINIMAL: dead bus: survived, a client comes and goes, no access to I2C, ADC or panel",
-          r.survived() and not r.periph_access, f"{r.dev.counters()[2]}, {r.periph_access[:3]}")
+          r.survived() and not access, f"{r.dev.counters()[2]}, {access[:3]}")
 
 
 def main():

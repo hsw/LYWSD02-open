@@ -18,7 +18,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from devices import Wave
 from emu_core import Emu
 
 # ------------------------------------------------------------------------------------
@@ -28,6 +27,7 @@ from emu_core import Emu
 PINS = {(1, 0): "CS", (1, 1): "BS", (2, 2): "RST", (2, 3): "SDA", (2, 4): "SCL", (0, 7): "AUX"}
 BUS = ("CS", "SDA", "SCL")
 PINS_A1 = {(2, 2): "CS", (1, 0): "SDA", (1, 1): "SCL", (2, 4): "RST", (0, 7): "AUX", (2, 3): "NC"}
+WF, LN, W2, W3, A1 = 0, 1, 2, 3, 6     # panel types, as in the hardware record
 
 
 @dataclass(frozen=True)
@@ -40,11 +40,11 @@ class Panel:
 
 
 PANELS = {
-    0: Panel("WF", "disp_render_segments"),
-    1: Panel("LN", "disp1_send_frame", exact=True),
-    2: Panel("W2", "disp_render_segments"),
-    3: Panel("W3", "disp_render_segments"),
-    6: Panel("A1", "disp_t6_build_segment_buf", pins=PINS_A1, exact=True,
+    WF: Panel("WF", "disp_render_segments"),
+    LN: Panel("LN", "disp1_send_frame", exact=True),
+    W2: Panel("W2", "disp_render_segments"),
+    W3: Panel("W3", "disp_render_segments"),
+    A1: Panel("A1", "disp_t6_build_segment_buf", pins=PINS_A1, exact=True,
              word_pins="CS SDA SCL RST=1 NC=0"),
 }
 
@@ -333,6 +333,10 @@ COMMANDS = {0x04: 0, 0x00: 1, 0x01: 2, 0x03: 1, 0x30: 1, 0x15: 3, 0x20: 15, 0x23
 PON, POF, PFS, PLANE, OLD_PLANE, DRF = 0x04, 0x02, 0x03, 0x18, 0x1C, 0x12
 # refresh mode (PFS) and the byte after the 17 of the image -> the waveform, as in Wave.rise
 PASSES = {(0x06, 0xFF): "partial", (0x00, 0xFF): "full1", (0x00, 0x00): "full2"}
+# ... and what it needs besides the mode and the image: registers and waveform tables
+FULL_SETTINGS = {0x00, 0x01, 0x30, 0x20, 0x23, 0x26}
+SETTINGS = {"partial": FULL_SETTINGS | {0x15, 0x24, 0x25}, "full1": FULL_SETTINGS,
+            "full2": FULL_SETTINGS}
 KEPT_ACCESSES = 1000
 
 
@@ -341,13 +345,19 @@ class Screen:
 
     Each refresh puts the frame of its image write on the glass when its waveform is over, which
     takes the times of the run's Wave, whatever the BUSY line says. A reset or a power-off
-    before that ends it: the old picture stays. The first pass of a full refresh leaves the
-    negative, which nobody can read, until the second one is over. The ghosts of a wrong old
-    plane (1C) are not modelled; test_eink_diff.py and test_eink_panels.py check that plane.
+    before that ends it: the old picture stays. A reset while the panel still has power is a
+    PanelError: the clock always switches it off after a refresh, or the panel drains the
+    battery. A test that ends a job early says so with cut_off().
+
+    The first pass of a full refresh leaves the negative, which nobody can read, until the
+    second one is over; a second pass that does not follow its own first one is a PanelError, so
+    a "full" in `updates` is two refreshes. A refresh needs all its settings and
+    waveform tables, but their values do not count here, nor do the ghosts of a wrong old plane
+    (1C); test_eink_diff.py and test_eink_panels.py check both.
 
     Words that the panel cannot understand are a PanelError as soon as they are looked at: a bit
-    or a word missing or too much, a pin that is not driven. That is at the next step of the
-    display job, or in read(), frame or updates.
+    or a word missing or too much, data without a command, a pin that is not driven.
+    That is at the next step of the display job, or in read(), frame or updates.
 
     What it has looked at is taken out of Emu.events, and only the first entries stay in
     Run.periph_access: one hour of the clock has 450,000 events. So no other check of the same
@@ -360,9 +370,10 @@ class Screen:
         self._updates: list[tuple[int, str, bytes]] = []
         self._registers: dict[int, list[int]] = {}      # commands since the last power-off
         self._running: tuple[int, str, bytes] | None = None     # (end, pass, frame)
+        self._since: list[str] = []             # off, reset, on: since the last first pass ended
+        self._cut_off = False
         r._scan()
-        self._state = panel_state(r.e)          # and the time, for the events from here on
-        self._t = r.now
+        self._mark()
         for func in ("eink_init", "eink_job_step"):     # all that sends words or resets
             r.e.probe(r.e.elf.addr(func), lambda _em: self._look())
 
@@ -380,43 +391,72 @@ class Screen:
         self._look()
         return self._updates
 
+    @property
+    def powered(self) -> bool:
+        """The panel has power: from the power-on to the power-off or a reset."""
+        self._look()
+        return PON in self._registers
+
+    def cut_off(self):
+        """The job that ran until now does not go on: its power may stay on until a reset."""
+        self._cut_off = self.powered
+
     def read(self) -> Picture:
         frame = self.frame
         if frame is None:
             raise PanelError("no picture yet")
         return read_picture(frame)
 
+    def seen(self) -> Picture | str:
+        """read(), or the text of its error: equal to no picture."""
+        try:
+            return self.read()
+        except PanelError as ex:
+            return str(ex)
+
     # ---- the wire --------------------------------------------------------------------------
+    def _mark(self):
+        """The pins, the time and the times of a refresh, for the events from here on."""
+        self._state, self._t = panel_state(self.r.e), self.r.now
+        self._rise = dict(self.r.panel.wave.rise)
+
     def _look(self):
         """Take the events since the last call: what the panel got at the time self._t."""
         r, e = self.r, self.r.e
         r._scan()                               # Run reads them first
         del r.periph_access[KEPT_ACCESSES:]
-        events, at = [self._state] + e.events[self.start:], self._t
+        events, at, rise = [self._state] + e.events[self.start:], self._t, self._rise
         del e.events[self.start:]
         r.ev0 = self.start
-        self._state, self._t = panel_state(e), r.now
+        self._mark()
         command: list[int] = []                 # and its data
         for t in decode(events)[0]:
             if t.kind == "badword":
                 raise PanelError(f"at {at} ms: a word of {len(t.val)} bits")
             if t.kind not in ("cmd", "data", "reset"):
                 continue
-            lost = "RST" not in t.pins.split() if t.kind == "reset" else t.pins != PANELS[0].word_pins
+            lost = "RST" not in t.pins.split() if t.kind == "reset" \
+                else t.pins != PANELS[WF].word_pins
             if lost:
                 raise PanelError(f"at {at} ms: a {t.kind} with only these pins driven: {t.pins}")
             if t.kind == "data":
+                if not command:
+                    raise PanelError(f"at {at} ms: a data word {t.val:02X} without a command")
                 command.append(t.val)
                 continue
-            self._execute(at, command)
+            self._execute(at, command, rise)
             command = [t.val] if t.kind == "cmd" else []
             if t.kind == "reset":
-                self._power_down(at)
-        self._execute(at, command)
+                self._reset(at)
+                self._since.append("reset")
+        self._execute(at, command, rise)
+        _, levels, driven = self._state
+        if "RST" in driven and not levels["RST"]:       # decode() tells of it when it ends
+            self._reset(at)
         self._settle(r.now)
 
-    def _execute(self, at: int, command: list[int]):
-        """A command with its data, sent at the time `at`."""
+    def _execute(self, at: int, command: list[int], rise: dict[str, int]):
+        """A command with its data, sent at the time `at`; rise: Wave.rise at that time."""
         if not command:
             return
         op, *data = command
@@ -425,30 +465,50 @@ class Screen:
         if op != PON and PON not in self._registers:
             raise PanelError(f"at {at} ms: command {op:02X} without a power-on")
         self._registers[op] = data
-        if op == DRF:
+        if op == PON:
+            self._since.append("on")
+        elif op == DRF:
             if not {PFS, PLANE, OLD_PLANE} <= self._registers.keys():
                 raise PanelError(f"at {at} ms: a refresh without its mode or an image")
             *image, pad = self._registers[PLANE]
             what = PASSES.get((*self._registers[PFS], pad))
             if what is None:
                 raise PanelError(f"at {at} ms: a refresh of an unknown kind")
+            missing = SETTINGS[what] - self._registers.keys()
+            if missing:
+                raise PanelError(f"at {at} ms: a refresh without the settings "
+                                 + " ".join(f"{op:02X}" for op in sorted(missing)))
             self._settle(at)
-            wave = self.r.panel.wave if self.r.panel else Wave()
-            self._running = at + wave.rise[what], what, bytes(image)
+            # a new update begins with a reset more: the negative of one that was given up
+            # does not count
+            if what == "full2" and (self._since != ["off", "reset", "on"]
+                                    or self._frame != bytes(v ^ 0xFF for v in image)):
+                raise PanelError(f"at {at} ms: a second pass, but not after the first one")
+            self._running = at + rise[what], what, bytes(image)
         elif op == POF:
             if DRF not in self._registers:
                 raise PanelError(f"at {at} ms: a power-off without a refresh")
             self._power_down(at)
+            self._since.append("off")
+
+    def _reset(self, at: int):
+        forgotten = PON in self._registers and not self._cut_off
+        self._power_down(at)
+        if forgotten:
+            raise PanelError(f"at {at} ms: a reset, but no power-off before it")
 
     def _power_down(self, at: int):
         self._settle(at)
         self._running = None
         self._registers = {}
+        self._cut_off = False
 
     def _settle(self, now: int):
         """The refresh that runs is over if its time is."""
         if self._running and self._running[0] <= now:
             end, what, self._frame = self._running
             self._running = None
-            if what != "full1":
+            if what == "full1":
+                self._since = []
+            else:
                 self._updates.append((end, what.rstrip("2"), self._frame))

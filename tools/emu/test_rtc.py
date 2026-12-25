@@ -69,10 +69,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
 import i2cmodel as im
+from devices import Wave
 from emu_core import dwarf_lookup, pack_struct
 from fwboard import build_id, default_handler, is_minimal, msg_handler, our_elf
-from devices import Wave
 from i2cmodel import Bm8563, DwI2c
+from panel import A1, LN, WF
 from test_recovery import ATT_ERR_APP_ERROR, PERIPH_T, RESULTS, Unit, check, finish
 
 SEC, YEAR = 0x02, 0x08                  # the time registers
@@ -88,9 +89,10 @@ START = dt.datetime(2026, 12, 24, 12, 34, 20)
 WRITE_T = PERIPH_T + 45_000 - 10
 NEW_T = dt.datetime(2027, 1, 31, 23, 59, 30)    # ... and sets this time
 CONN_TICK_MS = 1000
+# timers of an idle clock: the next minute, the end of the clean run
+MINUTE_CB, CLEAN_CB = "minute_timer_cb", "rc_timer_cb"
 MEASURE = 0x7866                        # the SHTC3 command
 CUSTS1_TASK, CUSTS1_HDL = 20, 0x30      # any task number and first handle for the profile
-WF, LN, A1 = 0, 1, 6                    # panel types; 4 is not driven
 PTYPE = int(sys.argv[sys.argv.index("--type") + 1]) if "--type" in sys.argv else WF
 IDX: dict[str, int] = {}                # attribute indexes, message and task ids, from DWARF
 
@@ -113,9 +115,9 @@ class Bench:
     """One power-on boot with RTC and SHTC3 on the bus; the peripherals start at PERIPH_T."""
 
     def __init__(self, name: str, rec: bytes, start: dt.datetime = START, vl: bool = False,
-                 ptype: int = PTYPE, fault: str = "", wave: Wave | str | None = "measured"):
-        """fault, wave: of the Unit."""
-        self.u = Unit(f"rtc-{name}", fault, wave, hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
+                 ptype: int = PTYPE, **unit):
+        """unit: options of the Unit (fault, wave, battery_mv)."""
+        self.u = Unit(f"rtc-{name}", hwcfg=bytes([0xF2, ptype << 4]) + bytes(7), **unit)
         r = self.r = self.u.boot()
         e = self.e = r.e
         rtc = self.rtc = e.devices.rtc
@@ -209,25 +211,32 @@ class Bench:
         """Time to the next minute tick."""
         return self.r.timers[self.e.u8(self.e.elf.addr("minute_timer"))][0] - self.r.now
 
+    def timers(self) -> list[tuple[int, str]]:
+        """The running timers of the application: (when due, callback), the next one first."""
+        names = {self.e.elf.addr(n) & ~1: n for n in (MINUTE_CB, CLEAN_CB)}
+        return sorted((t, names.get(cb & ~1, hex(cb))) for t, _, cb in self.r.timers.values())
+
     def tick_aligned(self) -> bool:
         """One minute tick is due, just after the full minute of the RTC."""
-        cb = self.e.elf.addr("minute_timer_cb") & ~1
-        return [t[2] & ~1 for t in self.r.timers.values()].count(cb) == 1 and \
+        return [name for _, name in self.timers()].count(MINUTE_CB) == 1 and \
             0 <= self.tick_ms() - (60 - self.rtc.now().second) * 1000 <= 100
 
     def _profile(self):
         """The profile task as after its creation, the kernel's messages, and the stored
         values. `sent` gets (t, attribute, value) of every value that the application sends
-        to the profile task to store, and (t, -message id, b"") of every other message."""
+        to the profile task to store, and (t, -message id, b"") of every other message.
+        `notified` gets (t, attribute, value) of every value it sends there as a notification
+        for the client (connection index 0), whether or not the client has asked for them."""
         e, size = self.e, 128
         self.sent: list[tuple[int, int, bytes]] = []
+        self.notified: list[tuple[int, int, bytes]] = []
         self.queue: list[tuple[int, int, bytes]] = []   # (message id, destination, parameters)
         self.answers: list[tuple[int, int]] = []        # (handle, status)
         self.values: dict[int, bytes] = {}              # by handle
         self.param = e.alloc(size)
         self.msg, _ = dwarf_lookup(e.elf.path, ("custs1_task.c",), structs=(
-            "custs1_env_tag", "custs1_val_set_req", "gattc_write_req_ind", "gattc_write_cfm",
-            "ke_msg_handler", "ke_state_handler", "attm_elmt", "attm_att_desc"))
+            "custs1_env_tag", "custs1_val_set_req", "custs1_val_ntf_ind_req", "gattc_write_req_ind",
+            "gattc_write_cfm", "ke_msg_handler", "ke_state_handler", "attm_elmt", "attm_att_desc"))
         s, _ = dwarf_lookup(e.elf.path, ("prf.c",), structs=("prf_task_env",))
         env = e.alloc(self.msg["custs1_env_tag"]["__size__"][0])
         e.write(env, pack_struct(self.msg["custs1_env_tag"], {      # prf_env: two task numbers
@@ -235,15 +244,18 @@ class Bench:
             "max_nb_att": e.u16(e.elf.addr("custs1_att_max_nb"))}))
         e.write(e.elf.addr("prf_env"), pack_struct(s["prf_task_env"], {
             "env": env, "task": CUSTS1_TASK, "id": IDX["TASK_ID_CUSTS1"]}))
-        buf, ids = e.alloc(size), []
+        free, allocated = [e.alloc(size) for _ in range(4)], {}
 
         def alloc(em):                  # (id, destination, source, parameter length)
             assert em.arg(3) <= size
-            ids.append((em.arg(0) & 0xFFFF, em.arg(1) & 0xFFFF, em.arg(3)))
+            buf = free.pop()
+            allocated[buf] = em.arg(0) & 0xFFFF, em.arg(1) & 0xFFFF, em.arg(3)
             return buf
 
-        def send(_em):
-            msg, to, n = ids[-1]
+        def send(em):                   # (what alloc() returned): anything else is a KeyError
+            buf = em.arg(0)
+            msg, to, n = allocated.pop(buf)
+            free.append(buf)
             self.queue.append((msg, to, e.read(buf, n)))
             if msg == IDX["CUSTS1_VAL_SET_REQ"]:
                 m = self.msg["custs1_val_set_req"]
@@ -251,6 +263,11 @@ class Bench:
                                   e.read(buf + m["value"][0], e.u16(buf + m["length"][0]))))
             else:
                 self.sent.append((self.r.now, -msg, b""))
+            m = self.msg["custs1_val_ntf_ind_req"]
+            if (msg, to) == (IDX["CUSTS1_VAL_NTF_REQ"], CUSTS1_TASK) \
+                    and e.u8(buf + m["conidx"][0]) == 0 and e.u8(buf + m["notification"][0]) == 1:
+                self.notified.append((self.r.now, e.u16(buf + m["handle"][0]),
+                                      e.read(buf + m["value"][0], e.u16(buf + m["length"][0]))))
 
         def store(em):                  # (handle, length, offset, value); 0 = no error
             assert em.arg(2) == 0
@@ -885,7 +902,7 @@ def scenario_back(ptype: int):
 
 
 def scenario_back_no_panel():
-    b = Bench("back-no-panel", record(-7, True), ptype=4)
+    b = Bench("back-no-panel", record(-7, True), ptype=4)      # a type that is not driven
     b.r.run_until(WRITE_T)
     tick = b.r.timers[b.e.u8(b.e.elf.addr("minute_timer"))]
     b.connect()
@@ -1007,12 +1024,14 @@ def load_ids():
     """Fill IDX, which Bench needs."""
     _, enums = dwarf_lookup(our_elf().path, ("app_gatt.c",),
                             enumerators=("ENV_IDX_TIME_VAL", "ENV_IDX_UNITS_VAL", "ENV_IDX_TH_VAL",
-                                         "ENV_IDX_BATT_VAL", "CTRL_IDX_CMD_VAL", "CTRL_IDX_DIAG_VAL"))
+                                         "ENV_IDX_BATT_VAL", "CTRL_IDX_CMD_VAL",
+                                         "CTRL_IDX_DIAG_VAL"))
     IDX.update(enums)
     _, enums = dwarf_lookup(our_elf().path, ("custs1_task.c",),
-                            enumerators=("CUSTS1_VAL_SET_REQ", "CUSTS1_VAL_WRITE_IND",
-                                         "GATTC_WRITE_REQ_IND", "GATTC_WRITE_CFM",
-                                         "TASK_ID_CUSTS1", "TASK_GATTC", "TASK_APP"))
+                            enumerators=("CUSTS1_VAL_SET_REQ", "CUSTS1_VAL_NTF_REQ",
+                                         "CUSTS1_VAL_WRITE_IND", "GATTC_WRITE_REQ_IND",
+                                         "GATTC_WRITE_CFM", "TASK_ID_CUSTS1", "TASK_GATTC",
+                                         "TASK_APP"))
     IDX.update(enums)
     _, enums = dwarf_lookup(our_elf().path, ("app_task.c",),
                             enumerators=("GAPC_CONNECTION_REQ_IND", "GAPC_DISCONNECT_IND",

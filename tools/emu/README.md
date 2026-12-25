@@ -85,7 +85,8 @@ LYWSD02_ELF=fw/out-min/lywsd02-rec.elf uv run --script tools/emu/test_bootloader
 
 `test_eink_diff.py` needs the FULL build (the MINIMAL build has no display code). The other suites
 that need a device pass with 0 checks on MINIMAL; `test_faults.py` has one check there: no device
-is touched. The percentage on the panel, in `test_battery.py`, needs a `BATT_PCT=1` build.
+is touched. The percentage on the panel, in `test_battery.py`, needs a `BATT_PCT=1` build;
+`test_devices.py`, `test_faults.py` and `test_day.py` are for builds without it.
 
 The tests exit with status 0 only if every check passes.
 
@@ -102,7 +103,7 @@ The tests exit with status 0 only if every check passes.
 | `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
 | `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
 | `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop`, `Client`, a connected central: ATT requests to the ROM's server, no radio and no L2CAP, and `Stack`: packets from the link layer up |
-| `fwstatus.py` | decoders for BOOT_STATUS (format 1/2) and DIAG (format 1/2/3/4) |
+| `fwstatus.py` | decoders for BOOT_STATUS (format 1/2), DIAG (format 1/2/3/4) and the BTHome advertisement |
 | `test_boot_guard.py` | boot-guard scenarios over persistent flash, fault injection, survived gating |
 | `test_bootloader.py` | the clock's own bootloader against `bootloader_model.py`, then our image from its reset vector: power-on, watchdog resets, rollback |
 | `test_suota_fw.py` | the real SDK SUOTA receiver against the flash firewall and the SUOTA layer; DUMP handlers |
@@ -136,7 +137,7 @@ The tests exit with status 0 only if every check passes.
 | Guard (both modes) | a peripheral or BLE register (the SPI flash controller excepted: it is a modelled device) read 200 000 times with the same value and no MMIO write in between stops the run with `PollingLoop`; a call that uses up its instruction budget (`max_insns`, 20 M) raises `EmuError`. Both messages name the PC and its symbol (ROM symbol in ROM mode, else the ELF function), e.g. `MMIO polling loop: pc=0x7f0c8be (ROM ea_time_get_slot_rounded+0x6) read 0x400000fc = 0x1 200000 times`. `Emu.call(timeout_s=…)` adds a wall-clock limit |
 | Stack | the image's own `__StackTop` (from the ELF), so emulated calls do not overwrite the retained sections |
 | Peripheral access trace | `Emu.mmio_log` (optional): every register access outside the SPI controller and the GPIO model |
-| Stubbed SysRAM functions | ours: `arch_printf` (captured; absent in MINIMAL / NO_PRINTF builds), `patch_func` (ROM patch unit; off mode only, it runs natively in ROM mode), `hal_delay_us/ms` (recorded, the fake clock advances; absent in MINIMAL), `platform_reset_func` (reset); in `test_suota_fw.py` also `suotar_send_status_update_req` / `suotar_send_mem_info_update_req` (they allocate kernel messages; recorded), `user_app_adv_start` and `app_easy_timer` (recorded; `Rx.run_timers()` calls the callbacks: the background CRC check); in the gating scenario `app_easy_timer` (recorded, returns a handle). Stock: `arch_printf`, `arch_printf_process`, `app_easy_timer` (records the delay and callback; the harness calls the callback after advancing the fake clock), `disp_t0_delay`/`disp_t0_long_delay` (recorded; see below) |
+| Stubbed SysRAM functions | ours: `arch_printf` (captured; absent in MINIMAL / NO_PRINTF builds), `patch_func` (ROM patch unit; off mode only, it runs natively in ROM mode), `hal_delay_us/ms` (recorded, the fake clock advances; absent in MINIMAL), `platform_reset_func` (reset); in a `test_recovery.Run` the kernel timers and the SDK's advertising calls (a model of each), `default_app_on_init` (nothing), the ROM's `ke_msg_alloc` / `ke_msg_send` (one buffer, and the message is dropped: `test_rtc.Bench` delivers them), and with a panel `arch_ble_force_wakeup` (nothing) and the ROM's `ke_msg_send_basic` (`PanelBusy` delivers the message to `TASK_APP`); in `test_suota_fw.py` also `suotar_send_status_update_req` / `suotar_send_mem_info_update_req` (they allocate kernel messages; recorded), `user_app_adv_start` and `app_easy_timer` (recorded; `Rx.run_timers()` calls the callbacks: the background CRC check); in the gating scenario `app_easy_timer` (recorded, returns a handle). Stock: `arch_printf`, `arch_printf_process`, `app_easy_timer` (records the delay and callback; the harness calls the callback after advancing the fake clock), `disp_t0_delay`/`disp_t0_long_delay` (recorded; see below) |
 
 ### The devices
 
@@ -166,7 +167,8 @@ How to break a part:
 | from the reset on | `Unit(name, fault="no_rtc")`, the name of one of these methods; it holds for every boot of this unit |
 | one kind of transfer fails | `refuse` of a chip; `nack`, `refuse_readback` of the RTC (`i2cmodel.py`) |
 | BUSY stuck, late or with a glitch | `Unit(name, wave=Wave(stuck="low"))`; `stuck="high"`, `rise`, `glitch`, `race`; in a run `Run.panel.wave` |
-| the test drives BUSY itself | `Unit(name, wave=None)`, or `Run.panel.set_busy()` with a stuck line |
+| the test drives BUSY itself | `Unit(name, wave=Wave(stuck="low"))` or `"high"`, then `Run.panel.set_busy()` |
+| a weak battery from the reset on | `Unit(name, battery_mv=2300)`; in a run `Emu.devices.battery_mv` |
 
 A bare `Emu()` has none of these devices. It is for code that needs none: the stock side of
 `test_eink_diff.py`, the clock's own bootloader, the start-up code alone.
@@ -176,8 +178,10 @@ What the panel shows: make a `panel.Screen(run)` right after `Unit.boot()`. `Scr
 finished updates with their time and kind. A refresh counts when its waveform is over; one that is cut
 off leaves the old picture. `Screen` reads the words on the wire by `docs/eink-segment-map.md`, not
 through our driver's tables, so an error in those shows. A damaged word, or segments that form no digit
-or sign, raise `PanelError`; so does a `read()` in the middle of a full refresh. It takes what it has
-read out of `Emu.events` (450,000 events an hour), so other checks of the same run cannot use them.
+or sign, raise `PanelError`; so does a `read()` in the middle of a full refresh (`Screen.seen()` returns
+the text of the error instead), and a reset of a panel that was not switched off after its refresh. A
+test that ends a job early calls `Screen.cut_off()` first. `Screen` takes what it has read out of
+`Emu.events` (450,000 events an hour), so other checks of the same run cannot use them.
 
 ### Chip resets
 
@@ -512,7 +516,8 @@ BLE is "up" after `user_app_adv_start()` with `db_ok` set. Connections call
 `recovery_on_connect/disconnect()`, commands go through `app_gatt_validate_write()`. The
 peripheral start is the real `app_main_periph_init()`. Peripheral access = any I2C
 (`0x500013xx`) or GPADC (`0x500015xx`) register access, or a level/mode change on an
-e-ink, I2C or sensor-power pin, after `periph_init()` returned. Between boots only the
+e-ink, I2C or sensor-power pin, after `periph_init()` returned (`Run.early_access` has the ones
+before that: the I2C pins in FULL, none in MINIMAL). Between boots only the
 uninit retained section is carried over (non-power-on resets), after checking it lies
 outside the bootloader's RAM (0x07FD4000–0x07FD7FFF) and the image, and above the stack.
 A crash = the run stops; the next boot is a watchdog reset with the RAM mark "running".
@@ -653,8 +658,8 @@ scenario first proves that the broken part was in use.
 
 | Scenario | Checked |
 |---|---|
-| life | the boot survives at the usual time; panel and advertisement show what is left (`--:--` without the RTC, no temperature, humidity and face without the sensor); a client connects, reads and leaves; no timer stays behind; after the repair all is back with the next minute tick |
-| upload | an SUOTA upload across a minute tick with its refresh: the image is valid and the bootloader takes it |
+| life | the boot survives at the usual time; panel and advertisement show what is left (`--:--` without the RTC, no temperature, humidity and face without the sensor); a client connects, gets T/RH notifications if there is a measurement, reads and leaves; no timer stays behind; after the repair all is back with the next minute tick |
+| upload | an SUOTA upload across a minute tick with its refresh: the image is valid and the bootloader takes it; the reset at the disconnect leaves the flash alone |
 | rollback | `ROLLBACK` after the peripherals started brings the other firmware back |
 | cycles | so do three power cycles, each cut in the 15 s after the peripherals started |
 
@@ -671,12 +676,14 @@ The expected values are computed in the test from the voltage, by the rules in `
   follow at each measurement, the percentage follows its curve.
 - The battery sign is on when the average of the last six samples is 2570 mV or less, and never before
   the sixth one.
-- The percentage on the panel has a hysteresis of 2 (`BATT_PCT=1` image; `verify.sh` uses the
-  `UART_LOG` one, which has it. In other images the field stays blank).
+- The percentage on the panel has a hysteresis of 2. This needs a `BATT_PCT=1` image; `verify.sh` runs
+  it on its `log` variant, built with `UART_LOG=1 BATT_PCT=1`. In other images the field stays blank and
+  this scenario is skipped, with a line that says so; `--batt-pct` makes that a failure.
 
 Present behaviour, stated by checks: the sign has no hysteresis, so noise around the limit makes it
-come and go; the 2.4 V limit of the boot guard does nothing after an ordinary power-on, because the
-attempt is written after 1 s and the first measurement comes after 10 s.
+come and go; the 2.4 V limit of the boot guard does nothing in an ordinary boot, because the attempt is
+written 1 s after a power-on, or at once after any other reset, and the first measurement comes after
+10 s.
 
 ## test_day.py
 

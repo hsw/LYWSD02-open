@@ -44,6 +44,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
+from devices import Wave
 from emu_core import dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
 from panel import PANELS, PINS, decode, panel_state
@@ -126,7 +127,7 @@ class Responder:
 
 class Bench:
     def __init__(self):
-        self.u = Unit("einktest", wave=None)     # SAMPLE: the test drives P0_7 itself
+        self.u = Unit("einktest", wave=Wave(stuck="low"))       # SAMPLE: the test moves P0_7
         self.r = self.u.boot()
         e = self.r.e
         _, enums = dwarf_lookup(e.elf.path, ("app_gatt.c",), enumerators=("CTRL_IDX_EINK_VAL",))

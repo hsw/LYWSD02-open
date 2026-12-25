@@ -5,13 +5,13 @@
 #                   [--no-bootloader | --only-bootloader]
 #
 # Phase 1 builds MINIMAL, FULL and RECOVERY_TEST images into a fresh fw/out-verify-<ts>/
-# (Docker, make -j), plus FULL with UART_LOG=1 (the debug variant, so the log path keeps
-# building without warnings and booting in the emulator) and with EINK_TEST=1 (only for the
-# checks of its test jobs). Phase 2 runs every check against exactly those files: host tests
-# (application, drivers, display), GATT checks, tools/ble pytest, the fw/qa tooling, the tests of
-# the link check, the uploader dry run, every emulator suite, fw/qa (static analysis, sanitizers,
-# fuzzing) and CBMC. Phase 3 compares fw/qa findings with the baseline and prints a timing table
-# and the image md5s.
+# (Docker, make -j), plus FULL with UART_LOG=1 BATT_PCT=1 (the debug variant, so the log path
+# keeps building without warnings and booting in the emulator, and the battery percentage on the
+# panel is tested) and with EINK_TEST=1 (only for the checks of its test jobs). Phase 2 runs every
+# check against exactly those files: host tests (application, drivers, display), GATT checks,
+# tools/ble pytest, the fw/qa tooling, the tests of the link check, the uploader dry run, every
+# emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and CBMC. Phase 3 compares fw/qa
+# findings with the baseline and prints a timing table and the image md5s.
 #
 # clang-tidy, gcc -fanalyzer and CBMC run in Docker: without --no-qa and --no-cbmc the image
 # lywsd02-qa must exist (fw/qa/README.md). --no-qa leaves out all of the static analysis.
@@ -29,7 +29,7 @@
 # whose private input is missing are listed as skipped. test_devices (the models of the
 # devices), test_faults (broken ones), test_battery (a weak one) and test_day (an ordinary day) run
 # on FULL; test_faults also on MINIMAL, which must not touch a device, and test_battery on the
-# UART_LOG image, which shows the percentage on the panel.
+# UART_LOG=1 BATT_PCT=1 image, which shows the percentage on the panel.
 #
 # The SDK: sdk/dialog-6.0.24, or SDK_ROOT=<path>. The toolchain: the Docker image lywsd02-build,
 # or BUILD_IMAGE=<name>.
@@ -132,6 +132,7 @@ run_job() {
         IFS=: read -r _ v t lay rom <<<"$name"
         [ "$v" = min ] && base=lywsd02-rec
         [ "$v:$t" = etest:eink_panels ] && opt=(--einktest)   # the rest runs on the full image
+        [ "$v:$t" = log:battery ] && opt=(--batt-pct)   # fails on an image without the percentage
         LYWSD02_ROM="${rom:-${LYWSD02_ROM:-}}" LYWSD02_EMU_LAYOUT="${lay:-sdk}" \
             LYWSD02_ELF="$VERIFY_OUT/$v/$base.elf" LYWSD02_IMG="$VERIFY_OUT/$v/$base.img" \
             uv run --quiet --script "tools/emu/test_$t.py" ${opt[@]+"${opt[@]}"} >"$log" 2>&1 || rc=$?

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 
 from emu_core import dwarf_lookup
 from i2cmodel import Bm8563, DwI2c, Shtc3
+from panel import A1, LN
 
 START = dt.datetime(2026, 12, 24, 12, 0, 0)     # RTC time at the reset (UTC)
 BATTERY_MV = 2_950
@@ -39,6 +40,7 @@ BATTERY_MV = 2_950
 ADC_EN, ADC_SE, ADC_MUTE, ADC_SEL_SHIFT = 0x0001, 0x0800, 0x1000, 6
 ADC_ATTN3X = 0x0002
 ADC_VBAT3V = 7                                  # the input: battery
+ADC_STEP_MV = 3600 / 1023.5                     # one step of the result, on the battery input
 
 
 class Devices:
@@ -80,7 +82,7 @@ class Devices:
         if ctrl & ADC_MUTE:
             return 0x200
         if ctrl & ADC_SE and ctrl2 & ADC_ATTN3X and ctrl >> ADC_SEL_SHIFT & 0xF == ADC_VBAT3V:
-            return min(0x3FF, round(self.battery_mv * 1023.5 / 3600))
+            return min(0x3FF, round(self.battery_mv / ADC_STEP_MV))
         return 0
 
 
@@ -89,7 +91,7 @@ class Devices:
 # ------------------------------------------------------------------------------------
 
 BUSY_PORT, BUSY_PIN = 0, 7
-LN, A1 = 1, 6                                   # panel types
+DRF_STEPS = (1, 4)                              # of a display job: send the image, start a refresh
 
 
 @dataclass
@@ -180,7 +182,7 @@ class PanelBusy:
         self.steps.append((self.r.now, step, full))
         if not self.moves:
             return
-        if step in (1, 4):                    # sends the image and starts the refresh
+        if step in DRF_STEPS:
             self._start("partial" if not full else "full1" if step == 1 else "full2")
         elif self.refreshing:                 # power-off, or the reset of the next job
             self.refreshing, self.events = False, []
@@ -190,8 +192,8 @@ class PanelBusy:
     def _start(self, kind: str):
         self.refreshing = self.first_arm = True
         self.events = []
+        self.set_busy(self.wave.stuck == "high")
         if self.wave.stuck is None:
-            self.set_busy(False)
             self.events.append((self.r.now + self.wave.rise[kind], "rise"))
             if self.wave.glitch is not None:
                 self.events.append((self.r.now + self.wave.glitch, "glitch"))
@@ -221,14 +223,17 @@ class PanelBusy:
         if what == "glitch":
             self.set_busy(False)              # the pulse is over before the kernel runs
         if self.wave.race:                    # the timer of the longest wait is already queued
-            for h, (d, _, _) in sorted(r.timers.items(), key=lambda x: x[1][:2]):
-                if d <= r.now:
+            due = sorted((t, h) for h, t in r.timers.items() if t[0] <= r.now)
+            for timer, h in due:              # one of them may cancel or set again a later one
+                if r.timers.get(h) == timer and not e.resets:
                     r.expire(h)
         self.deliver()
 
     def deliver(self):
         """The kernel runs the queued messages: TASK_APP's default handler is
-        app_entry_point_handler(msgid, param, dest_id, src_id)."""
+        app_entry_point_handler(msgid, param, dest_id, src_id). A reset loses them."""
+        if self.r.e.resets:
+            return
         q, self.queue = self.queue, []
         for msgid, dest, src in q:
             self.posted += 1

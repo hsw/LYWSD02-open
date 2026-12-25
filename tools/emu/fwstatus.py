@@ -1,8 +1,9 @@
-"""Decoders for the vendor-service values of our firmware (host side, no Unicorn):
+"""Decoders for what our firmware says (host side, no Unicorn). The vendor-service values
 BOOT_STATUS (6e440002, format 1 = 22 B, format 2 = 34 B; fw/app/boot_guard.h) and
 DIAG (6e440004, format 1 = 12 B, format 2 = 24 B, format 3 = 28 B, format 4 = 34 B;
 fw/app/app_logic.h
-app_diag_encode). Each format is a strict prefix of the next (only byte 0 differs)."""
+app_diag_encode): each format is a strict prefix of the next (only byte 0 differs). And the
+BTHome v2 advertisement."""
 from __future__ import annotations
 
 import struct
@@ -28,6 +29,9 @@ RESET = {0: "unknown", 1: "power-on", 2: "watchdog/fault", 3: "software"}
 RC_MODE = {0: "normal", 1: "window", 2: "held", 3: "debounce", 4: "safe"}
 RC_FLAGS = {0x01: "crash_rec_valid", 0x02: "safe_at_boot", 0x04: "hold_seen",
             0x08: "resumed", 0x10: "clean", 0x20: "survive_due"}
+# BTHome object id -> name, format
+BTHOME = {0x00: ("packet", "<B"), 0x01: ("percent", "<B"), 0x02: ("temperature", "<h"),
+          0x03: ("humidity", "<H"), 0x0C: ("mv", "<H")}
 
 
 def _bits(v: int, names: dict[int, str]) -> list[str]:
@@ -83,4 +87,25 @@ def decode_diag(d: bytes) -> dict:
         # BUSY already high at DRF (nothing armed)
         busy_end, cap_end, not_armed = struct.unpack_from("<3H", d, 28)
         out.update(busy_end=busy_end, cap_end=cap_end, not_armed=not_armed)
+    return out
+
+
+def decode_bthome(adv: bytes) -> dict[str, int]:
+    """The objects of a BTHome v2 advertisement that consists of its service data only, each one
+    once and in the order of their ids; none if there is no advertisement."""
+    if not adv:
+        return {}
+    if adv[0] != len(adv) - 1 or adv[1:5] != b"\x16\xd2\xfc\x40":
+        raise ValueError(f"BTHome: not only service data {adv.hex()}")
+    out, i, last = {}, 5, -1
+    while i < len(adv):
+        if adv[i] <= last:
+            raise ValueError(f"BTHome: object {adv[i]:02X} after {last:02X} in {adv.hex()}")
+        last = adv[i]
+        name, fmt = BTHOME.get(adv[i], ("", ""))
+        value = adv[i + 1:i + 1 + struct.calcsize(fmt)]
+        if not name or len(value) < struct.calcsize(fmt):
+            raise ValueError(f"BTHome: object {adv[i]:02X} unknown or cut off in {adv.hex()}")
+        out[name], = struct.unpack(fmt, value)
+        i += 1 + len(value)
     return out

@@ -13,7 +13,7 @@ What the open firmware (`fw/`) does at run time. Build, memory layout and TODOs 
 | Measurement | SHTC3 temperature/humidity + battery voltage (GPADC) every `APP_MEAS_INTERVAL_S` = 60 s, on the minute tick |
 | Advertising | connectable, every `APP_ADV_INTERVAL_MS` = 5000 ms (MINIMAL: 1500 ms; 100 ms in the recovery window / held / debounce); BTHome v2 service data in the advert (recovery Service Data instead while the peripherals are held off), name `LYWSD02-open` in the scan response |
 | GATT | Xiaomi-compatible clock/units/T-RH/battery subset (`ebe0ccb0`), our control service (`6e440001`), SUOTA (`0xFEF5`), DIS |
-| Display | updated every minute: partial refresh, full refresh at :00 and :30 |
+| Display | updated every minute: partial refresh, full refresh at :00 and :30 (left out if the RTC does not give the time then, see "Display") |
 | Updates | SUOTA receiver (dual bank, only into our own bank, self-OTA preconditions); flash firewall on every erase/program; boot guard for rollback to the other (stock) bank |
 | Sleep | extended sleep between events, all RAM retained; every timer is an `app_easy_timer` (kernel timer, sleep-compatible) |
 | Watchdog | SDK watchdog enabled (production build: timeout → NMI → software reset → boot ROM) |
@@ -137,9 +137,10 @@ request wins over a partial one) and started when the job ends.
     2390 mV → 4 %, 2000 mV → 0 %, clamped outside. The voltage is what the chip
     measures, behind the diodes D8/D9 of the two CR2032 cells (B1/B2), so the thresholds
     are deliberately the chip-side ones the stock firmware uses, not cell voltages.
-  * **Low-battery icon**: average of the last 6 samples (6-slot ring, like stock) ≤ 2570 mV,
-    shown only once 6 samples exist (4 to 5 minutes after the first measurement). There is no
-    hysteresis: with an average close to the limit the icon can come and go.
+  * **Low-battery icon**: average of the last 6 samples (6-slot ring, like stock; whole mV,
+    rounded down) ≤ 2570 mV, shown only once 6 samples exist (4 to 5 minutes after the first
+    measurement). There is no hysteresis: with an average close to the limit the icon can come
+    and go.
 
 ## Advertising (BTHome v2)
 
@@ -243,8 +244,9 @@ The clock value is a stored value refreshed when a client connects and every sec
 connected (the CUSTS1 profile cannot combine "read on request" with writes); a read returns
 the time of the last refresh, about 1 s old at most. The first refresh is queued right behind
 the confirmation of the connection. Before the peripherals have started the clock value is 0;
-if the RTC does not answer, it is the last known time. The units value is refreshed together
-with the clock if the unit changed: an RTC that did not answer at boot gives its settings later.
+if the RTC does not answer, it is the last known time, or 0 if there has been none since the
+reset. The units value is refreshed together with the clock if the unit changed: an RTC that did
+not answer at boot gives its settings later.
 
 A write without response gets no answer: read the value back to check it. A clock write that
 broke off can leave a mix of old and new time in the RTC. The clock shows it like any other
@@ -289,7 +291,7 @@ BOOT_STATUS (format 2; the 22-byte format 1 is its prefix, only byte 0 differs):
 | 3 | other bank holds a valid header (1/0) |
 | 4 | other bank image id |
 | 5..20 | other bank version string (16 B, as in the image header) |
-| 21 | flags: bit0 = power-cycle gesture armed (other bank valid, counters not exhausted); bit1 = this image passed the 15 s survived mark at least once |
+| 21 | flags: bit0 = power-cycle gesture armed (other bank valid, counters not exhausted); bit1 = this image passed the survived mark at least once |
 | 22..25 | product header offset1 (bank 1), uint32 LE; 0 = unknown |
 | 26..29 | product header offset2 (bank 2), uint32 LE; 0 = unknown |
 | 30 | guard flags: bit0 = guard active (byte 31 = 0); bit1 = this boot's attempt bit is programmed; bit2 = this boot's survived bit is programmed; bit3 = this boot was a power-on reset; bit4 = attempt not counted, because the battery was measured below 2.4 V before the attempt was due (only possible after a `RESUME` in the first second, see "Rollback & recovery"); bit5 = a rollback was due at boot but failed; bit6 = the other bank was re-read and passed its CRC32 check in this boot; bit7 = it failed that check (neither: not checked yet; the background check runs from 1 s after boot and takes about a second; a rollback checks again) |
@@ -381,7 +383,7 @@ byte 0 = 2, format 1 = bytes 0..11 with byte 0 = 1):
 | 4..7 | flash size in bytes, uint32 LE = `1 << capacity` (0 if the ID is implausible) |
 | 8 | RTC VL flag seen at boot: 0 / 1, `0xFF` = RTC did not answer |
 | 9 | last reset cause: 0 unknown, 1 power-on (battery insertion, brown-out), 2 watchdog (also HardFault, which forces the watchdog NMI), 3 software (our `REBOOT`/`ROLLBACK`, or the reset after a SUOTA upload; a SUOTA `REBOOT` that the SDK executes itself because the peer had already disconnected shows as 2) |
-| 10..11 | battery mV at the last measurement, uint16 LE (0 in MINIMAL) |
+| 10..11 | battery mV at the last measurement, uint16 LE (0 until the first one, so always 0 in safe mode and in MINIMAL) |
 | 12..13 | flash firewall refusals since boot, uint16 LE (saturating) |
 | 14..17 | address of the last refusal, uint32 LE (`0xFFFFFFFF` = none) |
 | 18 | its operation: 0 none, 1 erase, 2 program, 3 chip erase, 4 status/config register write, 5 bare write-enable, 6 read beyond 0x80000 |
@@ -506,15 +508,17 @@ otherwise with the next minute; if that update is lost, see below, the next minu
   when it moves by ≥ 2 % (or reaches 0/100), so ADC noise does not cost a partial
   refresh every minute (`app_batt_pct_hyst`). Blank until the first measurement. The
   BLE/BTHome battery level stays the single-sample value.
-* **Boot-guard hint**: during the first 15 s after boot, while the power-cycle gesture
-  is armed, the small digit right of the minutes (cell 4) shows `3`, `2` or `1`: the
-  number of quick power cycles, this one included, still needed for a rollback. The
-  humidity field is not touched.
+* **Boot-guard hint**: from the first picture until the survived mark (normally from about
+  10 s to 25 s after boot), while the power-cycle gesture is armed, the small digit right of
+  the minutes (cell 4) shows `3`, `2` or `1`: the number of quick power cycles, this one
+  included, still needed for a rollback. The humidity field is not touched.
 
 Refresh policy (driver `eink_policy_*`): partial updates, a full two-pass refresh at :00
 and :30. At boot the first frame is a full refresh, which also clears the panel; when the
 gesture hint is shown, the first frame is a fast partial update (LN, A1: a full refresh)
-and another full refresh follows at the end of the 15 s window.
+and another full refresh follows at the survived mark, when the hint goes. If the minute
+tick at :00 or :30 gets no time from the RTC, its full refresh is left out: this update is a
+partial one, and the next full refresh comes half an hour later.
 
 *WF, W2, W3.* Unlike stock, each partial writes the controller's old plane `1C` with the
 frame on the panel before the new frame `18`: the reset at the start of every update wipes
@@ -757,20 +761,23 @@ an upload). The guard uses two 120-bit arrays in them: `attempts[]` (header byte
   `attempts` bit is programmed right at boot, inside the first `periph_init()`, before
   the kernel, BLE, RTC, sensor and display — a crash or hang anywhere after that point
   is counted too (see "Boot order" for what runs before it).
-* At **15 s** the survived bit is programmed only if BLE is up (database with the
-  vendor and SUOTA services, advertising started and not refused, or a client connected);
-  without BLE the check repeats every second and at 60 s the firmware resets itself, so a
-  boot without a working recovery path counts as failed. A refusal comes milliseconds after
-  the start, so a start counts only when a later check finds that it was not refused: if
+* The matching `survived` bit is programmed at the **survived mark**: in MINIMAL 15 s after
+  the boot; in FULL when the peripherals have run 15 s, so normally ≈ 25 s after the boot,
+  later after a `HOLD`, and never in safe mode (see "Recovery window, HOLD and safe mode").
+  It is programmed only if BLE is up (database with the vendor and SUOTA services,
+  advertising started and not refused, or a client connected). The first check comes at 15 s
+  in both images; without BLE it repeats every second and at 60 s the firmware resets itself,
+  so a boot without a working recovery path counts as failed. A refusal comes milliseconds
+  after the start, so a start counts only when a later check finds that it was not refused: if
   advertising was started anew just before a check, the mark comes 1 to 2 s later.
 * If BLE was up and advertising ends with an error before the mark, the checks go on, and 60 s
   without BLE from then on reset the clock too, also in held and safe mode.
-* The matching `survived` bit is programmed at that point. A deliberate reset inside the
-  window does not count as a failure: the `REBOOT` command and the start of a SUOTA
-  upload program the survived bit first.
+* A deliberate reset before the mark does not count as a failure: the `REBOOT` command and
+  the start of a SUOTA upload program the survived bit first.
 * At boot, if the last 3 attempts all lack a survived mark — three boots in a row that
-  ended before 15 s — the guard rolls back.
-* The gesture window is "remove the batteries between 1 s and 15 s after inserting them".
+  ended before it — the guard rolls back.
+* The gesture window is "remove the batteries between 1 s after inserting them and the
+  survived mark", normally ≈ 25 s in FULL and 15 s in MINIMAL.
 * A hang or crash also counts: the watchdog resets the chip (production build:
   watchdog NMI → software reset → boot ROM → bootloader), the boot path runs again, so
   three hangs in a row roll back too. Only a hang in the first second after a
@@ -782,7 +789,8 @@ an upload). The guard uses two 120-bit arrays in them: `attempts[]` (header byte
   programmed at 1 s, or at boot after any other reset. So these boots count at any voltage, and
   three in a row that end before the survived mark roll back. The limit takes effect only if
   `RESUME` starts the peripherals in the first second after a power-on; that boot then gets no
-  survived bit either, because the bit belongs to an attempt. MINIMAL never measures the battery.
+  survived bit either, because the bit belongs to an attempt. MINIMAL and safe mode never
+  measure the battery.
 * Counting is active only when the other bank holds a valid image. When the 120 bits
   are used up (after ~120 boots of one image) counting stops (fail safe: no rollback);
   a new upload starts with fresh 0xFF bytes. Once a SUOTA upload starts, the guard

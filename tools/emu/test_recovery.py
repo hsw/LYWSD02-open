@@ -19,9 +19,10 @@ app_gatt_validate_write(). The peripheral start is the real app_main_periph_init
 show.
 
 Peripheral access = any MMIO access to the I2C block (0x500013xx) or the GPADC
-(0x500015xx), or any GPIO level/mode change on an e-ink, I2C or sensor-power pin, after
-periph_init() returned (periph_init's one-time pad setup and the boot guard's flash
-access are boot, not peripherals).
+(0x500015xx), any GPIO level/mode change on an e-ink, I2C or sensor-power pin, or a read of
+the levels of a port with such a pin (Px_DATA has the whole port), after periph_init()
+returned. What periph_init() itself does there is kept apart (Run.early_access): in FULL its
+one-time pad setup makes the two I2C buses inputs, in MINIMAL there is nothing.
 
 Retained RAM across resets: a fresh Unicorn per boot (all RAM zero, the bootloader copy
 of the image at 0x07FC0000); for a non-power-on reset only the uninitialised retained
@@ -36,7 +37,6 @@ Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_recovery
 """
 from __future__ import annotations
 
-import functools
 import os
 import random
 import sys
@@ -47,11 +47,12 @@ from bootloader_model import select_boot_bank
 from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP
 
-from emu_core import RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu, dwarf_lookup
+from devices import BATTERY_MV, PanelBusy, Wave
+from emu_core import (GPIO_PORT_BASE, GPIO_REGS, RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu,
+                      dwarf_lookup)
 from fwboard import build_id, elf_payload, fcall, is_minimal, new_emu, our_elf
-from devices import PanelBusy, Wave
 from fwstatus import decode_diag
-from test_boot_guard import BANK_B, HWCFG, Device, build_flash, gatt_reset, gatt_write
+from test_boot_guard import HWCFG, Device, build_flash, gatt_reset, gatt_write
 
 VERBOSE = "-v" in sys.argv
 
@@ -64,6 +65,7 @@ STEP_MS = 7 * 60_000        # one step of the clean run, and the longest timer a
 MEAS_MS = 60_000            # FULL measures every minute
 DEFER_MS = 10       # recovery.c starts the peripherals from a 1-tick kernel timer
 PERIPH_T = WINDOW_MS + DEFER_MS
+LONGEST_JOB_MS = 9_000      # a full refresh that waits for its time limits
 FAST_SLOTS, NORMAL_SLOTS = 160, 8000          # 100 ms / 5000 ms in 0.625 ms slots
 MINIMAL_SLOTS = 2400                          # MINIMAL keeps 1500 ms
 MODE = {"normal": 0, "window": 1, "held": 2, "debounce": 3, "safe": 4}
@@ -77,6 +79,10 @@ GPADC_REGS = (0x50001500, 0x50001600)
 # sensor P0_1/P0_2, sensor power P2_1
 PERIPH_PINS = {(1, 0), (1, 1), (2, 2), (2, 3), (2, 4), (0, 7), (1, 2), (1, 3), (0, 1), (0, 2),
                (2, 1)}
+PERIPH_DATA = {GPIO_REGS + GPIO_PORT_BASE[port] for port, _ in PERIPH_PINS}     # Px_DATA
+PERIPH_SET = {GPIO_REGS + GPIO_PORT_BASE[port] + reg:           # Px_SET_DATA, Px_RESET_DATA: pins
+              sum(1 << i for p, i in PERIPH_PINS if p == port)
+              for port, _ in PERIPH_PINS for reg in (2, 4)}
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -86,13 +92,6 @@ def check(name: str, cond: bool, detail: str = ""):
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f" -- {detail}" if detail else ""))
 
 
-@functools.cache
-def command_idx() -> int:
-    """The attribute that takes the CONTROL commands."""
-    _, enums = dwarf_lookup(our_elf().path, ("app_gatt.c",), enumerators=("CTRL_IDX_CMD_VAL",))
-    return enums["CTRL_IDX_CMD_VAL"]
-
-
 MSG_BYTES = 128                       # the longest kernel message of the application
 
 
@@ -100,7 +99,7 @@ class Run:
     """One emulated boot with the kernel-timer / advertising model."""
 
     def __init__(self, dev: Device, reset_kind: str, uninit: bytes | None,
-                 fault: str, wave: Wave | None):
+                 fault: str, wave: Wave, battery_mv: int):
         self.dev = dev
         f = dev.flash
         if reset_kind == "power":
@@ -121,6 +120,7 @@ class Run:
             e.write(lo, uninit)
         self.now = 0                               # ms since reset
         e.devices.clock = lambda: self.now
+        e.devices.battery_mv = battery_mv
         if fault:
             getattr(e.devices, fault)()
         self.timers: dict[int, tuple[int, int, int]] = {}   # handle -> (due, seq, cb)
@@ -136,6 +136,7 @@ class Run:
         self.refused = False                       # ... of the last start: still on its way
         self.periph_at: int | None = None
         self.periph_access: list[tuple[int, str]] = []
+        self.early_access: list[tuple[int, str]] = []   # the same, but of periph_init()
         self.crashed = False
 
         def timer(em):
@@ -223,16 +224,17 @@ class Run:
             e.uc.hook_add(UC_HOOK_CODE, mark, begin=a, end=a)
 
         self.panel = None
-        if wave is not None and elf.has("hal_da14585_wake_arm"):
+        if elf.has("hal_da14585_wake_arm"):        # not in MINIMAL
             self.panel = PanelBusy(self, wave, f.data[HWCFG + 1] >> 4)
 
+        e.mmio_log, self.ev0 = [], len(e.events)
         with e.reset_expected():          # a rollback
             fcall(e, "periph_init")       # app_diag_early + boot_guard_boot
+        self._scan()
+        self.early_access, self.periph_access = self.periph_access, []
         self.reset_at_boot = e.reset_requested
         if e.reset_requested:
             return
-        e.mmio_log = []
-        self.ev0 = len(e.events)
         fcall(e, "user_app_init")
         # BLE up: database complete (both services), advertising started
         e.w8(elf.addr("db_ok"), 1)
@@ -243,7 +245,8 @@ class Run:
     def _scan(self):
         e = self.e
         for kind, addr, val in e.mmio_log:
-            if I2C_REGS[0] <= addr < I2C_REGS[1] or GPADC_REGS[0] <= addr < GPADC_REGS[1]:
+            if I2C_REGS[0] <= addr < I2C_REGS[1] or GPADC_REGS[0] <= addr < GPADC_REGS[1] \
+                    or addr in PERIPH_DATA or val & PERIPH_SET.get(addr, 0):
                 self.periph_access.append((self.now, f"{kind} {addr:#010x}={val:#x}"))
         e.mmio_log.clear()
         for ev in e.events[self.ev0:]:
@@ -318,7 +321,8 @@ class Run:
         self.call("user_app_adv_start")
 
     def command(self, cmd: bytes) -> int:
-        r = gatt_write(self.e, command_idx(), cmd)
+        _, en = dwarf_lookup(self.e.elf.path, ("app_gatt.c",), enumerators=("CTRL_IDX_CMD_VAL",))
+        r = gatt_write(self.e, en["CTRL_IDX_CMD_VAL"], cmd)
         self._scan()
         self._settle_adv()
         return r
@@ -363,19 +367,20 @@ class Unit:
     """Device with retained-RAM carry-over between boots, all chips and the panel working.
     fault: a method of devices.Devices, called at each reset: "no_rtc", "no_sensor", "absent"
     (neither chip answers) or "dead_bus" (the I2C controller does not either). wave: the BUSY
-    line of the panel, by default a new Wave() with the measured times; None: the test drives
-    the line."""
+    line of the panel, by default a new Wave() with the measured times. battery_mv: the battery at
+    each reset. The first instruction of a boot finds all this in place."""
 
-    def __init__(self, name: str, fault: str = "", wave: Wave | str | None = "measured", **flash):
+    def __init__(self, name: str, fault: str = "", wave: Wave | None = None,
+                 battery_mv: int = BATTERY_MV, **flash):
         """flash: build_flash() options, e.g. hwcfg= the 9-byte hardware record."""
-        self.fault, self.wave = fault, Wave() if wave == "measured" else wave
+        self.fault, self.wave, self.battery_mv = fault, wave or Wave(), battery_mv
         self.dev = Device(name, build_flash(**flash))
         self.dev.boots = []
         self.uninit: bytes | None = None
         self.runs: list[Run] = []
 
     def boot(self, kind: str = "power") -> Run:
-        r = Run(self.dev, kind, self.uninit, self.fault, self.wave)
+        r = Run(self.dev, kind, self.uninit, self.fault, self.wave, self.battery_mv)
         self.runs.append(r)
         return r
 
