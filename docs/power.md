@@ -47,7 +47,9 @@ Startup from extended sleep to software is ≤ 1 ms (buck).
 - **Extended sleep can already last a minute or longer.** `CFG_MAX_SLEEP_DURATION_EXTERNAL_WAKEUP_MS`
   is 600 s. The sleep length is set only by the next BLE
   event or kernel timer.
-- **Retention cannot be trimmed.** Every block is in use, so 4 µA is our floor.
+- **Retention stays at all blocks**, so 4 µA is our floor. FULL uses every block. MINIMAL has nothing in
+  the third one (16 KB), which costs about 0.55 µA by the table above, but it runs only for the time of
+  an installation.
 - **The radio dominates, not the sleep floor.** An advertising event on 3 channels costs a few ms at
   ≈ 5 mA, so at 1.5 s that was on the order of 10 µA average, more than the whole 4 µA floor [I]. The
   biggest lever is the advertising interval: ours is 5 s (≈ 2.5–4 µA [I]); a fixed

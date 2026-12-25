@@ -28,7 +28,7 @@ Information, `2a27`) names the display type after the `_`, for example `F2_WF`:
 
 | Display type | This firmware |
 |---|---|
-| `WF` | works, in daily use |
+| `WF` | works: v0.1.0 is in daily use. Later builds: see [Known limits](#known-limits-read-before-flashing) |
 | `LN`, `W2`, `W3`, `A1` | **experimental**: checked only in an emulator, never on a real clock. If you try it, [tell us what you see](docs/install.md#if-your-display-is-not-wf) |
 | any other | not supported: the clock would work over Bluetooth, but the screen would keep its last picture |
 
@@ -60,7 +60,9 @@ Not implemented: measurement history, Mi Home, the countdown overlay.
 - **Tested on one clock.** The upload, both rollback paths, the display and daily use were checked on
   a single `F2_WF` unit with stock 1.1.2_0097. The display types LN, W2, W3 and A1 have only been
   compared with the stock firmware in the emulator. Other flash layouts are handled and tested only
-  there.
+  there. The checks on the clock were made with builds up to v0.1.0, which use SDK 6.0.12. **The
+  current sources use SDK 6.0.24 and have run only in the emulator**, which models neither the radio
+  nor the current.
 - **An image that hangs before the boot guard runs can only be fixed over SWD**
   ([`docs/debug-access.md`](docs/debug-access.md)).
 - Battery life has not been measured ([`docs/power.md`](docs/power.md)).
@@ -70,7 +72,7 @@ Not implemented: measurement history, Mi Home, the countdown overlay.
 | Item | Where from |
 |---|---|
 | Docker, `bash`, `unzip`; `uv` for the Python tools | your package manager |
-| Dialog SDK `6.0.12.1020.2` and its `hotfix_001` | [Renesas](https://www.renesas.com/en/products/da14585), free account. **Proprietary: not in this repository, and it can't be** |
+| Dialog SDK `6.0.24.1464` (`SDK_6.0.24.1464.zip`) | [Renesas](https://www.renesas.com/en/products/da14585), free account. **Proprietary: not in this repository, and it can't be** |
 | your clock's stock image (optional) | only for the comparison tests, as `stock/chameleon_plus_wf.img` |
 
 There are no prebuilt images: they contain a closed Dialog library
@@ -80,7 +82,7 @@ There are no prebuilt images: they contain a closed Dialog library
 
 ```sh
 docker build -t lywsd02-build build
-tools/setup_sdk.sh ~/Downloads/6.0.12.1020.2.zip ~/Downloads/SDK_6.0.12.1020.2_hotfix_001.zip
+tools/setup_sdk.sh ~/Downloads/SDK_6.0.24.1464.zip
 docker run --rm -v "$PWD":/work lywsd02-build make -j -C /work/fw MINIMAL=1   # recovery image
 docker run --rm -v "$PWD":/work lywsd02-build make -j -C /work/fw             # the clock
 ```

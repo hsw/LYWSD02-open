@@ -17,7 +17,7 @@ On macOS, devices are matched by advertised name `LYWSD02` (CoreBluetooth hides 
 
 `suota_probe.py` confirms whether the SUOTA write path is open without a Mi Home token. It stops
 before any step that could modify flash (erase happens only on the first PATCH_DATA block —
-verified in `sdk/dialog-6.0.12/.../app_suotar.c`). See `docs/install.md`.
+as in `app_suotar.c` of SDK 6.0.12 and 6.0.24). See `docs/install.md`.
 
 
 ## `suota_upload.py` — SUOTA firmware uploader
@@ -89,8 +89,8 @@ initiator completely, so the uploader refuses anything outside a proven-safe seq
   refuses instead. The guard refuses any block that holds no image byte.
 - **Image ending on a 4 KB boundary**: refused when `(64 + code_size) % 4096 == 0`, at plan time
   (`check_upload`) and again by the write guard before MEM_DEV. Bank offsets are 4 KB aligned, so the
-  image then ends exactly on a sector boundary, and nothing guarantees that the sector after it is left
-  alone. Rebuild the image with a different size.
+  image then ends exactly on a sector boundary, and the receiver erases the sector after it as well.
+  Our build does not make such an image (`fw/README.md`, "Image file").
 - **Exact last block, full transfer only**: every PATCH_LEN equals the bytes its block carries (the
   receiver writes the whole announced block, so a longer last PATCH_LEN would write past the image
   end); IMAGE END only after every block was acknowledged.

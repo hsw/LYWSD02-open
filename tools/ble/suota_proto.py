@@ -8,7 +8,8 @@ notifications back via :meth:`SuotaSession.on_status`.
 
 The sequence follows the Dialog SUOTA Android reference app
 (``SuotaManager`` / ``BluetoothManager`` / ``File``) and the receiver
-(``app_suotar.c`` / ``app_suotar_task.c`` in the DA1458x SDK 6.0.12):
+(``app_suotar.c`` / ``app_suotar_task.c`` in the DA1458x SDK: 6.0.12, which the stock
+receiver is like, and 6.0.24, which ours is built from):
 
 1. enable notifications on SERV_STATUS (done by the runner)
 2. write MEM_DEV  = 0x13000000 | bank        -> wait IMG_STARTED (0x10)

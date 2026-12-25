@@ -241,5 +241,5 @@ the QFN40 pin numbers. Do not use it for pin numbers.
 - gary-hobson.github.io, "小米温湿度计拆解", 2022-09-04: pad functions, schematics.
 - Renesas DA14585 datasheet, QFN40 pin assignment: pin 25 = SWDIO/P1_5, pin 26 =
   SW_CLK/P1_4. SWDIO is I-PU, SWCLK is I-PD.
-- SDK 6.0.12: `platform/arch/main/arch_main.c` (sleep vs debugger),
+- SDK 6.0.24: `platform/arch/main/arch_main.c` (sleep vs debugger),
   `platform/arch/main/arch_sleep.c` and `driver/gpio/gpio.h` (PAD_LATCH_EN).

@@ -1,9 +1,9 @@
 # LYWSD02-open firmware (DA14585)
 
 Open replacement firmware for the Xiaomi LYWSD02 clock (DA14585 variant), built with
-**arm-none-eabi-gcc** on top of the Dialog SDK 6.0.12.1020.2 (+hotfix_001), the oldest
-version Renesas still offers and so the closest to the one the stock firmware uses.
-Unpack your copy with `../tools/setup_sdk.sh` first.
+**arm-none-eabi-gcc** on top of the Dialog SDK 6.0.24.1464. Release v0.1.0 was built with SDK
+6.0.12; the sources no longer build with it. Unpack your copy of the SDK with
+`../tools/setup_sdk.sh` first.
 
 ## Build
 
@@ -51,26 +51,44 @@ Both test variants only add code under their own macro: the production images ar
 byte-identical with or without it.
 
 Every link runs `tools/check_flash_wrap.py` (see "Flash firewall"); the build fails if a
-flash call site is not wrapped. It also runs `tools/check_ram_layout.py`: every RAM
-section and the stack must lie in retained RAM blocks (all four are retained,
-`CFG_CUSTOM_SCATTER_FILE` in `config/da1458x_config_advanced.h`), and the startup zero
-and copy tables must not touch `retention_mem_area_uninit` (reset-cause marks, crash
-counter), which must lie above the image, `.bss` and heap, below the stack and below
-0x07FD4000 (the SDK 6.0.12 secondary bootloader runs from 0x07FD4000–0x07FD7FFF at every
-reset and would overwrite it; the Xiaomi one on the unit uses 0x07FD6000–0x07FD7AFF, so
-the SDK bound is the conservative one). The build also fails when the `.bin` is longer
-than 90112 B (`MAX_CODE_SIZE` in `mk/sdk.mk`): the bootloader loads the code to SysRAM
-0x07FC0000 and a longer image overwrites the loader itself.
+flash call site is not wrapped. It also runs `tools/check_ram_layout.py`:
+- no two areas overlap, and nothing above `.data` has contents;
+- the stack has its `STACK_SIZE` bytes, lies above the heap, and the vector table starts with it;
+- the start-up tables clear exactly `.bss` and `RET_DATA` and copy exactly `.data`, and the symbols
+  that the start-up code reads them by are the bounds of their sections;
+- `retention_mem_area_uninit` (reset-cause mark, crash counter) is in neither table, lies above the
+  image, `.bss` and the heap, outside the stack, and ends at or below 0x07FD4000. A bootloader
+  overwrites its own RAM at every reset: the one of SDK 6.0.12 uses 0x07FD4000–0x07FD7FFF, the
+  Xiaomi one on the unit 0x07FD6000–0x07FD7AFF, so the SDK's bound is the conservative one;
+- the fault handlers start without a prologue, which would shift the stack frame they read.
+
+All four RAM blocks stay on in extended sleep (`CFG_RETAIN_RAM_1/2/3_BLOCK` in
+`config/da1458x_config_advanced.h`; an `#error` in `app/app_diag.c` stops a build without them).
+
+The build also fails when the `.bin` is longer than 90112 B (`MAX_CODE_SIZE` in `mk/sdk.mk`): the
+bootloader loads the code to SysRAM 0x07FC0000 and a longer image overwrites the loader itself.
+
+**Image file.** `tools/fix_image_header.py` runs after `mkimage`. The boot guard keeps its marks in
+the reserved bytes 33–62 of the image header and reads a zero bit there as used, so bytes 33–63 must
+be 0xFF; `mkimage` writes 0x00 into byte 33, and the tool repairs that. It stops the build if another
+of these bytes is not 0xFF, or if the length of the file is a multiple of 4096: a SUOTA receiver
+would then erase the sector after the image as well, and `tools/ble` refuses such a file. The linker
+script avoids that length with one more word at the end of `.data`.
 
 **SDK fixes** (`sdk-edits/*.edit`, `SDK_EDITS` in the Makefile): `tools/apply_sdk_edits.py`
 applies each script to a copy of the SDK file in `<OUT_DIR>/gen/sdk/`, and the build uses the
 copy (it prints `EDIT <file>`). A script holds line numbers, the SHA-256 of the file it was
 written for and our replacement lines, never SDK text; a different SDK file stops the build. The
-SDK tree is never modified. 02 `app_task.c` (GAPC command error → warning, LPCBARESDK-1159), 03
-`ldscript_common.lds.S` (the uninit retention area is not zeroed, and moves below the stack, out
-of the bootloader's RAM), 04 `suotar_task.c` (exact SUOTA value lengths), 05 `app_suotar.c` (reserved
-bytes of an uploaded image header stored as 0xFF). Details:
-`../docs/behaviour.md` "SDK fixes".
+SDK tree is never modified.
+
+| Edit | SDK file | What |
+|---|---|---|
+| 02 | `app_task.c` | an error of a GAPC command is a warning, not a reset (LPCBARESDK-1159) |
+| 03 | `ldscript_DA14585_586.lds.S` | reset-cause mark and crash counter directly below 0x07FD4000, the stack below them; lengths in the start-up tables in words; checks of sizes, overlaps and alignment; no image file of whole 4096-byte sectors |
+| 04 | `suotar_task.c` | a write to a SUOTA characteristic must have the exact length |
+| 05 | `app_suotar.c` | the reserved bytes of an uploaded image header are stored as 0xFF; no `#warning` about the bank selection |
+
+Details: `../docs/behaviour.md` "SDK fixes".
 
 Outputs in `fw/out/` (`fw/out-min/lywsd02-rec.*` for MINIMAL):
 
@@ -79,8 +97,8 @@ Outputs in `fw/out/` (`fw/out-min/lywsd02-rec.*` for MINIMAL):
 | `lywsd02-open.elf` / `.map` / `.lst` | linked image (debug info), map with cross-reference, disassembly |
 | `lywsd02-open.bin` | raw SysRAM image from `0x07FC0000` (vector table first) |
 | `lywsd02-open.hex` | Intel HEX of the same |
-| `lywsd02-open.img` | **SUOTA image**: `mkimage single` = 64-byte header (`70 51`, valid `AA`, id `FF`, size, CRC32 = zlib CRC of the payload, version, timestamp) + `.bin` |
-| `ldscript_common.lds`, `da14585_symbols.lds` | generated linker script and ROM symbol table actually used |
+| `lywsd02-open.img` | **SUOTA image**: `mkimage single` + `tools/fix_image_header.py` = 64-byte header (`70 51`, valid `AA`, id `FF`, size, CRC32 = zlib CRC of the payload, version, timestamp) + `.bin` |
+| `ldscript_DA14585_586.lds` | generated linker script actually used |
 
 `mkimage` is the SDK tool, built for Linux by `../tools/setup_sdk.sh` as
 `utilities/mkimage/gcc/mkimage.exe` in the SDK (an ELF file despite the name).
@@ -112,10 +130,12 @@ fw/
 
 * SDK core BLE set = `ble_app_barebone`'s DA14585 Keil target (arch/boot, rwip, rwble,
   drivers, app_modules, DISS), plus SUOTA receiver (`app_suotar`, `suotar`) and `systick`.
-* `da14585_586.lib` (ARMCC objects: `patch.o`, `rf_calibration.o`, ...) linked as-is
+* `da14585_586.lib` (ARMCC objects: fixes for ROM functions, radio calibration, ...) linked as-is
   with GNU ld; ROM functions resolved from `da14585_symbols.lds` (no re-implementation).
-* Startup/vector table: the SDK's own `boot/GCC/startup_DA14585_586.S` +
-  `ivtable_DA14585_586.S`; newlib-nano `_start` → `main` (`arch_main.c`).
+  `system_library_585_586.c` of the SDK installs the ROM fixes (`../docs/behaviour.md` "ROM fixes").
+* Startup/vector table: the SDK's own C file `boot/startup_DA14585_586.c`; then newlib-nano
+  `_start` → `main` (`arch_main.c`). The assembler start-up files that the SDK still has do not fit
+  its linker script: the stack would get size 0, without a message.
 * SDK custom profile CUSTS1 (`app_custs`, `attm_db_128`, `custom_common`, `custs1`).
 * App: see below. Behaviour in detail: `../docs/behaviour.md`.
 
@@ -210,15 +230,18 @@ default), applied immediately while advertising, else at the next adv start.
   IRQs masked only while queueing, because the DA14585 controller sends STOP whenever
   its TX FIFO runs empty). Return: 0 ok, -1 timeout/bus error, -2 NACK, -3 bad args.
 
-## Memory (VERSION 0.1.0)
+## Memory
 
 `arm-none-eabi-size`:
 
 | Image | text | data | bss | `.bin` | `.img` |
 |---|---|---|---|---|---|
-| FULL `lywsd02-open` | 54230 | 1180 | 7896 | 55492 | 55556 |
-| MINIMAL `lywsd02-rec` | 41554 | 1172 | 7984 | 42808 | 42872 |
-| FULL + `DIAG_DUMP=1` | ≈ +1.4 KB | | | | |
+| FULL `lywsd02-open` | 56052 | 1252 | 9304 | 57304 | 57368 |
+| MINIMAL `lywsd02-rec` | 43368 | 1244 | 9392 | 44612 | 44676 |
+| FULL + `DIAG_DUMP=1` | 57496 | 1252 | 9568 | 58748 | 58812 |
+
+The stack (1536 bytes) counts as bss. The numbers are of the current sources, not of the release
+v0.1.0.
 
 FULL layout:
 
@@ -226,43 +249,40 @@ FULL layout:
 |---|---|---|
 | vectors `ER_IROM1` + patch table `ER_IROM2` | 0x07FC0000 | 0xC0 + 0x50 |
 | TRNG buffer `LR_TRNG_ZI` (must be < 64 KB) | 0x07FC0110 | 0x400 |
-| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCD8C4 |
-| `.bss` + non-retained heap `ER_ZI` | 0x07FCD8C4 | ends 0x07FCDDF8 |
-| free for growth | 0x07FCDDF8–0x07FD3BD4 | ~23.5 KB |
-| `RET_DATA_UNINIT` (reset-cause mark + crash record; not in the zero table, below the stack and below the bootloader's RAM at 0x07FD4000, `sdk-edits/03`) | 0x07FD3BD4 | 0x14 (of 0x18) |
-| stack | 0x07FD3BEC–0x07FD41EC | 0x600 |
+| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCDFD8 |
+| `.bss` + non-retained heap `ER_NZI` | 0x07FCDFD8 | ends 0x07FCE4DC |
+| free for growth | 0x07FCE4DC–0x07FD39E8 | ~21.3 KB |
+| stack | 0x07FD39E8–0x07FD3FE8 | 0x600 |
+| `RET_DATA_UNINIT` (reset-cause mark + crash record; not in the zero table, above the stack and below the bootloader's RAM at 0x07FD4000, `sdk-edits/03`) | 0x07FD3FE8 | 0x14 (of 0x18) |
 | retained `RET_DATA` + `RET_HEAP` | 0x07FD41EC | 0x944 + 0xFFC |
 | BLE exchange memory | up to 0x07FD8000 | — |
 
-All four RAM blocks are retained in extended sleep (`CFG_CUSTOM_SCATTER_FILE`);
-`tools/check_ram_layout.py` checks it after every link and prints what the SDK's
-automatic sizing would have retained.
+The stack and `RET_DATA_UNINIT` have the same addresses in every variant. Under the stack is only free
+RAM, so an overflow reaches neither the marks nor a heap.
 
-Our code (`size` of the objects, text): app ≈ 17.7 KB (app_main 2.8, boot_guard 3.0 + 2.4
+Our code (`size` of the objects, text): app ≈ 17.6 KB (app_main 2.8, boot_guard 3.0 + 2.4
 logic, app_logic 1.6, user_app 1.5, flash firewall 1.5, recovery 1.4, app_gatt 1.0, SUOTA
-checks 0.9, diag 0.9, GATT table 0.6), CUSTS1 SDK sources 3.2 KB, HAL 1.7 KB, drivers ≈
+checks 0.8, diag 0.8, GATT table 0.6), CUSTS1 SDK sources 3.6 KB, HAL 1.7 KB, drivers ≈
 6.2 KB (eink 3.9, its font and segment maps 0.5, bm8563 1.1, shtc3 0.6) plus generated
 e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
 
 ## Deviations from the stock SDK setup
 
-1. **ROM symbol table** (`out/da14585_symbols.lds`, generated): the SDK's
-   `da14585_symbols.lds` with three lines commented out — `PK_PointMult_func`,
-   `llm_create_p256_key_func`, `llm_p256_req_handler_func`. These are re-implemented
-   (patched) in `da14585_586.lib(patch.o)`; with GNU ld a linker-script assignment
-   overrides an object definition, so the stock 6.0.12 GCC flow silently links the
-   unpatched ROM versions (Keil's symdefs prefer the object). SDK 6.0.24 removes exactly
-   these three lines from its GCC symbol file. All other ROM addresses are used verbatim;
-   no SDK/app object defines a ROM-table symbol (checked).
-2. Include path: the Eclipse list minus `boot/ARM` and `compiler/ARM` (GCC headers only).
-3. SDK sources get `-Wno-address -Wno-array-bounds -Wno-maybe-uninitialized` (benign GCC 12
-   diagnostics in SDK code); our code builds with `-Wall -Wextra`, zero warnings.
+1. Sources, start-up file, linker script and ROM symbol table are those of the SDK's own GCC project
+   for the DA14585; the linker script with `sdk-edits/03`. The ROM symbol table is used as it is.
+2. Include path: the list of that project (GCC headers only, CMSIS 5.9.0).
+3. SDK sources get `-Wno-array-bounds -Wno-comment` (two harmless GCC 12 warnings about one SDK
+   file); our code builds with `-Wall -Wextra`, zero warnings.
 4. Config vs `ble_app_barebone`: `CFG_DEVELOPMENT_DEBUG` off by default (BKPT asserts lock
    up a device without a debugger; reservation checks for all board pins are in
    `GPIO_reservations()` for `DEV_DEBUG=1`), `CFG_PRINTF` only with `UART_LOG=1` (UART2 P0_4),
    `CFG_SPI_FLASH_ENABLE` + `CFG_PRF_SUOTAR` (SUOTA), extended sleep,
-   `CFG_RET_DATA_SIZE` 2560 + `CFG_RET_DATA_UNINIT_SIZE` 24, `CFG_PRF_CUST1`
-  (custom GATT), `SPI_FLASH_DEV_SIZE` 512 KB, LP clock XTAL32 (board has the 32.768 kHz crystal Y2).
+   `CFG_RET_DATA_SIZE` 2560 (2816 with `DIAG_DUMP=1` or `DEV_DEBUG=1`) + `CFG_RET_DATA_UNINIT_SIZE` 24,
+   all RAM blocks retained, `CFG_PRF_CUST1` (custom GATT), `SPI_FLASH_DEV_SIZE` 512 KB, LP clock
+   XTAL32 (board has the 32.768 kHz crystal Y2).
+5. SUOTA receiver (`config/da1458x_config_advanced.h`): the bank is ours to choose
+   (`SUOTAR_ALLOW_BANK_SELECTION` 1; the default takes the older image, which is the fallback), the
+   lock after a completed image is on, and there is no version check on uploads.
 
 ## Known gaps / TODO
 

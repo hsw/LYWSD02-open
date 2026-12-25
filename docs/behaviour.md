@@ -28,7 +28,7 @@ control service) comes up before any peripheral driver runs.
    `SystemInit` → newlib `_start` → `main` → `system_init()` (SDK: watchdog start,
    `GPIO_init`, reset indication, DCDC, XTAL16M trim check, OTP header read,
    `arch_rom_init`) → `periph_init()`.
-2. `periph_init()` (ours): peripheral power domain, `patch_func`, UART (FULL only),
+2. `periph_init()` (ours): peripheral power domain, `patch_func`, UART (only with `UART_LOG=1`),
    SPI flash driver size 0x80000 + SPI init, pads (SPI flash pins; FULL also the HAL's
    I2C/e-ink pins as inputs/released), pad latch. Then, on the first call of a boot
    only, `app_diag_early()` (reset cause, POR marker, JEDEC) and `boot_guard_boot()`
@@ -66,30 +66,30 @@ FULL build; MINIMAL is the same SDK code at slightly different addresses):
 | Function | Address | Size | Owner |
 |---|---|---|---|
 | boot ROM, secondary bootloader (flash 0x0) | ROM / flash | — | chip / stock |
-| `Reset_Handler` | 0x07FC0510 | 0x34 | SDK startup |
-| `SystemInit` | 0x07FC06A4 | 0x44 | SDK startup |
-| `_start` (`_mainCRTStartup`, newlib: .bss/retention zeroing, `__libc_init_array`) | 0x07FC063C | ~0x68 | newlib |
-| `main` up to `system_init()` (`init_retention_mode`, inlined) | 0x07FC06E8 | part of 0x2C8 | SDK |
-| `system_init` (incl. inlined `wdg_init`, DCDC set-up, `xtal16m_calibration_check`) | 0x07FC0E00 | 0x2B4 | SDK |
-| `GPIO_init`, `reset_indication` (empty in production) | 0x07FC1F20, 0x07FC0DFC | 2 + 2 | SDK |
-| `hw_otpc_init` (inline), `hw_otpc_manual_read_on`, `otp_hdr_get_bd_address`, `hw_otpc_disable` | 0x07FC20AC, 0x07FC2C9C, 0x07FC2038 | 0x14 + 0x10 + 0x74 | SDK |
-| `arch_rom_init` (`patch_global_vars_init`, `memcpy` of ROM tables) | 0x07FC09B4 | 0xE0 | SDK |
-| `periph_init` | 0x07FC87C0 | 0x84 | ours |
-| `patch_func` (ROM patch unit) | 0x07FCAB12 | 0x30 | SDK |
-| `uart_initialize` (FULL only) | 0x07FC2AA8 | 0xA4 | SDK |
-| `__wrap_spi_flash_configure_env`, `spi_initialize` | 0x07FC7F14, 0x07FC2328 | 0x10 + 0x5C | ours + SDK |
-| `set_pad_functions` → `GPIO_ConfigurePin` (+ FULL: `hal_da14585_i2c_release_all`, `hal_da14585_restore_pads`) | 0x07FC8764 | 0x5A (+0x18 +0x3C) | ours + SDK |
-| `app_diag_early` | 0x07FC5798 | 0x80 | ours |
+| `Reset_Handler` (.data copy, .bss/retention zeroing) | 0x07FC0660 | 0x68 | SDK startup |
+| `SystemInit` | 0x07FC06C8 | 0x44 | SDK startup |
+| `_start` (`_mainCRTStartup`), `__libc_init_array` | 0x07FC05B4, 0x07FCC5F8 | 0x68 + 0x48 | newlib |
+| `main` up to `system_init()` | 0x07FC070C | part of 0x1C8 | SDK |
+| `system_init` (incl. inlined `wdg_init`, DCDC set-up, `xtal16m_calibration_check`), `set_xtal16m_trim_value` | 0x07FC0D7C, 0x07FC0D20 | 0x1A4 + 0x5C | SDK |
+| `GPIO_init` (empty in production) | 0x07FC1A68 | 2 | SDK |
+| `hw_otpc_init` (inline), `hw_otpc_manual_read_on`, `otp_hdr_get_bd_address`, `hw_otpc_disable` | 0x07FC1C00, 0x07FC2620, 0x07FC1B9C | 0x14 + 0x10 + 0x64 | SDK |
+| `arch_rom_init` (`patch_global_vars_init`, `memcpy` of ROM tables) | 0x07FC08D4 | 0xE4 | SDK |
+| `periph_init` | 0x07FC8F44 | 0x74 | ours |
+| `patch_func` (ROM patch unit) | 0x07FC0FCC | 0x44 | SDK |
+| `__wrap_spi_flash_configure_env`, `spi_initialize` | 0x07FC7F64, 0x07FC1D58 | 0x10 + 0x5C | ours + SDK |
+| `set_pad_functions` → `GPIO_ConfigurePin` (+ FULL: `hal_da14585_i2c_release_all`, `hal_da14585_restore_pads`) | 0x07FC8EF8, 0x07FC1AC0 | 0x4C + 0x2A (+0x18 +0x3C) | ours + SDK |
+| `app_diag_early` | 0x07FC54E8 | 0xC4 | ours |
 
-About 1.6 KB of SDK/newlib code and ~0.3 KB of ours (MINIMAL: ~0.2 KB, no HAL/UART)
+About 1.4 KB of SDK/newlib code and ~0.5 KB of ours (MINIMAL: ~0.4 KB, no HAL)
 run before `boot_guard_boot`. None of it calls the BLE ROM, the kernel or a peripheral
-driver of ours; the only loops that wait on hardware are the SDK's power-domain wait
-(`PER_IS_UP`) and its XTAL16M/DCDC checks. A hang there is reset by the watchdog (it is
-started first in `system_init`) but is **not counted** by the guard. This is the
-residual brick risk: an image that hangs there on every boot keeps being chosen by the
+driver of ours. The loops that wait on hardware are the one for the peripheral power domain
+in `periph_init` (`PER_IS_UP`), two for a clock switch while the SDK sets the XTAL16M trim, and
+the polls of the SPI driver when `app_diag_early` reads the JEDEC ID. A hang there is reset by
+the watchdog (it is started first in `system_init`) but is **not counted** by the guard. This is
+the residual brick risk: an image that hangs there on every boot keeps being chosen by the
 bootloader, the gesture cannot help, and only SWD would recover it. It is mitigated by
 keeping this window to SDK start-up code (the stock firmware runs an older version of
-the same code at every boot), plus ~0.3 KB of ours (pin setup, a JEDEC read), and by
+the same code at every boot), plus ~0.5 KB of ours (pin setup, a JEDEC read), and by
 running the same path in the emulator (`tools/emu`) for the exact artifact.
 
 ## Timing
@@ -371,17 +371,23 @@ format 4 with the three counters 0, so every image has the same layout.
 
 Reset cause: `POR_TIMER_REG` holds its reset value 0x18 only after a power-on reset
 (the firmware writes 0x19 once booted); other resets are told apart by a marker in
-uninitialised retained RAM written at boot and just before our own resets. SDK 6.0.12's
-linker script clears that area at every reset (its zero table starts at
-`__ret_data_start__` = the uninit section) and places it at `RET_MEM_BASE` (0x07FD4xxx),
-inside the RAM the SDK 6.0.12 secondary bootloader runs from at every reset
+uninitialised retained RAM written at boot and just before our own resets. The start-up code
+does not clear that area, but the SDK's linker script places it at 0x07FD41EC, inside the RAM
+that the SDK 6.0.12 secondary bootloader runs from at every reset
 (`utilities/secondary_bootloader/startup/bootloader_585.sct`: `ER_2 0x07FD4000 0x4000`,
-code + data + stack). `fw/sdk-edits/03` takes it out of the zero table
-and places it directly below the stack (0x07FD3BD4, 20 of 24 B used: reset mark 8 B +
-crash record 12 B), above the image, `.bss` and heap and below 0x07FD4000;
+code + data + stack; the clock's own bootloader uses less, 0x07FD6000–0x07FD7AFF).
+`fw/sdk-edits/03` places it directly below 0x07FD4000 instead (0x07FD3FE8 in every variant, 20
+of 24 B used: reset mark 8 B + crash record 12 B), above the image, `.bss`, heap and stack;
 `fw/tools/check_ram_layout.py` fails the build otherwise. The boot ROM's own RAM use is
-not documented; the device test in `docs/install.md` (reset cause 3 after
-`REBOOT`) confirms the area survives the boot path.
+not documented, so only a device can show that the area survives the boot path: the reset cause
+is then 3 after `REBOOT`. The address 0x07FD3FE8 has not been checked on one yet (v0.1.0 has the
+area at 0x07FD3BD4).
+
+Because of the other address, the first boot after an upload that replaces v0.1.0 with a later image
+finds no valid mark and reports reset cause 0 instead of 3. The other way round it can be 0 too, or 3
+if the mark that v0.1.0 left is still there: at that place the later image has the lower part of its
+stack, which it hardly uses.
+From the next reset on the cause is right.
 
 The DA14585 has no reset-status register (`RESET_STAT_REG` exists on the DA14531 only;
 SDK `arch_system.c` `system_init()` reads it under `__DA14531__` and passes
@@ -1004,24 +1010,45 @@ layout, no upload over an unproven fallback; see `tools/ble/README.md`.
 
 ## SDK fixes
 
-The SDK tree stays read-only. Fixes for defects of SDK 6.0.12 are
+The SDK tree stays read-only. Our fixes for defects of SDK 6.0.24 are
 either in our code or are edit scripts in `fw/sdk-edits/`, applied by `fw/mk/sdk.mk` at
 build time to copies in `<OUT_DIR>/gen/sdk`. An edit script holds line numbers, the
 SHA-256 of the SDK file it was written for and our own text, never SDK source; the build
-stops if the hash does not match:
+stops if the hash does not match. The table also names defects of SDK 6.0.12, which v0.1.0 was
+built with, where 6.0.24 has a fix of its own:
 
 | Finding | Fix |
 |---|---|
 | H1 XTAL16M OTP trim lost after the first sleep (LPCBARESDK-706) | fixed in the SDK: `xtal16m_calibration_check()` records the active trim whatever set it |
 | H2 write offset ≠ 0 → `ASSERT_ERROR` (watchdog reset) in `custs1_task.c` | no peer gets there: only a prepared write has an offset, and `app_gatt.c` answers every attribute info request, which the stack sends first, with an error |
 | M1 GAPC command error → `ASSERT_ERROR` (races the SUOTA reboot disconnect) | edit 02: `ASSERT_WARNING` for every status (LPCBARESDK-1159). The SDK lets only a disconnect with 0x43 pass; this ROM reports 0x9C when ours races the peer's |
-| M2 uninit retention area zeroed at every reset | edit 03: the area is outside the zero table; `check_ram_layout.py` |
-| M3 RAM retention sized from the code end only | `CFG_CUSTOM_SCATTER_FILE` + all blocks retained (`#error` otherwise); `check_ram_layout.py` checks every RAM section and the stack against the retained blocks and prints what the SDK's automatic sizing would have done |
+| M2 uninit retention area zeroed at every reset | fixed in the SDK; edit 03 still moves the area out of the bootloader's RAM (see "Reset cause") |
+| M3 RAM retention sized from the code end only | fixed in the SDK: the project names the blocks to retain. We retain all (`#error` otherwise) |
+| the start-up code counts the lengths in its tables in words, the linker script writes bytes: four times too much would be cleared | edit 03: words; `check_ram_layout.py` compares both tables with the areas |
+| the stack lies directly above the heap | edit 03: at a fixed address over free RAM, below the reset mark |
+| an image file whose length is a multiple of 4096 makes a SUOTA receiver erase the sector after it too | edit 03: one more word at the end of `.data`; `fix_image_header.py` stops the build if a file has such a length all the same |
+| `mkimage` writes 0x00 into byte 33 of the image header, which the boot guard would read as eight failed boots | `fix_image_header.py`: 0xFF, and a check of bytes 33–63 |
 | M4/U5 no secure lock after IMG_END | fixed in the SDK: `SUOTAR_SECURE_LOCK_FEATURE` (`#error` otherwise; status 0x19) |
 | L1 `suotar_task.c` reads 4/2 value bytes whatever the write length | edit 04: exact lengths, for `MEM_DEV`, `GPIO_MAP`, `PATCH_LEN` and the status configuration (ATT error `0x0D`) |
 | the receiver stores the reserved header bytes as the peer sent them, and the boot guard would take them for its marks | edit 05: `0xFF`. It also takes out the `#warning` about the bank selection, which we need |
 | the receiver runs the kernel's scheduler while the flash erases | `flash_fw.c`: the erase is waited for |
 | L4 `attm_db_128.c` 32-attribute limit | `_Static_assert(CUSTS1_IDX_NB <= 32)` (17 FULL, 22 with DUMP, 12 MINIMAL) |
+
+**ROM fixes.** Much of the BLE stack is in the chip's mask ROM. The SDK replaces ROM code at every
+boot and wake-up: 18 functions and 7 message handlers (10 and 4 with SDK 6.0.12, in v0.1.0). What
+the ones that a client can reach before pairing do:
+
+| Input | With the fix |
+|---|---|
+| connection request with timing values outside the specification | ignored, advertising goes on (new: the ROM alone checks only some of the values) |
+| channel map update that arrives after its instant | the new map is used at once, the connection stays (new) |
+| data packet while an encryption starts | the connection is closed at once with 0x3D (new) |
+| request for longer packets with a length or time outside our range | limited to our values, and longer packets are used (new: v0.1.0 rejects the request and stays at short ones) |
+| L2CAP packet in fragments | put together before anything reads it (also in v0.1.0) |
+
+Six of the new functions belong to pairing, which this firmware does not use. `tools/emu/test_rom.py`
+checks that the image installs the fixes, `test_sdk_fixes.py` what they do (all of the table but the
+packet length).
 
 **Resets and deep power-down.** Renesas AN-B-010 warns that a software or watchdog
 reset with the flash in deep power-down can leave a device with the secondary

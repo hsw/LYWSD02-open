@@ -179,6 +179,19 @@ If the picture is wrong, a rollback brings the stock screen back.
 
 The same two commands as in step 6. Build and test the new image first.
 
+After the update, `recover.py ... --action diag` (step 4) shows the reset cause `software`.
+
+**Coming from v0.1.0:**
+
+- No build with SDK 6.0.24 has run on a clock yet, only in the emulator, which models neither the
+  radio nor the current. Make sure first that you can [go back to stock](#back-to-stock).
+- The sources need SDK 6.0.24 now: get it and run `tools/setup_sdk.sh` again ([README](../README.md)).
+- Both builds call themselves 0.1.0. The software revision in Device Information (`2a28`) tells them
+  apart: `v_6.0.24.1464` is the new one, v0.1.0 has `v_6.0.12.1020.2`.
+- The first boot of the new image shows the reset cause `unknown` (0), because the two keep the mark
+  for it at different addresses. The other way round it can show `unknown` too. That is no fault, and
+  from the next reset on the cause is right.
+
 ## Back to stock
 
 **Normally there is nothing to flash.** Stock is still in the other bank, and a rollback only switches
