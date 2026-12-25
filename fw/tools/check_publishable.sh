@@ -4,6 +4,7 @@
 # data, binaries, credentials, personal data and local paths.
 # The one allowed exception is fw/third_party/xiaomi-lywsd02-waveforms (vendored, not
 # MIT: own LICENSE and WHENCE); it is checked separately below.
+# Also the addresses in the commits that are not in origin/main yet.
 # Exits non-zero if anything is found.   Usage: fw/tools/check_publishable.sh
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 2
 status=0
@@ -59,6 +60,20 @@ report "non-text files" "$(grep -vE '^(fw/qa/fuzz/seeds/|docs/images/[^/]+\.(jpg
 # our own photos live in docs/images; a phone writes the place and the device into them
 report "photo metadata (EXIF, XMP, Photoshop)" "$(grep -iE '\.(jpe?g|png|heic|webp|gif)$' "$list" | while IFS= read -r f; do
     LC_ALL=C grep -qaE 'Exif|eXIf|ns\.adobe\.com/xap|Photoshop 3\.0' "$f" && echo "$f"; done)"
+
+# Published commits show their addresses to everybody. Not in CI: contributors use their own
+# there, and a checkout may lack origin/main. The address itself is not printed.
+base=refs/remotes/origin/main
+if [ -z "${CI:-}" ] && git rev-parse -q --verify "$base" >/dev/null; then
+    if log=$(git log --format='%h author %ae%n%h committer %ce' "$base..HEAD"); then
+        # GitHub itself commits what is merged or edited on its site, with noreply@github.com
+        report "commits with an address that does not end in @users.noreply.github.com" \
+            "$(printf '%s\n' "$log" | grep -vE '^$|@users\.noreply\.github\.com$|^[^ ]+ committer noreply@github\.com$' \
+               | cut -d' ' -f1,2)"
+    else
+        report "the addresses in new commits are not checked" "git log $base..HEAD failed"
+    fi
+fi
 
 [ $status -eq 0 ] && echo "check_publishable: OK ($(wc -l <"$list" | tr -d ' ') files; vendored waveforms carry LICENSE + WHENCE)"
 exit $status

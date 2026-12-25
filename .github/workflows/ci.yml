@@ -34,7 +34,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Repository contents
-        run: bash fw/tools/check_publishable.sh
+        run: |
+          bash fw/tools/check_publishable.sh
+          python3 -I fw/tools/test_check_publishable.py
       - name: Firmware logic, drivers, rendering
         run: |
           make -C fw/app/test test

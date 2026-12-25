@@ -9,7 +9,7 @@
 # keeps building without warnings and booting in the emulator, and the battery percentage on the
 # panel is tested) and with EINK_TEST=1 (only for the checks of its test jobs). Phase 2 runs every
 # check against exactly those files: host tests (application, drivers, display), GATT checks,
-# tools/ble pytest, the fw/qa tooling, the tests of the link check, the uploader dry run, every
+# tools/ble pytest, the fw/qa tooling, tests of scripts in fw/tools, the uploader dry run, every
 # emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and CBMC. Phase 3 compares fw/qa
 # findings with the baseline and prints a timing table and the image md5s.
 #
@@ -122,6 +122,9 @@ run_job() {
     rom-symbols)
         python3 -I fw/tools/test_rom_symbols.py >"$log" 2>&1 || rc=$?
         msg=$(tail -1 "$log") ;;
+    publishable)                # the tests of fw/tools/check_publishable.sh, not the check itself
+        python3 -I fw/tools/test_check_publishable.py >"$log" 2>&1 || rc=$?
+        msg=$(grep -E "^Ran " "$log") ;;
     dry-run)
         (cd tools/ble && uv run --quiet --with bleak python -I suota_upload.py upload \
             --image "$VERIFY_OUT/min/lywsd02-rec.img" --dry-run) >"$log" 2>&1 || rc=$?
@@ -207,7 +210,7 @@ echo "== phase 1: build  ->  ${VERIFY_OUT#"$REPO"/}"
 if [ $fail != 0 ]; then echo "build failed, stopping"; exit 1; fi
 
 jobs=()
-[ $ONLY_BL = 1 ] || jobs+=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools wrap-check rom-symbols)
+[ $ONLY_BL = 1 ] || jobs+=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools wrap-check rom-symbols publishable)
 if [ $EMU = 1 ] && [ $ONLY_BL = 0 ]; then
     for v in full rt min; do
         for t in recovery boot_guard suota_fw; do
