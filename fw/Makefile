@@ -150,7 +150,10 @@ FLASH_WRAP := spi_flash_page_erase spi_flash_block_erase spi_flash_block_erase_n
   spi_flash_enable_with_autodetect \
   spi_flash_read_data spi_flash_read_data_buffer spi_flash_read_data_dma
 SUOTA_WRAP := app_suotar_read_mem app_suotar_img_hdlr
-EXTRA_LDFLAGS += $(foreach f,$(FLASH_WRAP) $(SUOTA_WRAP),-Wl,--wrap=$(f))
+# The ROM's handler of received ATT PDUs, which the ROM calls through the SDK's jump table:
+# app/att_filter.c refuses prepared writes in front of it.
+ATT_WRAP := atts_l2cc_pdu_recv_handler_func
+EXTRA_LDFLAGS += $(foreach f,$(FLASH_WRAP) $(SUOTA_WRAP) $(ATT_WRAP),-Wl,--wrap=$(f))
 
 # --- SDK fixes applied at build time to copies in $(OUT_DIR)/gen/sdk (mk/sdk.mk) ----
 #   02 app_task.c: every error completion of a GAPC command is ASSERT_WARNING, not
@@ -182,7 +185,7 @@ ramcheck: $(ELF) $(RAM_CHECK) $(RAM_CHECK_TEST)
 wrapcheck: $(ELF) $(WRAP_CHECK)
 	@python3 -I $(WRAP_CHECK) --objdump $(OBJDUMP) --nm $(CROSS)nm --map $(OUT_DIR)/$(NAME).map \
 	  --sdk-source $(SDK_ROOT)/sdk/platform/driver/spi_flash/spi_flash.c \
-	  $(ELF) $(FLASH_WRAP) -- $(SUOTA_WRAP)
+	  $(ELF) $(FLASH_WRAP) -- $(SUOTA_WRAP) $(ATT_WRAP)
 
 # E-ink waveform sets: the vendored copy if present, else generated from STOCK_IMG.
 # The font / wiring / icon tables are hand-authored (drivers/eink/eink_font.c);

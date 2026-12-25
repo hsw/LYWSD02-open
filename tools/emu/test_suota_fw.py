@@ -51,14 +51,15 @@ from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_A
                                UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R12)
 
 from bootloader_model import select_boot_bank
-from emu_core import RET_MAGIC, SYSRAM_BASE, EmuError, dwarf_lookup, pack_struct
+from emu_core import RET_MAGIC, SYSRAM_BASE, ChipReset, EmuError, dwarf_lookup, pack_struct
 from flashmodel import JEDEC_W25X20CL
-from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, Client, MainLoop, build_id,
-                     count_insns, default_handler, elf_payload, fcall, is_minimal,
+from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, LLID_START, Client, MainLoop, Stack,
+                     build_id, count_insns, default_handler, elf_payload, fcall, is_minimal,
                      msg_handler, new_emu, our_elf, suota_window, system_init_native)
 from fwstatus import decode_boot_status, decode_diag
 from test_boot_guard import (BANK_A, BANK_B, HWCFG, PRODUCT_HDR, PROTECTED, Device,
                              build_flash, real_dump_flash)
+from test_rom import booted_emu
 
 VERBOSE = "-v" in sys.argv
 WIN = suota_window(BANK_B, BANK_A)         # our bank's SUOTA window
@@ -80,6 +81,8 @@ TIMESTAMP = 28                   # offset in an image header
 MARKS = slice(33, 64)            # reserved bytes of an image header; the boot guard's marks
 CLK_RADIO_REG, BLE_ENABLE = 0x50000008, 0x0080
 ATT_ERR_LEN = 0x0D               # invalid attribute value length
+ATT_ERR_NOT_SUPPORTED = 0x06     # request not supported
+PASSED_ON = 0x5A                 # result of the ROM's ATT handler where a stub stands for it
 CALL_REGS = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R12,
              UC_ARM_REG_LR)     # what a call may change
 RESULTS: list[tuple[str, bool, str]] = []
@@ -716,7 +719,7 @@ def scenario_connection_errors():
 
 
 def scenario_attribute_info():
-    print("\n== attribute info requests (the stack asks before a prepared write) ==")
+    print("\n== attribute info requests (behind the refusal of prepared writes) ==")
     rx = Rx("attribute-info")
     k = Kernel(rx.e)
     good = []
@@ -729,6 +732,44 @@ def scenario_attribute_info():
                 or k.get("custs1_att_info_rsp", d, "status") == 0:
             good.append(i)
     check("the answer is an error for each of the 256 attribute indexes", not good, str(good[:5]))
+    rx.finish()
+
+
+def scenario_att_filter():
+    """The filter in front of the ROM's handler of ATT PDUs, called as the jump table calls it.
+    What the whole stack makes of it is in scenario_prepared_writes(), which needs the ROM."""
+    print("\n== ATT filter called directly ==")
+    rx = Rx("att-filter")
+    e = rx.e
+    errors, passed = [], []
+    e.rom_impl("atts_send_error", lambda em: errors.append(tuple(em.arg(i) & 0xFFFF for i in range(4))))
+
+    def rom_handler(em):
+        passed.append((em.arg(0), em.arg(1)))
+        return PASSED_ON
+    e.rom_impl("atts_l2cc_pdu_recv_handler_func", rom_handler)
+    ind = e.alloc(40)
+
+    def pdu(conidx: int, data: bytes, length: int):
+        """What comes of a PDU of `length` bytes on the air: result, error answers, PDUs passed on."""
+        errors.clear()
+        passed.clear()
+        # status, remaining length, offset; length, channel; the unpacked fields
+        e.write(ind, struct.pack("<5H", 0, 0, 0, length, Client.ATT_CHANNEL) + data)
+        return fcall(e, "__wrap_atts_l2cc_pdu_recv_handler_func", conidx, ind), errors[:], passed[:]
+
+    prepare = struct.pack("<BxHHH", 0x16, 0x1234, 0, 18) + bytes(18)
+    got = {(c, n): pdu(c, prepare, n) for c in (0, 2) for n in (5, 6, 7, 23)}
+    bad = {k: r for k, r in got.items() if r != (0, [(k[0], 0x16, 0x1234, ATT_ERR_NOT_SUPPORTED)], [])}
+    check("Prepare Write, with a value or without: consumed, answered once with \"request not supported\""
+          " for its handle and connection, the ROM's handler does not see it", not bad, str(bad or ""))
+    on = (PASSED_ON, [], [(0, ind)])
+    bad = {n: r for n in range(1, 5) if (r := pdu(0, prepare, n)) != on}
+    check("... too short for opcode, handle and offset: left to the ROM's handler", not bad, str(bad or ""))
+    # every other opcode, Execute Write (0x18) and commands among them
+    bad = [op for op in range(256) if op != 0x16 and pdu(0, bytes([op]) + prepare[1:], 23) != on]
+    check("every other opcode: passed on unchanged, the handler's result returned", not bad,
+          " ".join(hex(op) for op in bad[:5]))
     rx.finish()
 
 
@@ -794,6 +835,99 @@ def scenario_client():
     short["status configuration"] = c.write(h["status"] + 1, b"\x01")
     check("short writes are answered with the length error, no session", set(short.values())
           == {ATT_ERR_LEN} and not lv.statuses() and e.u8(mem_dev) == 0x14, str(short))
+
+
+def scenario_prepared_writes():
+    print("\n== prepared (long) writes are refused before anything is stored ==")
+    read = struct.pack("<BxH", 0x0A, 3)         # the device name
+    name = b"LYWSD02-rec" if is_minimal() else b"LYWSD02-open"
+    name_rsp = struct.pack("<BxH", 0x0B, len(name)) + name
+
+    def good_read(answer):
+        """0 for a Read Response with the device name; anything else as it is."""
+        return 0 if answer and answer.startswith(name_rsp) else answer and answer[:24]
+
+    lv = Live()
+    c, bad = lv.client, {}
+    for i in lv.attributes:
+        for off in (0, 2):
+            got = c.prepare(i, off, b"\x01\x00"), good_read(c.request(read))
+            if got != (ATT_ERR_NOT_SUPPORTED, 0):
+                bad[i, off] = got
+        if (None, None) in bad.values():
+            break                       # nothing is answered any more in this connection
+    check("every attribute, with and without an offset: \"request not supported\", and the next"
+          " request is served", len(lv.attributes) > 20 and not bad,
+          f"{len(lv.attributes)} attributes, {len(bad)} wrong, statuses {set(bad.values())}")
+
+    # the application's own timers take memory too, so the measure is a connection that sends
+    # reads at the same moments
+    def in_use() -> list[int]:
+        """Bytes in use in each of the kernel's heaps."""
+        return [lv.e.call(lv.e.rom.names["ke_get_mem_usage"] | 1, heap) for heap in range(4)]
+
+    def same(a, b) -> bool:             # within the rounding of a block, less than one request
+        return all(abs(x - y) <= 16 for x, y in zip(a, b))
+
+    used, wrong = {}, {}
+    for kind, want in (("read", 0), ("prepared", ATT_ERR_NOT_SUPPORTED)):
+        lv = Live()
+        e, c, h = lv.e, lv.client, lv.hdl
+        # the attribute behind Service Changed (0x2A05): the stack serves it by itself
+        changed, = (i + 1 for i, u in lv.attributes.items() if u == b"\x05\x2a")
+        got = [c.prepare(i, 0, b"\x01\x00") if kind == "prepared" else good_read(c.request(read))
+               for _ in range(30) for i in (changed, h["mem_dev"])]
+        wrong[kind] = sorted({st for st in got if st != want}, key=str)
+        used[kind] = [in_use()]
+        for _ in range(30):
+            c.post(c.write_req(h["patch_data"], b"\x01", command=True))
+            c.run(20)
+        used[kind].append(in_use())
+    (r1, r2), (p1, p2) = used["read"], used["prepared"]
+    check("many in a row, to the Service Changed configuration and to MEM_DEV: all refused, as much"
+          " memory in use as after as many good reads", not any(wrong.values()) and same(r1, p1),
+          f"{r1}, {p1}, wrong answers {wrong}")
+    check("... write commands after them are handled as they come", same(r2, p2)
+          and good_read(c.request(read)) == 0 and not e.resets, f"{r2}, {p2}")
+    check("... no SUOTA session started", e.u8(e.elf.addr("suota_state") + layout()["mem_dev"][0])
+          == 0x14 and 0x10 not in lv.statuses())
+
+    c.out.clear()
+    c.post(read)
+    c.post(struct.pack("<BxHHH", 0x16, changed, 0, 1) + b"\x01")
+    c.run()
+    check("queued behind a read: both are answered", sorted(map(c.error, c.out))
+          == [0, ATT_ERR_NOT_SUPPORTED], str([a[:5] for a in c.out]))
+    check("Execute Write with nothing prepared, both flags: a good answer",
+          [c.error(c.request(bytes([0x18, flag]))) for flag in (0, 1)] == [0, 0])
+    st = c.write(changed, b"\x02\x00")
+    got = c.request(struct.pack("<BxH", 0x0A, changed))
+    check("an ordinary write to the Service Changed configuration is stored", st == 0
+          and got is not None and got[2:6] == b"\x02\x00\x02\x00", f"{st}, {got and got[:6]}")
+    sts = lv.upload(make_image(3000, seed="client"))
+    check("an upload in the same connection completes", sts[:1] == [0x10] and sts[-1:] == [0x02],
+          st_names(sts))
+
+
+def scenario_short_prepared_writes():
+    """From the link layer up: L2CAP judges the length of a PDU, not the ATT server."""
+    print("\n== prepared writes of every length, as packets of the link layer ==")
+    s = Stack(booted_emu()[1])
+    whole = struct.pack("<BHH", 0x16, 3, 0) + b"\x01\x00"
+
+    def answer(pdu: bytes) -> list[bytes]:
+        s.case(s.connected)
+        s.packet(LLID_START, struct.pack("<HH", len(pdu), 4) + pdu)
+        s.run(20)
+        return s.answers[:]
+    got = {n: answer(whole[:n]) for n in range(1, len(whole) + 1)}
+    invalid = {n: [a[:2] + a[-1:] for a in got[n]] for n in range(1, 5)}
+    check("shorter than opcode, handle and offset: an invalid PDU", all(a == [b"\x01\x16\x04"]
+          for a in invalid.values()), str(invalid))
+    refusal = [struct.pack("<BBHB", 0x01, 0x16, 3, ATT_ERR_NOT_SUPPORTED)]
+    check("complete, with a value or without: refused, the answer names the request and the"
+          " handle", all(got[n] == refusal for n in range(5, len(whole) + 1)),
+          str({n: got[n] for n in range(5, len(whole) + 1)}))
 
 
 def scenario_client_disconnect():
@@ -1244,7 +1378,7 @@ def scenario_wrappers():
               rc == 0xFD and n == 0, f"rc {rc:#x}, actual {n:#x}")
     dg = rx.diag()
     check("DIAG: refusals counted, last = read beyond 0x80000 (op 6)",
-          rx.refused() - r0 == 6 and dg["last_op"] == OP_READ, f"+{rx.refused() - r0} {dg['last_op_name']}")
+          rx.refused() - r0 == 7 and dg["last_op"] == OP_READ, f"+{rx.refused() - r0} {dg['last_op_name']}")
     fcall(e, "app_flash_open")                  # wake the flash (it sleeps between accesses)
     rc, n = sized("read_data", buf, 0x7FFF0, 16)
     check("read of the last 16 bytes allowed", rc == 0 and n == 16
@@ -1385,6 +1519,7 @@ def main():
     scenario_write_lengths()
     scenario_connection_errors()
     scenario_attribute_info()
+    scenario_att_filter()
     scenario_bad_bank()
     scenario_end_without_data()
     scenario_img_end_base()
@@ -1402,6 +1537,11 @@ def main():
         print("\n  [SKIP] the whole stack with a client: needs the ROM dump")
     else:
         scenario_client()
+        try:
+            scenario_prepared_writes()
+        except ChipReset as ex:
+            check("prepared writes: no reset", False, str(ex))
+        scenario_short_prepared_writes()
         scenario_client_disconnect()
         scenario_client_upload()
     scenario_real_dump()

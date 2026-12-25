@@ -148,6 +148,7 @@ fw/
 | `recovery.c` / `recovery_logic.c` | recovery window (10 s, no peripherals), CONTROL `HOLD` / `RESUME`, debounce, survive-due timing, crash counter in uninit retained RAM and safe mode (`docs/behaviour.md` "Recovery window, HOLD and safe mode"); starts the FULL peripherals |
 | `app_main.c` | FULL only, application core: peripheral init (from `recovery.c`, when the window closes), minute tick aligned to the RTC, measurement (SHTC3, GPADC VBAT), BTHome payload, non-blocking e-ink jobs (panel types 0, 1, 2, 3 and 6; only type 0 was seen on a real clock), settings in RTC registers |
 | `app_gatt.c`, `user_custs1_def.[ch]`, `config/user_custs_config.h` | GATT database (Xiaomi `ebe0ccb0` subset in FULL + control service `6e440001`) and write handling, DUMP streaming |
+| `att_filter.c` | wrapper of the ROM's handler of ATT PDUs: long (prepared) writes are refused |
 | `boot_guard.c` / `boot_guard_logic.c` | rollback to the other bank (GATT command, power-cycle gesture, watchdog loops); flash-write safety rules; self-OTA preconditions |
 | `flash_fw.c` / `flash_fw_logic.c` | flash firewall: `--wrap` wrappers of every mutating SPI-flash driver function, chip size pinned to 512 KB, reads bounded; pure policy |
 | `suota_guard.c` / `suota_guard_logic.c` | wrappers of the SDK SUOTA receiver entry points (`app_suotar_read_mem`, `app_suotar_img_hdlr`): bank/precondition/sequence checks, disconnect clean-up |
@@ -192,7 +193,8 @@ register write of any code in the image, the SDK SUOTA receiver included (policy
 the "covered where" table: `../docs/behaviour.md`, "Flash firewall"). The
 Makefile links with `-Wl,--wrap=<fn>` for every mutating function of
 `sdk/platform/driver/spi_flash/spi_flash.c` (`FLASH_WRAP`), plus the chip-size setters
-and the reads, and for the two SUOTA receiver entry points (`SUOTA_WRAP`).
+and the reads, for the two SUOTA receiver entry points (`SUOTA_WRAP`) and for the ROM's
+handler of ATT PDUs in the SDK's jump table (`ATT_WRAP`, `app/att_filter.c`).
 `tools/check_flash_wrap.py` then checks the linked ELF and prints the evidence:
 
 ```

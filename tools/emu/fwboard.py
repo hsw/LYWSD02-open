@@ -429,6 +429,9 @@ class Client(Host):
         """A write request; its ATT status, None without an answer."""
         return self.error(self.request(self.write_req(handle, value)))
 
+    def prepare(self, handle: int, offset: int, value: bytes) -> int | None:
+        return self.error(self.request(struct.pack("<BxHHH", 0x16, handle, offset, len(value)) + value))
+
 
 # Link layer
 LLID_CONTINUE, LLID_START, LLID_CONTROL = 1, 2, 3

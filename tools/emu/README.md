@@ -399,6 +399,7 @@ handlers (`Gatt`), with the kernel's message functions stubbed.
 | writes of every wrong length (messages) | — | `0x0D` for `MEM_DEV`, `GPIO_MAP`, `PATCH_LEN` and the status configuration; the application hears nothing |
 | GAPC commands that end with an error (messages) | — | `DISCONNECT` with `0x43` and `0x9C` and two others: no reset; the planned reboot follows the disconnect indication |
 | attribute info requests | — | an error for each of the 256 indexes |
+| ATT filter called directly, the ROM's functions stubbed | — | a Prepare Write is answered once with `0x06` and goes no further; a shorter one and every other opcode go on to the ROM's handler unchanged |
 | image ending exactly at the end of our window | nothing from that address on changes | the upload completes and boots |
 | image ending on a sector boundary inside our bank | an erase inside our bank is allowed | — |
 | link lost mid-upload | stale SDK state + real handler: firewall refuses | `user_app_disconnect`: receiver reset, window closed, flash in deep power-down; later block/`IMG_END` refused |
@@ -408,7 +409,9 @@ handlers (`Gatt`), with the kernel's message functions stubbed.
 | preconditions | — | other bank CRC broken / not bootable → session forced into that free bank (after such a session the free bank's CRC result is gone: NOT_READY until re-checked); our own CRC broken with a free other bank / own bank unknown → `MEM_DEV` refused (`0x09`), no session; bank 1 requested → forced to bank 2 |
 
 In ROM mode the whole firmware also runs with a connected client (`fwboard.Client`): short
-writes, a disconnect that arrives in the middle of an erase, an upload up to the reboot.
+writes, prepared writes to every attribute (refused with `0x06`, no memory kept, the next request
+is served), a disconnect that arrives in the middle of an erase, an upload up to the reboot. Prepared
+writes of every length also go in as packets of the link layer (`fwboard.Stack`).
 
 Plus the firewall wrappers called directly (writes outside a session, stock validflag, memory
 protection: "none" is OK, anything else refused and counted,

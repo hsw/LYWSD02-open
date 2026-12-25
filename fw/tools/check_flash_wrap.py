@@ -12,7 +12,8 @@ It also prints, from the linker map / cross-reference table, which objects refer
 each wrapper (the evidence that callers were redirected).
 
 usage: check_flash_wrap.py --objdump OBJDUMP --nm NM --map MAP ELF FN... [-- FN...]
-Functions after `--` are checked the same way (e.g. the SUOTA receiver entry points).
+Functions after `--` are checked the same way (the SUOTA receiver entry points, and the
+ROM's ATT handler: its address must not be in the SDK's jump table).
 Exit status 0 = OK, 1 = violation.
 """
 import argparse
@@ -27,11 +28,12 @@ def run(cmd):
 
 
 def symbols(nm, elf):
-    """name -> address for function symbols (Thumb bit cleared)."""
+    """name -> address for function symbols (Thumb bit cleared). ROM functions are absolute
+    symbols (A)."""
     out = {}
     for line in run([nm, "-n", elf]).splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[1] in "TtWw":
+        if len(parts) == 3 and parts[1] in "TtWwA":
             out.setdefault(parts[2], int(parts[0], 16) & ~1)
     return out
 

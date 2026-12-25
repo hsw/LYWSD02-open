@@ -219,6 +219,10 @@ rollback and to receive the next image, so being found quickly matters more ther
 No pairing, no encryption. Values are stored in the attribute database (CUSTS1) and
 refreshed by the application.
 
+Long (prepared) writes are not supported: a Prepare Write Request to any attribute is
+answered with the ATT error `0x06` (request not supported), and nothing is stored for it. In v0.1.0
+the answer depends on the attribute, and the stack keeps some of these requests in RAM.
+
 ### Xiaomi environment service `ebe0ccb0-7a0a-4b0c-8a1a-6ff2997da3a6`
 
 Subset of the stock service; UUIDs and formats as in `docs/ble-api.md`, so the Home
@@ -1048,7 +1052,8 @@ built with, where 6.0.24 has a fix of its own:
 | Finding | Fix |
 |---|---|
 | H1 XTAL16M OTP trim lost after the first sleep (LPCBARESDK-706) | fixed in the SDK: `xtal16m_calibration_check()` records the active trim whatever set it |
-| H2 write offset ≠ 0 → `ASSERT_ERROR` (watchdog reset) in `custs1_task.c` | no peer gets there: only a prepared write has an offset, and `app_gatt.c` answers every attribute info request, which the stack sends first, with an error |
+| H2 write offset ≠ 0 → `ASSERT_ERROR` (watchdog reset) in `custs1_task.c` | no peer gets there: only a prepared write has an offset, and those are refused (next row); behind that, `app_gatt.c` answers every attribute info request with an error |
+| long (prepared) writes: the stack would keep each request in RAM, and no attribute of ours needs one | not supported. `att_filter.c`: a wrapper (`--wrap`) in the SDK's jump table, in front of the ROM's handler of ATT PDUs, refuses every Prepare Write Request; `check_flash_wrap.py` checks that the table holds the wrapper |
 | M1 GAPC command error → `ASSERT_ERROR` (races the SUOTA reboot disconnect) | edit 02: `ASSERT_WARNING` for every status (LPCBARESDK-1159). The SDK lets only a disconnect with 0x43 pass; this ROM reports 0x9C when ours races the peer's |
 | M2 uninit retention area zeroed at every reset | fixed in the SDK; edit 03 still moves the area out of the bootloader's RAM (see "Reset cause") |
 | M3 RAM retention sized from the code end only | fixed in the SDK: the project names the blocks to retain. We retain all (`#error` otherwise) |
