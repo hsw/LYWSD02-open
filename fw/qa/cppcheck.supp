@@ -1,4 +1,0 @@
-# cppcheck suppressions (one per line: id[:file[:line]]). Keep this list short and
-# explain every entry.
-# GCC section attribute macros from the SDK that cppcheck cannot expand.
-unknownMacro

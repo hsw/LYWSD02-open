@@ -1,6 +1,7 @@
 # fw/qa: static analysis, sanitizers, fuzzing, model checking
 
-Everything here can be re-run. It writes only to `fw/qa/out/` and `fw/qa/reports/`,
+Everything here can be re-run. It writes only to `fw/qa/out/` and `fw/qa/reports/` (or `REPORTS=`;
+`tools/verify.sh` uses the folder `qa` of its own output),
 both git-ignored. Nothing touches a device. Sources under `fw/app`, `fw/drivers`, `fw/lib`
 and `fw/hal`, and the SDK, are analysed as they are; the harnesses never modify them.
 
@@ -9,9 +10,9 @@ and `fw/hal`, and the SDK, are analysed as they are; the harnesses never modify 
 | Where | Tool | Version | Target |
 |---|---|---|---|
 | macOS (Homebrew) | clang, libFuzzer, ASan, UBSan | LLVM 23 | `sanitize`, `fuzz` |
-| macOS (Homebrew) | cppcheck | 2.23 | `cppcheck` |
-| macOS (Homebrew) | semgrep (`--metrics=off`) | 1.189 | `semgrep` |
-| macOS (Homebrew) | flawfinder | 2.0.20 | `flawfinder` |
+| macOS (Homebrew); CI: `lywsd02-qa` | cppcheck | 2.23; 2.17.1 | `cppcheck` |
+| macOS (Homebrew); CI: pipx | semgrep (`--metrics=off`) | 1.190 | `semgrep` |
+| macOS (Homebrew); CI: `lywsd02-qa` | flawfinder | 2.0.20; 2.0.19 | `flawfinder` |
 | macOS (uv) | hypothesis + pytest | latest | `pyfuzz` |
 | `lywsd02-qa` image (this Dockerfile, Debian trixie, pinned package versions) | clang-tidy, newlib headers | 19.1.7 | `tidy` |
 | `lywsd02-qa` | CBMC | 6.6.0 | `cbmc` |
@@ -46,7 +47,12 @@ Native runs use `/opt/homebrew/opt/llvm/bin` if it is present (override with `LL
 `CLANG` and so on). Docker runs put their build products in `out/docker/` and share
 `reports/`.
 
-`check` (and `all`) exits non-zero only for findings that are not in `baseline.txt`. A
+`check` (and `all`) exits non-zero for findings that are not in `baseline.txt`, and for tools
+that did not run. A tool that is missing or breaks off leaves a finding (`failed`, `did not run`,
+`NO VERDICT` and so on) or no findings file, never an empty list, and each target first deletes its
+old findings. `check TOOLS="tidy cbmc"` compares only these tools and fails if one has no findings
+file; `all`, `docker-all`, `tools/verify.sh` and CI name their tools this way.
+`tools/test_qa.py` tests it. (`coverage` is a report and is not judged.) A
 finding is `tool|file|rule|message`, without line numbers, so unrelated edits do not
 invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash files in
 `reports/crashes/<harness>/` are its reproducers. To accept a finding, copy its line from
@@ -56,16 +62,23 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
 
 * **ccdb:** runs `make -n -B` on the real firmware build and writes
   `out/ccdb/compile_commands.json`. It covers our sources only, with the exact flags, defines
-  and `-include` pre-includes.
+  and `-include` pre-includes. It needs the SDK, and so do cppcheck, tidy and the analyzer.
+  `tools/verify.sh` runs tidy and the analyzer in Docker; in CI all three run in the job
+  `firmware`.
 * **cppcheck:** runs over the ccdb with `--enable=warning,portability,performance
-  --inline-suppr` and platform arm32. SDK headers are parsed for their types, and SDK
-  diagnostics are suppressed.
+  --inline-suppr` and platform arm32. It gets the compiler's macros and the forced includes
+  explicitly: without them it breaks off in an SDK header and says so only there. Such an abort is
+  a finding; other messages about SDK headers are dropped.
 * **tidy:** clang-tidy 19 with `--target=thumbv6m-none-eabi`, newlib headers, and the SDK
   include dirs as `-isystem`. The checks are `bugprone-*,cert-*,clang-analyzer-*,misc-*`
   minus the noisy ones listed in `TIDY_CHECKS`.
-* **analyzer:** `arm-none-eabi-gcc -fanalyzer` with the ccdb flags.
+* **analyzer:** `arm-none-eabi-gcc -fanalyzer` with the ccdb flags and raised limits. A function
+  that it did not analyse completely is a finding.
 * **flawfinder:** `--minlevel=2 --falsepositive` on our sources.
-* **semgrep:** `p/c` plus `semgrep/rules.yml`, which checks four rules:
+* **semgrep:** `p/c` plus `semgrep/rules.yml`. `p/c` is downloaded, so without a network `check`
+  fails; `SEMGREP_REGISTRY=0` runs the local rules only, as CI does. Code that semgrep could not
+  parse is a finding too, except `#if` lines and variables with a section attribute. The local
+  rules check four things:
   * flash erase and program calls appear only in `flash_fw.c` and `boot_guard.c`;
   * `bm8563_set()` is called only from `app_main.c`;
   * raw I2C writes to the RTC happen only in the driver and in `settings_store()`;

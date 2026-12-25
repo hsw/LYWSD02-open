@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Helpers for fw/qa/Makefile (stdlib only; run with python3 -I).
 
-  qa.py ccdb FW_DIR OUT_DIR SDK_ROOT       compile_commands.json from `make -n -B` of the
-                                           real firmware build (our sources only)
+  qa.py ccdb FW_DIR OUT_DIR SDK_ROOT SRC... compile_commands.json from `make -n -B` of the
+                                           real firmware build (our sources only); fails
+                                           if a SRC is not in it
   qa.py run-ccdb CCDB LOG -- CMD...        run CMD (e.g. arm-none-eabi-gcc -fanalyzer) with
                                            every entry's flags; '{}' = source file
   qa.py tidy CCDB LOG TIDY NEWLIB CHECKS CFG  clang-tidy (thumbv6m) over the ccdb entries
-  qa.py findings TOOL LOG OUT              normalise a tool log into fingerprints
-  qa.py check BASELINE FINDINGS...         exit 1 on fingerprints not in the baseline
+  qa.py findings TOOL LOG OUT [EXTRA_LOG]  normalise a tool log into fingerprints
+  qa.py check BASELINE FINDINGS...         exit 1 on fingerprints not in the baseline and on
+                                           a missing findings file
   qa.py lcov-summary INFO OUT              per-file line/branch coverage + uncovered
                                            branches of boot_guard_logic.c
+
+A tool that did not do its work must never look clean: every failed run becomes a finding
+("FINDING ..." lines in its log), and so does a missing or unreadable log.
 """
+import concurrent.futures
 import json
 import os
 import re
@@ -24,7 +30,7 @@ def sh(cmd, **kw):
 
 
 # ---------------------------------------------------------------------------------- ccdb
-def cmd_ccdb(fw, out, sdk_root):
+def cmd_ccdb(fw, out, sdk_root, expected):
     """Dry-run the real build and keep the compile lines of our own C sources."""
     fw = os.path.abspath(fw)
     os.makedirs(out, exist_ok=True)
@@ -59,9 +65,15 @@ def cmd_ccdb(fw, out, sdk_root):
                 continue
             clean.append(a)
         entries.append({"directory": fw, "file": src, "arguments": clean})
+    left_out = {os.path.abspath(s) for s in expected} - {e["file"] for e in entries}
+    if left_out or not entries:
+        sys.exit("ccdb: not in the output of make -n: " + " ".join(sorted(rel(s) for s in left_out)))
     entries.sort(key=lambda e: e["file"])
-    with open(os.path.join(out, "compile_commands.json"), "w") as f:
+    # replaced in one step: docker-tidy and docker-analyzer may run at the same time
+    tmp = os.path.join(out, f"compile_commands.{os.uname().nodename}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
         json.dump(entries, f, indent=1)
+    os.replace(tmp, os.path.join(out, "compile_commands.json"))
     print(f"ccdb: {len(entries)} entries -> {out}/compile_commands.json")
 
 
@@ -77,18 +89,26 @@ def flags_of(entry):
     return a[:i] + a[i + 2:]
 
 
+def run_each(ccdb, log, command):
+    """Run command(entry) for every file; a run that fails leaves a FINDING line in the log.
+    clang-tidy and gcc exit with 0 after warnings: anything else is an incomplete analysis."""
+    def one(e):
+        try:
+            p = sh(command(e), cwd=e["directory"])
+            return e, p.stdout + p.stderr, p.returncode
+        except OSError as x:
+            return e, f"{x}\n", "none"
+
+    with open(log, "w") as lf, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for e, out, status in pool.map(one, load_ccdb(ccdb)):
+            lf.write(f"### {e['file']}\n{out}")
+            if status != 0:
+                lf.write(f"\nFINDING failed on {rel(e['file'])}, exit {status}\n")
+    print(f"log {log}")
+
+
 def cmd_run_ccdb(ccdb, log, argv):
-    rc_all = 0
-    with open(log, "w") as lf:
-        for e in load_ccdb(ccdb):
-            cmd = [x.replace("{}", e["file"]) for x in argv] + flags_of(e)
-            p = sh(cmd, cwd=e["directory"])
-            lf.write(f"### {e['file']}\n{p.stdout}{p.stderr}")
-            if p.returncode != 0:
-                rc_all = 1
-                lf.write(f"### exit {p.returncode}\n")
-    print(f"run-ccdb: log {log}")
-    return 0
+    run_each(ccdb, log, lambda e: [x.replace("{}", e["file"]) for x in argv] + flags_of(e))
 
 
 SDK_MARK = "/sdk/dialog-"
@@ -109,13 +129,8 @@ def clang_flags(entry, newlib):
 
 
 def cmd_tidy(ccdb, log, tidy, newlib, checks, config):
-    with open(log, "w") as lf:
-        for e in load_ccdb(ccdb):
-            cmd = [tidy, "--quiet", f"--checks={checks}", f"--config-file={config}", e["file"],
-                   "--"] + clang_flags(e, newlib)
-            p = sh(cmd, cwd=e["directory"])
-            lf.write(f"### {e['file']}\n{p.stdout}{p.stderr}")
-    print(f"tidy: log {log}")
+    run_each(ccdb, log, lambda e: [tidy, "--quiet", f"--checks={checks}", f"--config-file={config}",
+                                   e["file"], "--"] + clang_flags(e, newlib))
 
 
 # ------------------------------------------------------------------------------ findings
@@ -131,7 +146,7 @@ def rel(path):
 
 def norm_msg(m):
     m = re.sub(r"/\S*?/fw/", "fw/", m.strip())   # same text natively and in Docker
-    m = re.sub(r"\b\d+\b", "N", m)
+    m = re.sub(r"(?<!\bexit )\b\d+\b", "N", m)      # but keep the exit status of a failed tool
     return re.sub(r"\s+", " ", m)[:160]
 
 
@@ -139,7 +154,13 @@ def findings_gcc_like(log, tool):
     """file:line:col: warning: msg [rule] -- gcc -fanalyzer, clang-tidy, clang."""
     out = set()
     pat = re.compile(r"^(/[^:\s]+):(\d+):(\d+): (warning|error): (.*?)(?: \[([^\]]+)\])?$")
+    source = "-"
     for line in open(log, errors="replace"):
+        if line.startswith("### "):
+            source = line[4:].strip()
+        if line.rstrip().endswith("[-Wanalyzer-too-complex]"):      # often without a location
+            out.add(f"{tool}|{rel(source)}|-Wanalyzer-too-complex|not analysed completely")
+            continue
         m = pat.match(line.rstrip())
         if not m:
             continue
@@ -150,6 +171,12 @@ def findings_gcc_like(log, tool):
     return out
 
 
+# cppcheck gives up on the whole file after one of these, and still exits with 0
+CPPCHECK_ABORTS = ("preprocessorErrorDirective", "syntaxError", "unknownMacro", "internalError",
+                   "internalAstError", "cppcheckError", "cppcheckLimit", "missingInclude",
+                   "premium-internalError", "unhandledChar")
+
+
 def findings_cppcheck(log):
     out = set()
     for line in open(log, errors="replace"):
@@ -158,8 +185,12 @@ def findings_cppcheck(log):
         if len(parts) != 5 or not parts[0]:
             continue
         path, _, sev, rid, msg = parts
-        if SDK_MARK in path or rid in ("missingIncludeSystem", "checkersReport"):
+        if rid in ("missingIncludeSystem", "checkersReport"):
             continue
+        if "/fw/" not in path:        # an SDK header
+            if rid not in CPPCHECK_ABORTS:
+                continue
+            path = os.path.basename(path)
         out.add(f"cppcheck|{rel(path)}|{rid}|{norm_msg(msg)}")
     return out
 
@@ -175,14 +206,51 @@ def findings_flawfinder(log):
     return out
 
 
-def findings_semgrep(log):
+# What semgrep cannot parse here and does not matter: #if lines (it reads both branches) and
+# definitions of variables with a section attribute.
+SEMGREP_SKIPS = re.compile(r"""^\s*(\#\s*(if|ifdef|ifndef|elif|else|endif)\b.*
+                                 |[^(){}=;]*(__SECTION_ZERO\("\w+"\)
+                                            |__attribute__\s*\(\(section\("[\w.]+"\)[^(){}]*\)\))
+                                  [^(){}]*;\s*(/\*.*)?)?$""", re.X)
+
+
+def semgrep_unparsed(spans):
+    """The first line of every span that does matter."""
+    out = set()
+    for s in spans:
+        first, last = s["start"]["line"], s["end"]["line"]
+        if last > first and s["end"]["col"] <= 1:
+            last -= 1                 # ends before the first character of that line
+        try:
+            with open(s["path"], errors="replace") as f:
+                lines = f.read().split("\n")[first - 1:last]
+        except OSError:
+            lines = []
+        rest = [x for x in lines if not SEMGREP_SKIPS.search(x)]
+        if rest or not lines:
+            out.add(f"semgrep|{rel(s['path'])}|not parsed|{norm_msg(rest[0] if rest else '?')}")
+    return out
+
+
+def findings_semgrep(log, sources):
+    """Also what semgrep skipped: with exit status 0 it lists in "errors" the code it could not
+    parse and the files that took too long."""
     out = set()
     try:
         data = json.load(open(log))
-    except (OSError, ValueError):
-        return out
-    for r in data.get("results", []):
+        scanned = data["paths"]["scanned"]
+    except (OSError, ValueError, KeyError):
+        return {"semgrep|no result (see semgrep.err)"}
+    for s in {rel(s) for s in sources} - {rel(s) for s in scanned}:
+        out.add(f"semgrep|{s}|not scanned")
+    for r in data["results"]:
         out.add(f"semgrep|{rel(r['path'])}|{r['check_id'].split('.')[-1]}")
+    for e in data["errors"]:
+        kind, spans = e["type"] if isinstance(e["type"], list) else (e["type"], None)
+        if kind == "PartialParsing" and spans:
+            out |= semgrep_unparsed(spans)
+        else:
+            out.add(f"semgrep|{rel(e.get('path') or '-')}|not checked fully: {kind}")
     return out
 
 
@@ -209,9 +277,9 @@ def findings_lines(log, tool):
     return out
 
 
-def cmd_findings(tool, log, outp):
+def cmd_findings(tool, log, outp, extra=None, *sources):
     if not os.path.exists(log):
-        res = set()
+        res = {f"{tool}|no log, the tool did not run"}
     elif tool in ("analyzer", "tidy"):
         res = findings_gcc_like(log, tool)
     elif tool == "cppcheck":
@@ -219,11 +287,14 @@ def cmd_findings(tool, log, outp):
     elif tool == "flawfinder":
         res = findings_flawfinder(log)
     elif tool == "semgrep":
-        res = findings_semgrep(log)
+        res = findings_semgrep(log, sources)
     elif os.path.isdir(log):
         res = findings_dir(log, tool)
     else:
-        res = findings_lines(log, tool)
+        res = set()                   # "FINDING ..." lines only
+    for f in (log, extra):
+        if f and os.path.isfile(f):
+            res |= findings_lines(f, tool)
     with open(outp, "w") as f:
         for r in sorted(res):
             f.write(r + "\n")
@@ -237,9 +308,11 @@ def cmd_check(baseline, files):
             line = line.strip()
             if line and not line.startswith("#"):
                 base.add(line)
-    new, seen = [], set()
+    new, seen, missing, tools = [], set(), [], set()
     for fn in files:
+        tools.add(os.path.basename(fn).removesuffix(".findings"))
         if not os.path.exists(fn):
+            missing.append(fn)
             continue
         for line in open(fn):
             line = line.strip()
@@ -247,14 +320,19 @@ def cmd_check(baseline, files):
                 seen.add(line)
                 if line not in base:
                     new.append(line)
-    gone = sorted(base - seen)
+    # of the tools compared here: the others had no chance to report
+    gone = sorted(b for b in base - seen if b.split("|")[0] in tools)
     print(f"baseline: {len(base)} accepted, {len(seen)} current, {len(new)} new, "
-          f"{len(gone)} no longer reported")
+          f"{len(gone)} no longer reported, {len(missing)} not run")
+    if not files:
+        print("NOT RUN: no findings to compare")
+    for m in missing:
+        print("NOT RUN " + os.path.basename(m).removesuffix(".findings"))
     for n in new:
         print("NEW  " + n)
     for g in gone:
         print("GONE " + g)
-    return 1 if new else 0
+    return 1 if new or missing or not files else 0
 
 
 # --------------------------------------------------------------------------------- lcov
@@ -301,14 +379,14 @@ def main():
         sys.exit(__doc__)
     c = a[0]
     if c == "ccdb":
-        cmd_ccdb(a[1], a[2], a[3])
+        cmd_ccdb(a[1], a[2], a[3], a[4:])
     elif c == "run-ccdb":
         i = a.index("--")
-        sys.exit(cmd_run_ccdb(a[1], a[2], a[i + 1:]))
+        cmd_run_ccdb(a[1], a[2], a[i + 1:])
     elif c == "tidy":
         cmd_tidy(a[1], a[2], a[3], a[4], a[5], a[6])
     elif c == "findings":
-        cmd_findings(a[1], a[2], a[3])
+        cmd_findings(*a[1:])
     elif c == "check":
         sys.exit(cmd_check(a[1], a[2:]))
     elif c == "lcov-summary":

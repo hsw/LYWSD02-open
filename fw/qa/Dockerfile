@@ -1,7 +1,7 @@
 # LYWSD02-open QA image: static analysis, sanitizers, fuzzing, model checking.
 #
 #   docker build -t lywsd02-qa fw/qa
-#   docker run --rm -v "$PWD":/work lywsd02-qa make -C /work/fw/qa all
+#   make -C fw/qa docker-all          # or docker-TARGET; semgrep and pyfuzz run on the host
 #
 # Tools: clang 19 (libFuzzer + ASan/UBSan runtimes, clang-tidy, scan-build),
 # cppcheck, gcc 14 (host, coverage), lcov, valgrind, CBMC, AFL++, flawfinder.

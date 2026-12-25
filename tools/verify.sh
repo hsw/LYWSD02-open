@@ -7,18 +7,23 @@
 # (Docker, make -j), plus FULL with UART_LOG=1 (the debug variant, so the log path keeps
 # building without warnings and booting in the emulator) and with EINK_TEST=1 (only for the
 # checks of its test jobs). Phase 2 runs every check against exactly those files: host tests
-# (application, drivers, display), GATT checks, tools/ble pytest, the uploader dry run, every
-# emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and CBMC. The emulator suites run in
-# the bench's default ROM mode: Python stand-ins for the mask ROM, or the real ROM when
-# dumps/ holds your own dump of it (tools/emu/README.md); then they run once more with
-# LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader starts the
-# MINIMAL, FULL, RECOVERY_TEST and UART_LOG images with the clock's own bootloader
+# (application, drivers, display), GATT checks, tools/ble pytest, the fw/qa tooling, the
+# uploader dry run, every emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and
+# CBMC. Phase 3 compares fw/qa findings with the baseline and prints a timing table and the
+# image md5s.
+#
+# clang-tidy, gcc -fanalyzer and CBMC run in Docker: without --no-qa and --no-cbmc the image
+# lywsd02-qa must exist (fw/qa/README.md). --no-qa leaves out all of the static analysis.
+# One run at a time per checkout: fw/qa builds its tests and fuzzers in fw/qa/out.
+#
+# The emulator suites run in the bench's default ROM mode: Python stand-ins for the mask ROM,
+# or the real ROM when dumps/ holds your own dump of it (tools/emu/README.md); then they run
+# once more with LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader
+# starts the MINIMAL, FULL, RECOVERY_TEST and UART_LOG images with the clock's own bootloader
 # (LYWSD02_BOOTLOADER, or the start of the flash dump LYWSD02_DUMP). test_eink_diff needs
 # the stock image (STOCK_IMG). Checks whose private input is missing are listed as skipped.
 #
 # The SDK: sdk/dialog-6.0.12, or SDK_ROOT=<path>.
-# Phase 3 compares fw/qa findings
-# with the baseline and prints a timing table and the image md5s.
 #
 # Output stays readable: parallel --group prints each job's output in one piece when the
 # job ends; full logs are in <out>/logs/. Exit status 0 only if every job passed.
@@ -98,6 +103,9 @@ run_job() {
         (cd tools/ble && uv run --quiet --with bleak --with pytest python -I -m pytest -q \
             -p no:cacheprovider) >"$log" 2>&1 || rc=$?
         msg=$(tail -1 "$log") ;;
+    qa-tools)                   # a tool of fw/qa that is missing or breaks off must fail
+        python3 -I fw/qa/tools/test_qa.py >"$log" 2>&1 || rc=$?
+        msg=$(grep -E "^Ran " "$log") ;;
     dry-run)
         (cd tools/ble && uv run --quiet --with bleak python -I suota_upload.py upload \
             --image "$VERIFY_OUT/min/lywsd02-rec.img" --dry-run) >"$log" 2>&1 || rc=$?
@@ -122,15 +130,18 @@ run_job() {
         fi
         msg="$msg [$(grep -m1 -oE "ROM mode: [a-z]+" "$log")]" ;;
     qa)
-        make -C fw/qa all FUZZ_SECONDS="$VERIFY_FUZZ" >"$log" 2>&1 || rc=$?
+        make -C fw/qa REPORTS="$VERIFY_OUT/qa" all FUZZ_SECONDS="$VERIFY_FUZZ" >"$log" 2>&1 || rc=$?
         msg="static analysis, sanitizers, fuzz ${VERIFY_FUZZ} s/target (judged by the baseline step)" ;;
+    tidy|analyzer)
+        make -C fw/qa REPORTS="$VERIFY_OUT/qa" "docker-$name" >"$log" 2>&1 || rc=$?
+        msg="$(grep -E "^$name: [0-9]+ findings" "$log" | sed 's/ ->.*//') (judged by the baseline step)" ;;
     cbmc)
-        make -C fw/qa docker-cbmc >"$log" 2>&1 || rc=$?
-        msg="$(grep -c 'VERIFICATION SUCCESSFUL' "$log") verified, $(grep -c 'VERIFICATION FAILED' "$log") failed (judged by the baseline step)" ;;
+        make -C fw/qa REPORTS="$VERIFY_OUT/qa" docker-cbmc >"$log" 2>&1 || rc=$?
+        msg="$(grep -c 'VERIFICATION SUCCESSFUL' "$log") verified, $(grep -cE 'VERIFICATION FAILED|NO VERDICT' "$log") failed (judged by the baseline step)" ;;
     baseline)
-        make -C fw/qa check >"$log" 2>&1 || rc=$?
+        make -C fw/qa REPORTS="$VERIFY_OUT/qa" check TOOLS="$VERIFY_TOOLS" >"$log" 2>&1 || rc=$?
         msg=$(grep -E "^baseline:" "$log" | tail -1)
-        grep -q " 0 new" <<<"$msg" || rc=${rc/#0/1} ;;
+        [ -n "$msg" ] || rc=${rc/#0/1} ;;
     *) echo "unknown job $name"; return 2 ;;
     esac
     if [ "$rc" = 0 ]; then printf 'PASS  %-24s %s\n' "$name" "$msg"
@@ -149,13 +160,15 @@ while [ $# -gt 0 ]; do
     --no-qa) QA=0 ;;
     --no-cbmc) CBMC=0 ;;
     --no-emu) EMU=0 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set /{/^set /!p;}' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
 [ -d "$SDK_ROOT/sdk" ] || { echo "no Dialog SDK at $SDK_ROOT (see README.md)" >&2; exit 2; }
 [ $EMU = 0 ] || [ -z "${LYWSD02_BOOTLOADER:-}" ] || [ -f "$BOOTLOADER" ] || { echo "no bootloader at $BOOTLOADER" >&2; exit 2; }
+[ $QA$CBMC = 00 ] || docker image inspect lywsd02-qa >/dev/null 2>&1 \
+    || { echo "no Docker image lywsd02-qa: docker build -t lywsd02-qa fw/qa" >&2; exit 2; }
 command -v parallel >/dev/null || { echo "GNU parallel missing: brew install parallel" >&2; exit 2; }
 
 export VERIFY_OUT="$REPO/fw/out-verify-$(date +%Y%m%d-%H%M%S)" VERIFY_FUZZ=$FUZZ
@@ -167,7 +180,7 @@ echo "== phase 1: build  ->  ${VERIFY_OUT#"$REPO"/}"
 "${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: build:min build:full build:rt build:log build:etest || fail=1
 if [ $fail != 0 ]; then echo "build failed, stopping"; exit 1; fi
 
-jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run)
+jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools)
 if [ $EMU = 1 ]; then
     for v in full rt min; do
         for t in recovery boot_guard suota_fw; do
@@ -190,8 +203,10 @@ if [ $EMU = 1 ]; then
         done
     fi
 fi
-[ $QA = 1 ] && jobs+=(qa)
-[ $CBMC = 1 ] && jobs+=(cbmc)
+export VERIFY_TOOLS=""      # what the baseline step insists on
+[ $QA = 1 ] && jobs+=(qa tidy analyzer) \
+    && VERIFY_TOOLS="cppcheck flawfinder semgrep sanitize fuzz pyfuzz tidy analyzer"
+[ $CBMC = 1 ] && jobs+=(cbmc) && VERIFY_TOOLS="$VERIFY_TOOLS cbmc"
 
 [ -f "$ROM_DUMP" ] || echo "skipped: test_rom and the native-ROM runs (no ROM dump, $ROM_DUMP)"
 [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ] \

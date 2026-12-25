@@ -13,6 +13,11 @@ flawfinder|app/user_app.c|buffer/memcpy|L2
 flawfinder|drivers/eink/eink.c|buffer/memcpy|L2
 flawfinder|lib/bthome/bthome.c|buffer/memcpy|L2
 
+# ---- gcc -fanalyzer: eink_render() has too many paths; the analyzer gives up on some of them at
+# any limit that ends in reasonable time. cppcheck, clang-tidy, the renderer tests and the fuzzer
+# `eink` cover this file.
+analyzer|drivers/eink/eink.c|-Wanalyzer-too-complex|not analysed completely
+
 # ---- clang-tidy: false positives / style.
 # app_th_encode(cond ? int16 : 0, ...): the ternary promotes to int and back, value-preserving.
 tidy|app/app_gatt.c|bugprone-narrowing-conversions|narrowing conversion from 'int' to signed type 'int16_t' (aka 'short') is implementation-defined

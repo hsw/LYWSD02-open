@@ -105,8 +105,9 @@ rollback to stock to prove the way back, and only then the clock firmware.
 
 `tools/verify.sh` builds every variant and runs all the tests.
 
-Pull requests from forks are tested without the SDK: host tests, fuzzing, proofs, Python tools. They
-neither build the firmware nor run the emulator; a maintainer does that before merging.
+Pull requests from forks are tested without the SDK: host tests, fuzzing, proofs, Python tools,
+flawfinder and our semgrep rules. They neither build the firmware nor run the emulator or the other
+static analysis; a maintainer does that before merging.
 
 ## Licence
 

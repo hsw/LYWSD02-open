@@ -1,5 +1,6 @@
 # tests:    everything that needs no Dialog SDK; runs for every pull request.
-# firmware: all image variants, their checks and the emulator. It needs the SDK, which is not public,
+# firmware: all image variants, their checks, the emulator, and clang-tidy, cppcheck and
+#           gcc -fanalyzer, which need the SDK headers. It needs the SDK, which is not public,
 #           so it runs for main and for pull requests from branches of this repository, not from forks.
 #           Dependabot's pull requests get no secrets either.
 name: ci
@@ -19,6 +20,7 @@ concurrency:
 
 env:
   UV_VERSION: 0.14.0
+  SEMGREP_VERSION: 1.190.0
 
 jobs:
   tests:
@@ -41,6 +43,12 @@ jobs:
           for d in tools/ble tools/eink-test; do
             (cd "$d" && uv run --quiet --with bleak --with pytest python -I -m pytest -q -p no:cacheprovider)
           done
+          python3 -I fw/qa/tools/test_qa.py
+      - name: Semgrep, the rules of this repository
+        run: |
+          pipx install "semgrep==$SEMGREP_VERSION"
+          make -s -C fw/qa semgrep SEMGREP_REGISTRY=0
+          make -s -C fw/qa check TOOLS=semgrep || { cat fw/qa/reports/semgrep.err; exit 1; }
       - name: Build the QA image
         run: docker build --quiet -t lywsd02-qa fw/qa
       # Fuzzing goes on from the inputs that earlier runs on main found. Never cache anything of the
@@ -51,10 +59,11 @@ jobs:
           path: fw/qa/out/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-
-      - name: Fuzzing and CBMC proofs
+      # clang-tidy, cppcheck and gcc -fanalyzer need the SDK headers: job `firmware`
+      - name: Fuzzing, CBMC proofs, flawfinder
         run: |
-          docker run --rm -v "$PWD":/work lywsd02-qa make -s -C /work/fw/qa fuzz cbmc check \
-            FUZZERS="boot_guard gatt_write bthome eink" FUZZ_SECONDS=30
+          docker run --rm -v "$PWD":/work lywsd02-qa make -s -C /work/fw/qa fuzz cbmc flawfinder check \
+            TOOLS="fuzz cbmc flawfinder" FUZZERS="boot_guard gatt_write bthome eink" FUZZ_SECONDS=30
       - name: Coverage summary
         run: |
           docker run --rm -v "$PWD":/work lywsd02-qa make -s -C /work/fw/qa coverage \
@@ -104,15 +113,27 @@ jobs:
           cd "$RUNNER_TEMP/inputs"
           DEST=$RUNNER_TEMP/sdk "$GITHUB_WORKSPACE/tools/setup_sdk.sh" \
             6.0.12.1020.2.zip SDK_6.0.12.1020.2_hotfix_001.zip >"$RUNNER_TEMP/setup.log" 2>&1 \
-            || { grep -E 'SHA-256 differs|not empty|^hotfix:|was not built' "$RUNNER_TEMP/setup.log"; exit 1; }
-      # The log of a public repository is public: verify.sh prints one line per check, and on a
-      # failure only the messages are added, without the source lines the compiler quotes.
+            || { tail -40 "$RUNNER_TEMP/setup.log"; exit 1; }
+      # verify.sh prints one line per check; for the failed ones the errors and the end of the log follow
       - name: Build and verify
         run: |
           SDK_ROOT=$RUNNER_TEMP/sdk tools/verify.sh --no-qa --no-cbmc && exit 0
-          grep -hE '^(/work/)?[^ ]+:[0-9]+(:[0-9]+)?: (fatal )?(error|warning): |^make.*\*\*\*|will not fit|overflowed by|^ *(FAIL|FINDING)' \
-            fw/out-verify-*/logs/*.log | sort -u | head -60
+          awk -F'\t' 'FNR > 1 && ($7 != 0 || $8 != 0) {sub(/.* /, "", $NF); print $NF}' fw/out-verify-*/logs/joblog-* |
+          while read -r job; do
+            log=$(echo fw/out-verify-*/logs/"${job//:/_}".log)
+            echo "::group::$job"
+            grep -E -B2 -A5 ': (fatal )?(error|warning): |FAIL|FINDING|Traceback|identical: False' "$log" | head -150
+            echo "--- end of the log"
+            tail -40 "$log"
+            echo "::endgroup::"
+          done
           exit 1
+      - name: Static analysis
+        run: |
+          docker build --quiet -t lywsd02-qa fw/qa
+          export SDK_ROOT=$RUNNER_TEMP/sdk
+          make -s -C fw/qa docker-analyzer docker-tidy docker-cppcheck
+          make -s -C fw/qa check TOOLS="analyzer tidy cppcheck"
       - name: Upload the clock image
         id: open
         uses: actions/upload-artifact@v7

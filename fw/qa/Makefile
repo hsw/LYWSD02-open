@@ -3,14 +3,16 @@
 # or in the QA image (docker build -t lywsd02-qa fw/qa); Linux-only tools (valgrind,
 # AFL++, CBMC, lcov) and the clang-tidy newlib sysroot come from the image:
 #
-#   make -C fw/qa all                 # native: what is available here
-#   make -C fw/qa docker-all          # everything, in lywsd02-qa (+ analyzer in lywsd02-build)
+#   make -C fw/qa all                 # the native tools (ALL_TOOLS); each must be installed
+#   make -C fw/qa docker-all          # everything: in lywsd02-qa, analyzer in lywsd02-build,
+#                                     # semgrep and pyfuzz on the host
 #   make -C fw/qa docker-TARGET       # one target in the QA image
 #
 # Targets: ccdb cppcheck tidy analyzer flawfinder semgrep sanitize valgrind fuzz afl
 #          pyfuzz cbmc coverage check all clean
 # Every run writes raw logs to reports/ (git-ignored) and normalised findings to
-# reports/*.findings; `check` compares them with baseline.txt.
+# reports/*.findings; `check` compares them with baseline.txt. A tool that is missing or
+# breaks off is a finding too: "nothing reported" must mean "ran and found nothing".
 
 QA       := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 FW       := $(abspath $(QA)/..)
@@ -63,26 +65,43 @@ HOST_CFLAGS := -std=c99 -g -O1 -Wall -Wextra -Wno-unused-parameter
 help:
 	@sed -n '1,15p' $(QA)/Makefile
 
+# `make -j fuzz check` must not judge the results before they are there.
+.NOTPARALLEL:
+
 dirs:
 	@mkdir -p $(OUT) $(REPORTS)
+
+# First prerequisite of every tool: the result of an earlier run must not stand in for this one.
+fresh-%: dirs
+	@rm -f $(REPORTS)/$*.findings
+# after a command that wrote to a log: its failure becomes a finding ($(1) = log). The log may
+# end in the middle of a line.
+or_failed = || printf '\nFINDING failed, exit %s\n' "$$?" >> $(1)
 
 # ===================================================================== compile database
 CCDB := $(OUT)/ccdb/compile_commands.json
 ccdb: dirs
-	@$(QAPY) ccdb $(FW) $(OUT)/ccdb $(SDK_ROOT)
+	@$(QAPY) ccdb $(FW) $(OUT)/ccdb $(SDK_ROOT) $(OUR_SRCS)
 
 # ============================================================================= cppcheck
-# Our sources, the real include paths and defines from the ccdb; SDK paths are given
-# for type info but every SDK diagnostic is suppressed (system headers).
-cppcheck: ccdb
+# Our sources, the real include paths and defines from the ccdb. cppcheck takes neither the
+# compiler's own macros nor -include from there, and without them it breaks off in the SDK
+# headers, silently. Plain C types instead of <stdint.h>: version 2.17 loses the type names in
+# the SDK's register header. Messages about SDK headers are dropped by qa.py, except that
+# cppcheck gave up there.
+CPPCHECK_TARGET = -D__GNUC__=12 -D__GNUC_MINOR__=2 -D__arm__ -D__thumb__ -D__ARM_ARCH_6M__=1 \
+  -D__ARM_ARCH=6 -D__ARM_EABI__=1 \
+  '-Dint8_t=signed char' '-Duint8_t=unsigned char' '-Dint16_t=short' '-Duint16_t=unsigned short' \
+  '-Dint32_t=long' '-Duint32_t=unsigned long' \
+  '-Dint64_t=long long' '-Duint64_t=unsigned long long' \
+  $(patsubst %,--include=$(FW)/config/%,$(or $(call mkvar,$(FW),PREINCLUDES),missing.h))
+cppcheck: fresh-cppcheck ccdb
 	@echo "== cppcheck $$($(CPPCHECK) --version)"
-	-@$(CPPCHECK) --project=$(CCDB) --enable=warning,portability,performance \
+	@$(CPPCHECK) --project=$(CCDB) --enable=warning,portability,performance \
 	  --inline-suppr --std=c99 --platform=arm32-wchar_t2 -j $(JOBS) --quiet \
-	  --suppress='*:$(SDK_ROOT)/*' --suppress=missingIncludeSystem \
-	  --suppressions-list=$(QA)/cppcheck.supp \
-	  --cppcheck-build-dir=$(OUT)/ccdb --check-level=exhaustive \
+	  --suppress=missingIncludeSystem $(CPPCHECK_TARGET) --check-level=exhaustive \
 	  --template='{file}|{line}|{severity}|{id}|{message}' \
-	  2> $(REPORTS)/cppcheck.log; true
+	  2> $(REPORTS)/cppcheck.log $(call or_failed,$(REPORTS)/cppcheck.log)
 	@$(QAPY) findings cppcheck $(REPORTS)/cppcheck.log $(REPORTS)/cppcheck.findings
 
 # =========================================================================== clang-tidy
@@ -90,7 +109,7 @@ TIDY_CHECKS := -*,bugprone-*,cert-*,clang-analyzer-*,misc-*,\
 -bugprone-easily-swappable-parameters,-bugprone-reserved-identifier,-cert-dcl37-c,\
 -cert-dcl51-cpp,-misc-include-cleaner,-bugprone-assignment-in-if-condition,\
 -cert-err33-c,-misc-no-recursion,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-bugprone-multi-level-implicit-pointer-conversion
-tidy: ccdb
+tidy: fresh-tidy ccdb
 	@test -n "$(NEWLIB_INC)" || { echo "tidy: no newlib headers (NEWLIB_INC); run 'make docker-tidy'"; exit 2; }
 	@echo "== clang-tidy $$($(CLANG_TIDY) --version | grep -o 'version [0-9.]*')"
 	@$(QAPY) tidy $(CCDB) $(REPORTS)/tidy.log $(CLANG_TIDY) $(NEWLIB_INC) '$(subst $(space),,$(TIDY_CHECKS))' \
@@ -98,31 +117,36 @@ tidy: ccdb
 	@$(QAPY) findings tidy $(REPORTS)/tidy.log $(REPORTS)/tidy.findings
 
 # ======================================================================= gcc -fanalyzer
-# arm-none-eabi-gcc (firmware build image) with the exact flags of the real build.
-analyzer: ccdb
+# arm-none-eabi-gcc (firmware build image) with the exact flags of the real build. At its default
+# limits it gives up on functions in four files, and says so only with -Wanalyzer-too-complex.
+ANALYZER_LIMITS := --param=analyzer-bb-explosion-factor=200 \
+                   --param=analyzer-max-enodes-per-program-point=300
+analyzer: fresh-analyzer ccdb
 	@echo "== $$($(ARM_GCC) --version | head -1) -fanalyzer"
-	@$(QAPY) run-ccdb $(CCDB) $(REPORTS)/analyzer.log -- $(ARM_GCC) -fanalyzer \
-	  -fdiagnostics-plain-output -c {} -o /dev/null
+	@$(QAPY) run-ccdb $(CCDB) $(REPORTS)/analyzer.log -- $(ARM_GCC) -fanalyzer -Wanalyzer-too-complex \
+	  $(ANALYZER_LIMITS) -fdiagnostics-plain-output -c {} -o /dev/null
 	@$(QAPY) findings analyzer $(REPORTS)/analyzer.log $(REPORTS)/analyzer.findings
 
 # =========================================================================== flawfinder
-flawfinder: dirs
+flawfinder: fresh-flawfinder
 	@echo "== flawfinder $$($(FLAWFINDER) --version)"
-	-@$(FLAWFINDER) --minlevel=2 --falsepositive --quiet --dataonly --columns \
-	  $(OUR_SRCS) > $(REPORTS)/flawfinder.log 2>&1; true
+	@$(FLAWFINDER) --minlevel=2 --falsepositive --quiet --dataonly --columns \
+	  $(OUR_SRCS) > $(REPORTS)/flawfinder.log 2>&1 $(call or_failed,$(REPORTS)/flawfinder.log)
 	@$(QAPY) findings flawfinder $(REPORTS)/flawfinder.log $(REPORTS)/flawfinder.findings
 
 # ============================================================================== semgrep
 # p/c needs the semgrep registry (rules download only, --metrics=off); SEMGREP_REGISTRY=0
 # runs the local rules only.
 SEMGREP_REGISTRY ?= 1
-semgrep: dirs
+semgrep: fresh-semgrep
 	@echo "== semgrep $$($(SEMGREP) --version)"
-	-@$(SEMGREP) scan --metrics=off --quiet --json --config $(QA)/semgrep/rules.yml \
+	@$(SEMGREP) scan --metrics=off --quiet --json --config $(QA)/semgrep/rules.yml \
 	  $(if $(filter 1,$(SEMGREP_REGISTRY)),--config p/c,) \
 	  $(FW)/app $(FW)/drivers $(FW)/lib $(FW)/hal $(FW)/config \
-	  --exclude test --exclude tests > $(REPORTS)/semgrep.json 2> $(REPORTS)/semgrep.err; true
-	@$(QAPY) findings semgrep $(REPORTS)/semgrep.json $(REPORTS)/semgrep.findings
+	  --exclude test --exclude tests > $(REPORTS)/semgrep.json 2> $(REPORTS)/semgrep.err \
+	  $(call or_failed,$(REPORTS)/semgrep.err)
+	@$(QAPY) findings semgrep $(REPORTS)/semgrep.json $(REPORTS)/semgrep.findings $(REPORTS)/semgrep.err $(OUR_SRCS) \
+	  $(FW)/config/user_config.h
 
 # ==================================================== sanitizers / valgrind on host tests
 # The test Makefiles are read (not run) for their source lists and flags; binaries go
@@ -146,20 +170,22 @@ $(GEN)/eink_stock_ref.c:
 	@$(PY) $(FW)/drivers/eink/tools/extract_tables.py '$(STOCK_IMG)' $(GEN)/stock > /dev/null
 	@cp $(GEN)/stock/eink_stock_ref.c $@
 
-# $(1)=out dir $(2)=compiler+flags
+# $(1)=out dir $(2)=compiler+flags. A test that does not build is missing afterwards.
 define build_host_tests
-	@mkdir -p $(1)
-	-cd $(FW)/app/test && $(2) $(APP_TEST_FLAGS) $(APP_TEST_SRCS) -o $(1)/test_app
-	-cd $(FW)/tests && $(2) $(DRV_TEST_FLAGS) $(DRV_TEST_SRCS) -o $(1)/test_drivers
+	@mkdir -p $(1) && rm -f $(addprefix $(1)/,test_app test_drivers test_render check_stock)
+	-cd $(FW)/app/test && $(2) $(APP_TEST_FLAGS) $(APP_TEST_SRCS) -o $(1)/test_app || rm -f $(1)/test_app
+	-cd $(FW)/tests && $(2) $(DRV_TEST_FLAGS) $(DRV_TEST_SRCS) -o $(1)/test_drivers || rm -f $(1)/test_drivers
 	-$(2) -std=c99 -I$(FW)/include -I$(FW)/drivers/eink $(FW)/drivers/eink/test/test_render.c \
-	  $(FW)/drivers/eink/eink.c $(FW)/drivers/eink/eink_font.c $(GEN)/eink_lut.c -o $(1)/test_render
+	  $(FW)/drivers/eink/eink.c $(FW)/drivers/eink/eink_font.c $(GEN)/eink_lut.c -o $(1)/test_render \
+	  || rm -f $(1)/test_render
 	$(if $(HAVE_STOCK),-)$(if $(HAVE_STOCK),$(2),@: skipped) -std=c99 -I$(FW)/include -I$(FW)/drivers/eink $(FW)/drivers/eink/test/check_stock.c \
-	  $(FW)/drivers/eink/eink_font.c $(GEN)/eink_stock_ref.c -o $(1)/check_stock
+	  $(FW)/drivers/eink/eink_font.c $(GEN)/eink_stock_ref.c -o $(1)/check_stock \
+	  || rm -f $(1)/check_stock
 endef
 
 HOST_TESTS := test_app:$(FW)/app/test test_drivers:$(FW)/tests test_render:$(FW)$(if $(HAVE_STOCK), check_stock:$(FW))
 
-sanitize: dirs $(GEN)/eink_lut.c $(STOCK_REF)
+sanitize: fresh-sanitize $(GEN)/eink_lut.c $(STOCK_REF)
 	@echo "== sanitize: $$($(CLANG) --version | head -1)"
 	$(call build_host_tests,$(OUT)/san,$(CLANG) $(SAN) -g -O1)
 	@: > $(REPORTS)/sanitize.log; for t in $(HOST_TESTS); do b=$${t%%:*}; d=$${t#*:}; \
@@ -169,28 +195,24 @@ sanitize: dirs $(GEN)/eink_lut.c $(STOCK_REF)
 	  tail -2 $(REPORTS)/sanitize-$$b.log; done
 	@$(QAPY) findings sanitize $(REPORTS)/sanitize.log $(REPORTS)/sanitize.findings
 
-valgrind: dirs $(GEN)/eink_lut.c $(STOCK_REF)
+valgrind: fresh-valgrind $(GEN)/eink_lut.c $(STOCK_REF)
 	@echo "== $$($(VALGRIND) --version) memcheck"
 	$(call build_host_tests,$(OUT)/vg,$(HOST_GCC) -g -O1)
 	@: > $(REPORTS)/valgrind.log; for t in $(HOST_TESTS); do b=$${t%%:*}; d=$${t#*:}; \
 	  echo "-- $$b"; [ -x $(OUT)/vg/$$b ] || { echo "FINDING valgrind $$b did not build" >> $(REPORTS)/valgrind.log; continue; }; (cd $$d && $(VALGRIND) --error-exitcode=99 --leak-check=full \
 	  --errors-for-leak-kinds=definite,indirect $(OUT)/vg/$$b) > $(REPORTS)/valgrind-$$b.log 2>&1; \
 	  rc=$$?; grep "ERROR SUMMARY" $(REPORTS)/valgrind-$$b.log; \
-	  [ $$rc -eq 99 ] && echo "FINDING valgrind $$b memcheck errors" >> $(REPORTS)/valgrind.log; true; done
+	  case $$rc in 0) ;; 99) echo "FINDING valgrind $$b memcheck errors";; \
+	  *) echo "FINDING valgrind $$b failed (see valgrind-$$b.log)";; esac >> $(REPORTS)/valgrind.log; done
 	@$(QAPY) findings valgrind $(REPORTS)/valgrind.log $(REPORTS)/valgrind.findings
 
 # ============================================================================== fuzzing
 FUZZERS := boot_guard gatt_write bthome eink
-# the SDK receiver with our SUOTA guard + flash firewall decisions (when they exist in fw/app)
-SG_SRCS := $(wildcard $(FW)/app/suota_guard_logic.c) $(wildcard $(FW)/app/flash_fw_logic.c)
-ifeq ($(words $(SG_SRCS)),2)
+# the SDK receiver with our SUOTA guard + flash firewall decisions
 FUZZERS += suota_rx_guard
-endif
+SG_SRCS := $(FW)/app/suota_guard_logic.c $(FW)/app/flash_fw_logic.c
 # the same, linked like the image: real suota_guard.c + flash_fw.c wrappers
-FW_GLUE := $(wildcard $(FW)/app/suota_guard.c) $(wildcard $(FW)/app/flash_fw.c)
-ifeq ($(words $(SG_SRCS) $(FW_GLUE)),4)
 FUZZERS += suota_rx_fw
-endif
 FZ := $(QA)/fuzz
 FUZZ_SRCS_boot_guard := $(FW)/app/boot_guard_logic.c
 FUZZ_SRCS_gatt_write := $(FW)/app/app_gatt.c $(FW)/app/app_logic.c $(FW)/lib/bthome/bthome.c
@@ -225,20 +247,22 @@ fuzz-build: dirs
 # that emulate the image's link (suota_rx_fw)
 $(GEN)/flash_wrap.h: $(FW)/Makefile
 	@mkdir -p $(GEN)
-	@{ echo "/* generated from fw/Makefile FLASH_WRAP: GNU ld --wrap emulation for one TU */"; \
-	  for f in $$($(MAKE) -s --no-print-directory -C $(FW) -f Makefile -f $(QA)/mk/print.mk \
-	  print-FLASH_WRAP); do echo "#define $$f __wrap_$$f"; done; } > $@
+	@l=$$($(MAKE) -s --no-print-directory -C $(FW) -f Makefile -f $(QA)/mk/print.mk \
+	  print-FLASH_WRAP) && [ -n "$$l" ] || { echo "flash_wrap.h: no FLASH_WRAP list"; exit 1; }; \
+	  { echo "/* generated from fw/Makefile FLASH_WRAP: GNU ld --wrap emulation for one TU */"; \
+	  for f in $$l; do echo "#define $$f __wrap_$$f"; done; } > $@
 
 fuzz-build-one: $(GEN)/flash_wrap.h
 	$(call fuzz_cc,$(H),$(CLANG),$(FUZZ_FLAGS),$(OUT)/fuzz/$(H))
 	$(call fuzz_cc,$(H),$(CLANG),-g -O1 $(SAN),$(OUT)/standalone/$(H) $(FZ)/standalone_main.c)
 
 # Each harness: FUZZ_SECONDS, corpus in out/corpus/<h> (seeded from fuzz/seeds/<h>),
-# crashes in reports/crashes/<h>/. The receiver harnesses run in fork mode and keep going
-# after a violation.
+# crashes in reports/crashes/<h>/. A failure without a saved input means that the harness did not
+# do its work (the exit status does not tell: a sanitizer report ends with 1). The receiver
+# harnesses run in fork mode and keep going after a violation.
 FUZZ_OPTS_suota_rx_guard := -fork=1 -ignore_crashes=1
 FUZZ_OPTS_suota_rx_fw := -fork=1 -ignore_crashes=1
-fuzz: fuzz-build
+fuzz: fresh-fuzz fuzz-build
 	@: > $(REPORTS)/fuzz.log
 	@for h in $(FUZZERS); do \
 	  mkdir -p $(OUT)/corpus/$$h $(REPORTS)/crashes/$$h; \
@@ -248,10 +272,12 @@ fuzz: fuzz-build
 	  $(OUT)/fuzz/$$h -max_total_time=$(FUZZ_SECONDS) -print_final_stats=1 -max_len=4096 \
 	    $$opts -artifact_prefix=$(REPORTS)/crashes/$$h/ $(OUT)/corpus/$$h \
 	    > $(REPORTS)/fuzz-$$h.log 2>&1; \
-	  echo "$$h exit $$?" >> $(REPORTS)/fuzz.log; \
+	  rc=$$?; echo "$$h exit $$rc" >> $(REPORTS)/fuzz.log; \
+	  [ $$rc = 0 ] || grep -aq "Test unit written to" $(REPORTS)/fuzz-$$h.log \
+	  || echo "FINDING $$h stopped early, exit $$rc" >> $(REPORTS)/fuzz.log; \
 	  grep -E "stat::number_of_executed_units|cov: |INVARIANT|ERROR: " $(REPORTS)/fuzz-$$h.log | sort -u | tail -4; \
 	done
-	@$(QAPY) findings fuzz $(REPORTS)/crashes $(REPORTS)/fuzz.findings
+	@$(QAPY) findings fuzz $(REPORTS)/crashes $(REPORTS)/fuzz.findings $(REPORTS)/fuzz.log
 
 # Replay every saved crash with the standalone (non-libFuzzer) build: prints the invariant.
 repro:
@@ -261,20 +287,23 @@ repro:
 
 # AFL++ (persistent mode via afl-clang-fast -fsanitize=fuzzer), QA image only.
 AFL_CC ?= afl-clang-fast
-afl: dirs
+afl: fresh-afl
 	@mkdir -p $(OUT)/afl
 	@: > $(REPORTS)/afl.log
-	@for h in $(FUZZERS); do $(MAKE) -s --no-print-directory -f $(QA)/Makefile afl-one H=$$h; done
-	@$(QAPY) findings afl $(REPORTS)/afl-crashes $(REPORTS)/afl.findings
+	@for h in $(FUZZERS); do $(MAKE) -s --no-print-directory -f $(QA)/Makefile afl-one H=$$h \
+	  || echo "FINDING $$h did not run (see afl-$$h.log)" >> $(REPORTS)/afl.log; done
+	@$(QAPY) findings afl $(REPORTS)/afl-crashes $(REPORTS)/afl.findings $(REPORTS)/afl.log
 
 # Host-side SUOTA protocol (tools/ble/suota_proto.py), hypothesis.
-pyfuzz: dirs
+pyfuzz: fresh-pyfuzz
 	@echo "== hypothesis: tools/ble/suota_proto.py"
-	-@cd $(REPO)/tools/ble && HYPOTHESIS_MAX_EXAMPLES=$${HYPOTHESIS_MAX_EXAMPLES:-3000} \
+	@cd $(REPO)/tools/ble && HYPOTHESIS_MAX_EXAMPLES=$${HYPOTHESIS_MAX_EXAMPLES:-3000} \
 	  uv run --quiet --with hypothesis --with pytest python -I -m pytest -q -p no:cacheprovider \
 	  --rootdir=$(QA)/fuzz $(QA)/fuzz/fuzz_suota_proto.py > $(REPORTS)/pyfuzz.log 2>&1; \
-	  tail -15 $(REPORTS)/pyfuzz.log; \
-	  grep -E "^FAILED " $(REPORTS)/pyfuzz.log | sed 's/^FAILED /FINDING /' > $(REPORTS)/pyfuzz.flist; true
+	  rc=$$?; tail -15 $(REPORTS)/pyfuzz.log; \
+	  sed -n 's/^FAILED /FINDING /p' $(REPORTS)/pyfuzz.log > $(REPORTS)/pyfuzz.flist; \
+	  [ $$rc = 0 ] || [ -s $(REPORTS)/pyfuzz.flist ] \
+	  || echo "FINDING did not run, exit $$rc" > $(REPORTS)/pyfuzz.flist
 	@$(QAPY) findings pyfuzz $(REPORTS)/pyfuzz.flist $(REPORTS)/pyfuzz.findings
 
 # ================================================================================= CBMC
@@ -285,44 +314,41 @@ CBMC_BG_PROOFS := proof_write_allowed proof_bit_program proof_counter proof_plan
                   proof_crc_cache
 CBMC_FFW_PROOFS := proof_ffw_check proof_ffw_window
 CBMC_UNWIND ?= 130
-cbmc: dirs
+# $(1)=proofs $(2)=proof file and sources
+define cbmc_run
+	@for p in $(1); do \
+	  printf '%-24s ' $$p; \
+	  $(CBMC) $(2) -I$(FW)/app --function $$p $(CBMC_CHECKS) --unsigned-overflow-check \
+	    --unwind $(CBMC_UNWIND) --unwinding-assertions --trace --compact-trace \
+	    > $(REPORTS)/cbmc-$$p.log 2>&1; rc=$$?; \
+	  r=$$(grep -E "^VERIFICATION (SUCCESSFUL|FAILED)" $(REPORTS)/cbmc-$$p.log || echo "NO VERDICT"); \
+	  echo "$$r"; echo "$$p: $$r" >> $(REPORTS)/cbmc.log; \
+	  [ "$$r $$rc" = "VERIFICATION SUCCESSFUL 0" ] \
+	  || echo "FINDING $$p $$r, exit $$rc" >> $(REPORTS)/cbmc.flist; \
+	  grep -E "^\[.*\] .*: FAILURE" $(REPORTS)/cbmc-$$p.log | sed "s/^/FINDING $$p /" >> $(REPORTS)/cbmc.flist; \
+	done
+endef
+cbmc: fresh-cbmc
 	@: > $(REPORTS)/cbmc.log; : > $(REPORTS)/cbmc.flist
 	@echo "== $$($(CBMC) --version | head -1)"
-	@for p in $(CBMC_BG_PROOFS); do \
-	  printf '%-24s ' $$p; \
-	  $(CBMC) $(QA)/cbmc/bg_proofs.c $(FW)/app/boot_guard_logic.c -I$(FW)/app --function $$p \
-	    $(CBMC_CHECKS) --unsigned-overflow-check --unwind $(CBMC_UNWIND) --unwinding-assertions \
-	    --trace --compact-trace > $(REPORTS)/cbmc-$$p.log 2>&1; \
-	  r=$$(grep -E "^VERIFICATION (SUCCESSFUL|FAILED)" $(REPORTS)/cbmc-$$p.log || echo "INCONCLUSIVE (see log)"); \
-	  echo "$$r"; echo "$$p: $$r" >> $(REPORTS)/cbmc.log; \
-	  grep -E "^\[.*\] .*: FAILURE" $(REPORTS)/cbmc-$$p.log | sed "s/^/FINDING $$p /" >> $(REPORTS)/cbmc.flist; \
-	done
-	@for p in $(if $(wildcard $(FW)/app/flash_fw_logic.c),$(CBMC_FFW_PROOFS)); do \
-	  printf '%-24s ' $$p; \
-	  $(CBMC) $(QA)/cbmc/ffw_proofs.c $(FW)/app/flash_fw_logic.c $(FW)/app/boot_guard_logic.c \
-	    -I$(FW)/app --function $$p $(CBMC_CHECKS) --unsigned-overflow-check \
-	    --unwind $(CBMC_UNWIND) --unwinding-assertions --trace --compact-trace \
-	    > $(REPORTS)/cbmc-$$p.log 2>&1; \
-	  r=$$(grep -E "^VERIFICATION (SUCCESSFUL|FAILED)" $(REPORTS)/cbmc-$$p.log || echo "INCONCLUSIVE (see log)"); \
-	  echo "$$r"; echo "$$p: $$r" >> $(REPORTS)/cbmc.log; \
-	  grep -E "^\[.*\] .*: FAILURE" $(REPORTS)/cbmc-$$p.log | sed "s/^/FINDING $$p /" >> $(REPORTS)/cbmc.flist; \
-	done
+	$(call cbmc_run,$(CBMC_BG_PROOFS),$(QA)/cbmc/bg_proofs.c $(FW)/app/boot_guard_logic.c)
+	$(call cbmc_run,$(CBMC_FFW_PROOFS),$(QA)/cbmc/ffw_proofs.c $(FW)/app/flash_fw_logic.c $(FW)/app/boot_guard_logic.c)
 	@$(QAPY) findings cbmc $(REPORTS)/cbmc.flist $(REPORTS)/cbmc.findings
 
 # One AFL++ run (H=): persistent mode via the libFuzzer entry point, fresh output dir.
 afl-one: $(GEN)/flash_wrap.h
 	@mkdir -p $(OUT)/afl/in-$(H) $(REPORTS)/afl-crashes/$(H)
 	@$(call fuzz_cc,$(H),$(AFL_CC),-g -O1 -fsanitize=fuzzer,$(OUT)/afl/$(H).bin) \
-	  > $(OUT)/afl/$(H).build.log 2>&1 || { echo "afl: $(H) did not build"; exit 0; }
+	  > $(REPORTS)/afl-$(H).log 2>&1 || { echo "afl: $(H) did not build"; exit 1; }
 	@printf 'seed' > $(OUT)/afl/in-$(H)/0; cp $(FZ)/seeds/$(H)/* $(OUT)/afl/in-$(H)/ 2>/dev/null; \
 	  run=$(OUT)/afl/run-$(H)-$$(date +%s); echo "== afl $(H) ($(FUZZ_SECONDS) s)"; \
 	  AFL_SKIP_CPUFREQ=1 AFL_NO_UI=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_NO_AFFINITY=1 \
 	    AFL_IGNORE_SEED_PROBLEMS=1 timeout $$(($(FUZZ_SECONDS) + 60)) afl-fuzz -V $(FUZZ_SECONDS) \
-	    -i $(OUT)/afl/in-$(H) -o $$run -- $(OUT)/afl/$(H).bin > $(REPORTS)/afl-$(H).log 2>&1; \
+	    -i $(OUT)/afl/in-$(H) -o $$run -- $(OUT)/afl/$(H).bin > $(REPORTS)/afl-$(H).log 2>&1; rc=$$?; \
 	  s=$$run/default/fuzzer_stats; : > $(REPORTS)/afl-$(H).stats; \
-	  [ -f $$s ] && grep -E "^(execs_done|execs_per_sec|corpus_count|saved_crashes|bitmap_cvg)" $$s \
+	  [ -f $$s ] || exit 1; grep -E "^(execs_done|execs_per_sec|corpus_count|saved_crashes|bitmap_cvg)" $$s \
 	    | tr -s ' ' | tee -a $(REPORTS)/afl-$(H).stats; \
-	  cp $$run/default/crashes/id:* $(REPORTS)/afl-crashes/$(H)/ 2>/dev/null; true
+	  cp $$run/default/crashes/id:* $(REPORTS)/afl-crashes/$(H)/ 2>/dev/null; exit $$rc
 
 # ============================================================================= coverage
 # gcc --coverage: host tests + every fuzz corpus replayed through the standalone driver.
@@ -359,29 +385,36 @@ coverage: dirs $(GEN)/eink_lut.c $(STOCK_REF)
 	@$(QAPY) lcov-summary $(COV)/fw.info $(REPORTS)/coverage.txt
 
 # ============================================================================ baseline
-FINDING_FILES = $(wildcard $(REPORTS)/*.findings)
+# TOOLS="tidy cbmc": compare exactly these and fail if one has no findings file. Without it,
+# whatever is in reports/.
+FINDING_FILES = $(if $(TOOLS),$(TOOLS:%=$(REPORTS)/%.findings),$(wildcard $(REPORTS)/*.findings))
 check:
 	@$(QAPY) check $(BASELINE) $(FINDING_FILES)
 
-# Native: tools that exist here; the rest via docker-* (see README).
-all: cppcheck flawfinder semgrep sanitize fuzz pyfuzz
-	-@$(MAKE) --no-print-directory -f $(QA)/Makefile tidy
-	@$(MAKE) --no-print-directory -f $(QA)/Makefile check
+# Native. clang-tidy, the analyzer, valgrind, AFL++ and CBMC run in Docker (docker-*, see README).
+ALL_TOOLS := cppcheck flawfinder semgrep sanitize fuzz pyfuzz
+all: $(ALL_TOOLS)
+	@$(MAKE) --no-print-directory -f $(QA)/Makefile check TOOLS="$(ALL_TOOLS)"
 
 # ================================================================================ docker
+DOCKER_REPORTS = REPORTS=$(REPORTS:$(REPO)/%=/work/%)
 DOCKER_RUN = $(DOCKER) run --rm -v $(REPO):/work -v $(SDK_ROOT):/work/sdk/dialog-6.0.12:ro -w /work/fw/qa
 docker-image:
 	$(DOCKER) build -t $(QA_IMAGE) $(QA)
-docker-analyzer:
-	$(DOCKER_RUN) $(BUILD_IMAGE) make -f /work/fw/qa/Makefile analyzer PY='python3 -I' OUT=/work/fw/qa/out/docker
-docker-%:
+docker-analyzer: fresh-analyzer
+	$(DOCKER_RUN) $(BUILD_IMAGE) make -f /work/fw/qa/Makefile analyzer PY='python3 -I' \
+	  OUT=/work/fw/qa/out/docker $(DOCKER_REPORTS)
+docker-%: fresh-%
 	$(DOCKER_RUN) -e FUZZ_SECONDS=$(FUZZ_SECONDS) $(QA_IMAGE) make -f /work/fw/qa/Makefile $* \
-	  OUT=/work/fw/qa/out/docker
-docker-all: docker-analyzer
+	  OUT=/work/fw/qa/out/docker $(DOCKER_REPORTS)
+DOCKER_TOOLS := cppcheck tidy flawfinder sanitize valgrind fuzz afl cbmc
+HOST_TOOLS := semgrep pyfuzz
+docker-all: docker-analyzer $(DOCKER_TOOLS:%=fresh-%)
 	$(DOCKER_RUN) -e FUZZ_SECONDS=$(FUZZ_SECONDS) $(QA_IMAGE) make -f /work/fw/qa/Makefile \
-	  OUT=/work/fw/qa/out/docker cppcheck tidy flawfinder sanitize valgrind fuzz afl cbmc coverage
-	-$(MAKE) -f $(QA)/Makefile semgrep pyfuzz
-	$(MAKE) -f $(QA)/Makefile check
+	  OUT=/work/fw/qa/out/docker $(DOCKER_REPORTS) $(DOCKER_TOOLS) coverage
+	$(MAKE) -f $(QA)/Makefile $(HOST_TOOLS)
+	$(MAKE) -f $(QA)/Makefile check \
+	  TOOLS="analyzer $(DOCKER_TOOLS) $(HOST_TOOLS)"
 
 clean:
 	@echo "delete $(OUT) and $(REPORTS) by hand (generated, git-ignored)"

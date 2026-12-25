@@ -25,7 +25,9 @@ tools/verify.sh --no-qa --no-cbmc
 ```
 
 (It needs GNU `parallel` and `uv`. Without the two options it also runs the static analysis, fuzzers
-and proofs, which need the tools listed in [`fw/qa`](../fw/qa/README.md).) It builds all variants, runs the host tests and the emulator on them and must end with `ALL PASSED`.
+and proofs, which need a network, the tools listed in [`fw/qa`](../fw/qa/README.md) and its Docker
+image `lywsd02-qa`.) It builds all variants, runs the host tests and the emulator on them and must
+end with `ALL PASSED`.
 It prints the folder with the images. Flash those files, not a later rebuild: the header carries the
 build time, so each `.img` differs. Set two variables for the commands below:
 
