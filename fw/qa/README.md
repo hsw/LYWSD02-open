@@ -19,7 +19,7 @@ and `fw/hal`, and the SDK, are analysed as they are; the harnesses never modify 
 | `lywsd02-qa` | AFL++ | 4.21c | `afl` |
 | `lywsd02-qa` | valgrind memcheck | 3.24 | `valgrind` |
 | `lywsd02-qa` | gcc + lcov | 14.2 / 2.3 | `coverage` |
-| `lywsd02-build` image (`build/Dockerfile`) | arm-none-eabi-gcc `-fanalyzer` | 12.2 | `analyzer` |
+| `lywsd02-build` image (`build/Dockerfile`) | arm-none-eabi-gcc `-fanalyzer` | 14.2 | `analyzer` |
 
 Some tools are left out:
 

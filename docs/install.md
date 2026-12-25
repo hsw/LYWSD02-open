@@ -183,8 +183,10 @@ After the update, `recover.py ... --action diag` (step 4) shows the reset cause 
 
 **Coming from v0.1.0:**
 
-- No build with SDK 6.0.24 has run on a clock yet, only in the emulator, which models neither the
-  radio nor the current. Make sure first that you can [go back to stock](#back-to-stock).
+- Builds with SDK 6.0.24 have run on one clock only, for a few hours: they started, connected, refreshed
+  the display, and one updated the clock to the next. Going back to v0.1.0 or to stock from them, starts
+  after the batteries were out, and the battery life have not been tested there. Make sure first that you
+  can [go back to stock](#back-to-stock).
 - The sources need SDK 6.0.24 now: get it and run `tools/setup_sdk.sh` again ([README](../README.md)).
 - Both builds call themselves 0.1.0. The software revision in Device Information (`2a28`) tells them
   apart: `v_6.0.24.1464` is the new one, v0.1.0 has `v_6.0.12.1020.2`.

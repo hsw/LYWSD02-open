@@ -6,7 +6,7 @@
 # Tools: clang 19 (libFuzzer + ASan/UBSan runtimes, clang-tidy, scan-build),
 # cppcheck, gcc 14 (host, coverage), lcov, valgrind, CBMC, AFL++, flawfinder.
 # gcc -fanalyzer for the arm-none-eabi target runs in the firmware build image
-# (lywsd02-build, arm-none-eabi-gcc 12), see README.md.
+# (lywsd02-build, arm-none-eabi-gcc 14), see README.md.
 # The base image follows the tag; package versions are pinned (except libc6-dev). Bump one
 # when Debian trixie replaces it, or the build fails.
 FROM debian:trixie-slim

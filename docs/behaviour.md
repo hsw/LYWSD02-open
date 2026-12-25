@@ -68,17 +68,17 @@ FULL build; MINIMAL is the same SDK code at slightly different addresses):
 | boot ROM, secondary bootloader (flash 0x0) | ROM / flash | — | chip / stock |
 | `Reset_Handler` (.data copy, .bss/retention zeroing) | 0x07FC0660 | 0x68 | SDK startup |
 | `SystemInit` | 0x07FC06C8 | 0x44 | SDK startup |
-| `_start` (`_mainCRTStartup`), `__libc_init_array` | 0x07FC05B4, 0x07FCC768 | 0x68 + 0x48 | newlib |
-| `main` up to `system_init()` | 0x07FC070C | part of 0x1C8 | SDK |
-| `system_init` (incl. inlined `wdg_init`, DCDC set-up, `xtal16m_calibration_check`), `set_xtal16m_trim_value` | 0x07FC0D7C, 0x07FC0D20 | 0x1A4 + 0x5C | SDK |
-| `GPIO_init` (empty in production) | 0x07FC1A68 | 2 | SDK |
-| `hw_otpc_init` (inline), `hw_otpc_manual_read_on`, `otp_hdr_get_bd_address`, `hw_otpc_disable` | 0x07FC1C00, 0x07FC2620, 0x07FC1B9C | 0x14 + 0x10 + 0x64 | SDK |
-| `arch_rom_init` (`patch_global_vars_init`, `memcpy` of ROM tables) | 0x07FC08D4 | 0xE4 | SDK |
-| `periph_init` | 0x07FC90B4 | 0x74 | ours |
-| `patch_func` (ROM patch unit) | 0x07FC0FCC | 0x44 | SDK |
-| `__wrap_spi_flash_configure_env`, `spi_initialize` | 0x07FC7FA4, 0x07FC1D58 | 0x10 + 0x5C | ours + SDK |
-| `set_pad_functions` → `GPIO_ConfigurePin` (+ FULL: `hal_da14585_i2c_release_all`, `hal_da14585_restore_pads`) | 0x07FC9068, 0x07FC1AC0 | 0x4C + 0x2A (+0x18 +0x3C) | ours + SDK |
-| `app_diag_early` | 0x07FC54F0 | 0xC4 | ours |
+| `_start` (`_mainCRTStartup`), `__libc_init_array` | 0x07FC05B4, 0x07FCC674 | 0x68 + 0x48 | newlib |
+| `main` up to `system_init()` | 0x07FC070C | part of 0x1B8 | SDK |
+| `system_init` (incl. inlined `wdg_init`, DCDC set-up, `xtal16m_calibration_check`), `set_xtal16m_trim_value` | 0x07FC0D68, 0x07FC0D0C | 0x1A0 + 0x5C | SDK |
+| `GPIO_init` (empty in production) | 0x07FC1A34 | 2 | SDK |
+| `hw_otpc_init` (inline), `hw_otpc_manual_read_on`, `otp_hdr_get_bd_address`, `hw_otpc_disable` | 0x07FC1BC4, 0x07FC25FC, 0x07FC1B60 | 0x14 + 0x10 + 0x64 | SDK |
+| `arch_rom_init` (`patch_global_vars_init`, `memcpy` of ROM tables) | 0x07FC08C4 | 0xE4 | SDK |
+| `periph_init` | 0x07FC9050 | 0x74 | ours |
+| `patch_func` (ROM patch unit) | 0x07FC0FB4 | 0x44 | SDK |
+| `__wrap_spi_flash_configure_env`, `spi_initialize` | 0x07FC7F7C, 0x07FC1D18 | 0x10 + 0x5C | ours + SDK |
+| `set_pad_functions` → `GPIO_ConfigurePin` (+ FULL: `hal_da14585_i2c_release_all`, `hal_da14585_restore_pads`) | 0x07FC9000, 0x07FC1A8C | 0x4E + 0x2A (+0x18 +0x3C) | ours + SDK |
+| `app_diag_early` | 0x07FC54D4 | 0xC4 | ours |
 
 About 1.4 KB of SDK/newlib code and ~0.5 KB of ours (MINIMAL: ~0.4 KB, no HAL)
 run before `boot_guard_boot`. None of it calls the BLE ROM, the kernel or a peripheral

@@ -91,7 +91,7 @@ ccdb: dirs
 # options of config/. Plain C types instead of <stdint.h>: version 2.17 loses the type names in
 # the SDK's register header. Messages about SDK headers are dropped by qa.py, except that
 # cppcheck gave up there.
-CPPCHECK_TARGET = -D__GNUC__=12 -D__GNUC_MINOR__=2 -D__arm__ -D__thumb__ -D__ARM_ARCH_6M__=1 \
+CPPCHECK_TARGET = -D__GNUC__=14 -D__GNUC_MINOR__=2 -D__arm__ -D__thumb__ -D__ARM_ARCH_6M__=1 \
   -D__ARM_ARCH=6 -D__ARM_EABI__=1 \
   '-Dint8_t=signed char' '-Duint8_t=unsigned char' '-Dint16_t=short' '-Duint16_t=unsigned short' \
   '-Dint32_t=long' '-Duint32_t=unsigned long' \

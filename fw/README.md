@@ -8,7 +8,7 @@ Open replacement firmware for the Xiaomi LYWSD02 clock (DA14585 variant), built 
 ## Build
 
 The toolchain lives in the `lywsd02-build` Docker image (`../build/Dockerfile`:
-Debian bookworm, arm-none-eabi-gcc 12.2, newlib-nano, make, python3).
+Debian trixie, arm-none-eabi-gcc 14.2, newlib-nano, make, python3).
 
 ```sh
 # from the repo root
@@ -243,9 +243,9 @@ default), applied immediately while advertising, else at the next adv start.
 
 | Image | text | data | bss | `.bin` | `.img` |
 |---|---|---|---|---|---|
-| FULL `lywsd02-open` | 56420 | 1252 | 9304 | 57672 | 57736 |
-| MINIMAL `lywsd02-rec` | 43732 | 1244 | 9392 | 44976 | 45040 |
-| FULL + `DIAG_DUMP=1` | 57864 | 1252 | 9568 | 59116 | 59180 |
+| FULL `lywsd02-open` | 55632 | 1152 | 9604 | 56784 | 56848 |
+| MINIMAL `lywsd02-rec` | 42984 | 1144 | 9692 | 44128 | 44192 |
+| FULL + `DIAG_DUMP=1` | 57068 | 1152 | 9868 | 58220 | 58284 |
 
 The stack (1536 bytes) counts as bss. The numbers are of the current sources, not of the release
 v0.1.0.
@@ -256,9 +256,9 @@ FULL layout:
 |---|---|---|
 | vectors `ER_IROM1` + patch table `ER_IROM2` | 0x07FC0000 | 0xC0 + 0x50 |
 | TRNG buffer `LR_TRNG_ZI` (must be < 64 KB) | 0x07FC0110 | 0x400 |
-| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCE148 |
-| `.bss` + non-retained heap `ER_NZI` | 0x07FCE148 | ends 0x07FCE64C |
-| free for growth | 0x07FCE64C–0x07FD39E8 | 21 KB |
+| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCDDD0 |
+| `.bss` + non-retained heap `ER_NZI` | 0x07FCDDD0 | ends 0x07FCE400 |
+| free for growth | 0x07FCE400–0x07FD39E8 | 21 KB |
 | stack | 0x07FD39E8–0x07FD3FE8 | 0x600 |
 | `RET_DATA_UNINIT` (reset-cause mark + crash record; not in the zero table, above the stack and below the bootloader's RAM at 0x07FD4000, `sdk-edits/03`) | 0x07FD3FE8 | 0x14 (of 0x18) |
 | retained `RET_DATA` + `RET_HEAP` | 0x07FD41EC | 0x944 + 0xFFC |
@@ -269,16 +269,17 @@ RAM, so an overflow reaches neither the marks nor a heap.
 
 Our code (`size` of the objects, text): app ≈ 17.8 KB (app_main 2.8, boot_guard 3.0 + 2.4
 logic, app_logic 1.7, user_app 1.7, flash firewall 1.5, recovery 1.4, app_gatt 1.0, SUOTA
-checks 0.8, diag 0.8, GATT table 0.6), CUSTS1 SDK sources 3.6 KB, HAL 1.7 KB, drivers ≈
+checks 0.8, diag 0.8, GATT table 0.6), CUSTS1 SDK sources 3.6 KB, HAL 1.6 KB, drivers ≈
 6.2 KB (eink 3.9, its font and segment maps 0.5, bm8563 1.1, shtc3 0.6) plus generated
 e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
 
 ## Deviations from the stock SDK setup
 
 1. Sources, start-up file, linker script and ROM symbol table are those of the SDK's own GCC project
-   for the DA14585; the linker script with `sdk-edits/03`. The ROM symbol table is used as it is.
+   for the DA14585; the linker script with `sdk-edits/03`. The ROM symbol table is used as it is;
+   `tools/rom_symbols.py` marks its functions as such, or the linker warns about every call to them.
 2. Include path: the list of that project (GCC headers only, CMSIS 5.9.0).
-3. SDK sources get `-Wno-array-bounds -Wno-comment` (two harmless GCC 12 warnings about one SDK
+3. SDK sources get `-Wno-array-bounds -Wno-comment` (two harmless GCC warnings about one SDK
    file); our code builds with `-Wall -Wextra`, zero warnings.
 4. Config vs `ble_app_barebone`: `CFG_DEVELOPMENT_DEBUG` off by default (BKPT asserts lock
    up a device without a debugger; reservation checks for all board pins are in
