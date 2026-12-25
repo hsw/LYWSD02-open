@@ -2,6 +2,7 @@
 # Full pre-flash verification, run in parallel with GNU parallel.
 #
 #   tools/verify.sh [--fuzz-seconds N] [--jobs N] [--no-qa] [--no-cbmc] [--no-emu]
+#                   [--no-bootloader | --only-bootloader]
 #
 # Phase 1 builds MINIMAL, FULL and RECOVERY_TEST images into a fresh fw/out-verify-<ts>/
 # (Docker, make -j), plus FULL with UART_LOG=1 (the debug variant, so the log path keeps
@@ -14,6 +15,8 @@
 #
 # clang-tidy, gcc -fanalyzer and CBMC run in Docker: without --no-qa and --no-cbmc the image
 # lywsd02-qa must exist (fw/qa/README.md). --no-qa leaves out all of the static analysis.
+# --only-bootloader runs nothing but test_bootloader, on the images it needs; --no-bootloader runs
+# everything else. CI does the two at the same time.
 # One run at a time per checkout: fw/qa builds its tests and fuzzers in fw/qa/out.
 #
 # The emulator suites run in the bench's default ROM mode: Python stand-ins for the mask ROM,
@@ -162,7 +165,7 @@ run_job() {
 if [ "${1:-}" = job ]; then run_job "$2"; exit $?; fi
 
 # ---------------------------------------------------------------------------- driver
-FUZZ=20 JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc) QA=1 CBMC=1 EMU=1
+FUZZ=20 JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc) QA=1 CBMC=1 EMU=1 BL=1 ONLY_BL=0
 while [ $# -gt 0 ]; do
     case $1 in
     --fuzz-seconds) FUZZ=$2; shift ;;
@@ -170,6 +173,8 @@ while [ $# -gt 0 ]; do
     --no-qa) QA=0 ;;
     --no-cbmc) CBMC=0 ;;
     --no-emu) EMU=0 ;;
+    --no-bootloader) BL=0 ;;
+    --only-bootloader) ONLY_BL=1 QA=0 CBMC=0 ;;
     -h|--help) sed -n '2,/^set /{/^set /!p;}' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
@@ -177,6 +182,11 @@ while [ $# -gt 0 ]; do
 done
 [ -d "$SDK_ROOT/sdk" ] || { echo "no Dialog SDK at $SDK_ROOT (see README.md)" >&2; exit 2; }
 [ $EMU = 0 ] || [ -z "${LYWSD02_BOOTLOADER:-}" ] || [ -f "$BOOTLOADER" ] || { echo "no bootloader at $BOOTLOADER" >&2; exit 2; }
+if [ $ONLY_BL = 1 ]; then
+    [ $EMU$BL = 11 ] || { echo "--only-bootloader does not go with --no-emu or --no-bootloader" >&2; exit 2; }
+    [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ] \
+        || { echo "no bootloader ($BOOTLOADER) and no flash dump ($FLASH_DUMP)" >&2; exit 2; }
+fi
 [ $QA$CBMC = 00 ] || docker image inspect lywsd02-qa >/dev/null 2>&1 \
     || { echo "no Docker image lywsd02-qa: docker build -t lywsd02-qa fw/qa" >&2; exit 2; }
 command -v parallel >/dev/null || { echo "GNU parallel missing: brew install parallel" >&2; exit 2; }
@@ -186,12 +196,15 @@ mkdir -p "$VERIFY_OUT/logs"
 P=(parallel --will-cite --group --halt never -j "$JOBS")
 T0=$SECONDS fail=0
 
+builds=(build:min build:full build:rt build:log)
+[ $ONLY_BL = 1 ] || builds+=(build:etest)
 echo "== phase 1: build  ->  ${VERIFY_OUT#"$REPO"/}"
-"${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: build:min build:full build:rt build:log build:etest || fail=1
+"${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: "${builds[@]}" || fail=1
 if [ $fail != 0 ]; then echo "build failed, stopping"; exit 1; fi
 
-jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools wrap-check rom-symbols)
-if [ $EMU = 1 ]; then
+jobs=()
+[ $ONLY_BL = 1 ] || jobs+=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools wrap-check rom-symbols)
+if [ $EMU = 1 ] && [ $ONLY_BL = 0 ]; then
     for v in full rt min; do
         for t in recovery boot_guard suota_fw; do
             for lay in sdk xiaomi; do jobs+=("emu:$v:$t:$lay"); done
@@ -206,14 +219,14 @@ if [ $EMU = 1 ]; then
     done
     jobs+=("emu:log:recovery:sdk" "emu:log:boot_guard:sdk")   # the UART_LOG=1 debug build
     jobs+=("emu:etest:eink_job" "emu:etest:eink_panels")       # the EINK_TEST=1 test jobs
-    if [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ]; then
-        for v in full rt min log; do
-            for lay in sdk xiaomi; do
-                jobs+=("emu:$v:bootloader:$lay")
-                [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:bootloader:$lay:off")
-            done
+fi
+if [ $EMU$BL = 11 ] && { [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ]; }; then
+    for v in full rt min log; do
+        for lay in sdk xiaomi; do
+            jobs+=("emu:$v:bootloader:$lay")
+            [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:bootloader:$lay:off")
         done
-    fi
+    done
 fi
 export VERIFY_TOOLS=""      # what the baseline step insists on
 [ $QA = 1 ] && jobs+=(qa tidy analyzer) \
@@ -221,7 +234,7 @@ export VERIFY_TOOLS=""      # what the baseline step insists on
 [ $CBMC = 1 ] && jobs+=(cbmc) && VERIFY_TOOLS="$VERIFY_TOOLS cbmc"
 
 [ -f "$ROM_DUMP" ] || echo "skipped: test_sdk_fixes, most of test_rom and the native-ROM runs (no ROM dump, $ROM_DUMP)"
-[ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ] \
+[ $BL = 0 ] || [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ] \
     || echo "skipped: test_bootloader (no bootloader, $BOOTLOADER, and no flash dump, $FLASH_DUMP)"
 [ -f "$STOCK_IMG" ] || echo "skipped: test_eink_diff and the stock font check (no stock image, $STOCK_IMG)"
 echo "== phase 2: ${#jobs[@]} checks, up to $JOBS at a time"

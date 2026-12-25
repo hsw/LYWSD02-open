@@ -1,8 +1,11 @@
 # tests:    everything that needs no Dialog SDK; runs for every pull request.
-# firmware: all image variants, their checks, the emulator, and clang-tidy, cppcheck and
-#           gcc -fanalyzer, which need the SDK headers. It needs the SDK, which is not public,
-#           so it runs for main and for pull requests from branches of this repository, not from forks.
+# parts:    what needs the SDK, three parts at the same time. The SDK is not public, so they run
+#           for main and for pull requests from branches of this repository, not from forks.
 #           Dependabot's pull requests get no secrets either.
+#   emulator:        all image variants, their checks and the emulator, but for:
+#   bootloader:      the images started by the clock's own bootloader (test_bootloader.py)
+#   static analysis: clang-tidy, cppcheck and gcc -fanalyzer, which need the SDK headers
+# firmware: good only if all three parts are; the branch rules ask for this one.
 name: ci
 
 on:
@@ -59,7 +62,7 @@ jobs:
           path: fw/qa/out/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-
-      # clang-tidy, cppcheck and gcc -fanalyzer need the SDK headers: job `firmware`
+      # clang-tidy, cppcheck and gcc -fanalyzer need the SDK headers: job `parts`
       - name: Fuzzing, CBMC proofs, flawfinder
         run: |
           docker run --rm -v "$PWD":/work lywsd02-qa make -s -C /work/fw/qa fuzz cbmc flawfinder check \
@@ -81,7 +84,12 @@ jobs:
           path: fw/qa/out/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
 
-  firmware:
+  parts:
+    name: ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [emulator, bootloader, static analysis]
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
@@ -116,8 +124,11 @@ jobs:
             || { tail -40 "$RUNNER_TEMP/setup.log"; exit 1; }
       # verify.sh prints one line per check; for the failed ones the errors and the end of the log follow
       - name: Build and verify
+        if: matrix.part != 'static analysis'
+        env:
+          OPTION: ${{ matrix.part == 'bootloader' && '--only-bootloader' || '--no-bootloader' }}
         run: |
-          SDK_ROOT=$RUNNER_TEMP/sdk tools/verify.sh --no-qa --no-cbmc && exit 0
+          SDK_ROOT=$RUNNER_TEMP/sdk tools/verify.sh --no-qa --no-cbmc "$OPTION" && exit 0
           awk -F'\t' 'FNR > 1 && ($7 != 0 || $8 != 0) {sub(/.* /, "", $NF); print $NF}' fw/out-verify-*/logs/joblog-* |
           while read -r job; do
             log=$(echo fw/out-verify-*/logs/"${job//:/_}".log)
@@ -129,12 +140,14 @@ jobs:
           done
           exit 1
       - name: Static analysis
+        if: matrix.part == 'static analysis'
         run: |
           docker build --quiet -t lywsd02-qa fw/qa
           export SDK_ROOT=$RUNNER_TEMP/sdk
           make -s -C fw/qa docker-analyzer docker-tidy docker-cppcheck
           make -s -C fw/qa check TOOLS="analyzer tidy cppcheck"
       - name: Upload the clock image
+        if: matrix.part == 'emulator'
         id: open
         uses: actions/upload-artifact@v7
         with:
@@ -142,6 +155,7 @@ jobs:
           archive: false
           if-no-files-found: error
       - name: Upload the recovery image
+        if: matrix.part == 'emulator'
         id: rec
         uses: actions/upload-artifact@v7
         with:
@@ -149,6 +163,7 @@ jobs:
           archive: false
           if-no-files-found: error
       - name: Image summary
+        if: matrix.part == 'emulator'
         env:
           OPEN_URL: ${{ steps.open.outputs.artifact-url }}
           REC_URL: ${{ steps.rec.outputs.artifact-url }}
@@ -161,3 +176,21 @@ jobs:
             python3 -I tools/image_summary.py "$out/full/lywsd02-open.img=$OPEN_URL" \
               "$out/min/lywsd02-rec.img=$REC_URL"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  firmware:
+    needs: parts
+    # always(): without it a failed part would leave this job out, which the branch rules let pass
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All parts passed
+        env:
+          RESULT: ${{ needs.parts.result }}
+        run: |
+          echo "parts: $RESULT"
+          [ "$RESULT" = success ]
