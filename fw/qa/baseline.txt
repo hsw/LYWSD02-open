@@ -17,9 +17,3 @@ flawfinder|lib/bthome/bthome.c|buffer/memcpy|L2
 # any limit that ends in reasonable time. cppcheck, clang-tidy, the renderer tests and the fuzzer
 # `eink` cover this file.
 analyzer|drivers/eink/eink.c|-Wanalyzer-too-complex|not analysed completely
-
-# ---- clang-tidy: false positives / style.
-# app_th_encode(cond ? int16 : 0, ...): the ternary promotes to int and back, value-preserving.
-tidy|app/app_gatt.c|bugprone-narrowing-conversions|narrowing conversion from 'int' to signed type 'int16_t' (aka 'short') is implementation-defined
-# APP_DUMP_* enum with an explicit '= 0xFF' sentinel after implicit values: intended.
-tidy|app/app_logic.h|cert-int09-c|inital values in enum 'enum (unnamed at fw/app/app_logic.h:N:N)' are not consistent, consider explicit initialization of all, none or only the first enumerator

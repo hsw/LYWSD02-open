@@ -295,7 +295,7 @@ enum {
     APP_DUMP_ROM = 1,          /* mask ROM 0x07F00000, 128 KB */
     APP_DUMP_OTP = 2,          /* OTP 0x07F80000, 64 KB, controller in manual-read mode */
     APP_DUMP_REGS = 3,         /* fixed register table, 6-byte records (addr u32, val u16) */
-    APP_DUMP_NREGIONS
+    APP_DUMP_NREGIONS = 4,
 };
 
 enum {

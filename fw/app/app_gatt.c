@@ -113,7 +113,7 @@ static void update_readings(const app_snapshot_t *s, bool notify)
     uint8_t th[APP_TH_PAYLOAD_LEN];
 
     /* no valid reading yet: 0 degC / 0 % (stock has no "invalid" encoding) */
-    app_th_encode(s->th_valid ? s->t_centi_c : 0, s->th_valid ? s->rh_pct : 0, th);
+    app_th_encode((int16_t)(s->th_valid ? s->t_centi_c : 0), s->th_valid ? s->rh_pct : 0, th);
     db_set(ENV_IDX_TH_VAL, th, sizeof(th));
     update_units(s);
     db_set(ENV_IDX_BATT_VAL, &s->batt_pct, 1);
