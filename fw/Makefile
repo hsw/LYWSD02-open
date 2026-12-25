@@ -1,4 +1,4 @@
-# LYWSD02-open firmware (DA14585) — GCC build on top of the Dialog SDK 6.0.12.
+# LYWSD02-open firmware (DA14585) — GCC build on top of the Dialog SDK 6.0.24.
 #
 #   docker run --rm -v <repo>:/work lywsd02-build make -C /work/fw            # firmware
 #
@@ -23,7 +23,7 @@
 # Outputs: out/lywsd02-open.{elf,map,bin,hex,lst,img}
 
 FW_ROOT  := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-SDK_ROOT ?= $(abspath $(FW_ROOT)/../sdk/dialog-6.0.12)
+SDK_ROOT ?= $(abspath $(FW_ROOT)/../sdk/dialog-6.0.24)
 
 MINIMAL ?= 0
 EINK_TEST ?= 0
@@ -155,25 +155,29 @@ EXTRA_LDFLAGS += $(foreach f,$(FLASH_WRAP) $(SUOTA_WRAP),-Wl,--wrap=$(f))
 # --- SDK fixes applied at build time to copies in $(OUT_DIR)/gen/sdk (mk/sdk.mk) ----
 #   01 custs1_task.c: a peer-supplied write offset gets ATT "invalid offset" instead of
 #      ASSERT_ERROR (= watchdog reset in production)
-#   02 app_task.c: an error completion of a GAPC command (e.g. the disconnect racing the
-#      SUOTA reboot) is ASSERT_WARNING, not ASSERT_ERROR (LPCBARESDK-1159)
-#   03 ldscript_common.lds.S: the startup zero table no longer clears
-#      retention_mem_area_uninit (app_diag.c reset-cause marks)
+#   02 app_task.c: every error completion of a GAPC command is ASSERT_WARNING, not
+#      ASSERT_ERROR (the SDK tolerates only a disconnect with "command disallowed")
+#   03 ldscript_DA14585_586.lds.S: copy and zero table lengths in words, as the start-up
+#      code reads them; retention_mem_area_uninit (app_diag.c reset-cause marks) and the
+#      stack below the bootloader's RAM; size and overlap checks
 #   04 suotar_task.c: MEM_DEV/GPIO_MAP/PATCH_LEN writes of the wrong length or with an
 #      offset are refused (the task read 4/2 value bytes whatever was written)
-# (The XTAL16M trim fix, SDK 6.0.24 / LPCBARESDK-706, is done in user_app_init.)
 SDK_EDITS := $(sort $(wildcard $(FW_ROOT)/sdk-edits/*.edit))
 
 include $(FW_ROOT)/mk/sdk.mk
 
 WRAP_CHECK := $(FW_ROOT)/tools/check_flash_wrap.py
 RAM_CHECK  := $(FW_ROOT)/tools/check_ram_layout.py
+RAM_CHECK_TEST := $(FW_ROOT)/tools/test_check_ram_layout.py
+# the one definition, which the start-up file and the linker script read too
+STACK_SIZE := $(shell sed -n 's/^\#define STACK_SIZE  *(\(.*\))$$/\1/p' $(FW_ROOT)/config/da1458x_config_advanced.h)
 .PHONY: wrapcheck ramcheck
 all: wrapcheck ramcheck
-# RAM retention (all blocks, CFG_CUSTOM_SCATTER_FILE) and the uninit retention area
-# outside the startup zero table
-ramcheck: $(ELF) $(RAM_CHECK)
-	@python3 -I $(RAM_CHECK) --retain all $(ELF)
+# stack, start-up tables, uninit retention area, fault handlers; first the tests of the
+# check itself
+ramcheck: $(ELF) $(RAM_CHECK) $(RAM_CHECK_TEST)
+	@python3 -I $(RAM_CHECK_TEST)
+	@python3 -I $(RAM_CHECK) --stack-size $(STACK_SIZE) $(ELF)
 wrapcheck: $(ELF) $(WRAP_CHECK)
 	@python3 -I $(WRAP_CHECK) --objdump $(OBJDUMP) --nm $(CROSS)nm --map $(OUT_DIR)/$(NAME).map \
 	  --sdk-source $(SDK_ROOT)/sdk/platform/driver/spi_flash/spi_flash.c \

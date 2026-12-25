@@ -136,9 +136,8 @@ class Run:
                 em.write(em.arg(3), n.to_bytes(2, "little"))
                 return 0
             e.stub(elf.addr("spi_flash_read_data"), "spi_flash_read_data", read_data)
-        for name in ("xtal16m_trim_keep", "default_app_on_init"):
-            if elf.has(name):
-                e.stub(elf.addr(name), name, lambda em: None)
+        if elf.has("default_app_on_init"):
+            e.stub(elf.addr("default_app_on_init"), "default_app_on_init", lambda em: None)
 
         s, _ = dwarf_lookup(elf.path, ("user_app.c",),
                             structs=("gapm_start_advertise_cmd", "gapm_adv_host"))

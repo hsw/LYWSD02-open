@@ -995,7 +995,7 @@ stops if the hash does not match:
 
 | Finding | Fix |
 |---|---|
-| H1 XTAL16M OTP trim lost after the first sleep (LPCBARESDK-706) | `user_app_init()` records the active trim in `clk_freq_trim_reg_value` (restored on every wake-up) |
+| H1 XTAL16M OTP trim lost after the first sleep (LPCBARESDK-706) | fixed in the SDK: `xtal16m_calibration_check()` records the active trim whatever set it |
 | H2 peer write offset ≠ 0 → `ASSERT_ERROR` (watchdog reset) in `custs1_task.c` | edit 01: ATT error Invalid Offset |
 | M1 GAPC command error → `ASSERT_ERROR` (races the SUOTA reboot disconnect) | edit 02: `ASSERT_WARNING` (LPCBARESDK-1159) |
 | M2 uninit retention area zeroed at every reset | edit 03: the area is outside the zero table; `check_ram_layout.py` |

@@ -263,24 +263,9 @@ void app_guard_survive_due(void)
 
 /* ---- SDK callbacks (see config/user_callback_config.h) ----------------------- */
 
-/* SDK 6.0.12 records the XTAL16M trim for the wake-up path (rwble.c restores
- * clk_freq_trim_reg_value after every extended sleep) only when it applies the DEFAULT
- * trim; a trim the booter loaded from OTP is then lost after the first sleep
- * (LPCBARESDK-706, fixed in 6.0.16). Record whatever trim is active. app_on_init runs in
- * system_init(), before the first sleep. */
-extern uint16_t clk_freq_trim_reg_value;
-
-static void xtal16m_trim_keep(void)
-{
-    if (clk_freq_trim_reg_value == 0u)
-        clk_freq_trim_reg_value = GetWord16(CLK_FREQ_TRIM_REG);
-}
-
 void user_app_init(void)
 {
     uint8_t disp;
-
-    xtal16m_trim_keep();
 
     arch_printf("\r\n%s boot, fw %s, SDK %s\r\n", USER_DEVICE_NAME, FW_VERSION, SDK_VERSION);
     /* boot guard and reset cause already ran in periph_init (app_boot_early) */

@@ -1,4 +1,4 @@
-/* hal.h implementation for the DA14585 on top of the Dialog SDK 6.0.12 drivers.
+/* hal.h implementation for the DA14585 on top of the Dialog SDK 6.0.24 drivers.
  *
  * - GPIO: SDK gpio driver (GPIO_ConfigurePin / SetActive / SetInactive /
  *   GetPinStatus). Every configuration is mirrored in a retained shadow table
@@ -482,7 +482,7 @@ int hal_i2c_write_read(uint8_t addr7, const uint8_t *wbuf, size_t wlen, uint8_t 
 
 #define HAL_WAKE_DEBOUNCE_MS  1u    /* WKUP_DEB_VALUE, 0..63 ms on the LP clock */
 
-/* .bss: every RAM block is retained in extended sleep (CFG_CUSTOM_SCATTER_FILE) */
+/* .bss: every RAM block is retained in extended sleep (CFG_RETAIN_RAM_*_BLOCK) */
 static hal_wake_cb_t wake_cb;
 
 /* WKUPCT callback (WKUP_QUADEC_Handler, interrupt context). */

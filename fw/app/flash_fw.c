@@ -37,37 +37,40 @@ static uint8_t     ffw_last_op  __SECTION_ZERO("retention_mem_area0");
 
 #define FFW_CHIP_SIZE BG_FLASH_SIZE     /* 512 KB, the only size the driver may use */
 
-/* the original driver functions (GNU ld --wrap) */
-void   __real_spi_flash_configure_env(const spi_flash_cfg_t *spi_flash_cfg);
-int8_t __real_spi_flash_auto_detect(uint8_t *dev_id);
-int8_t __real_spi_flash_enable(const spi_cfg_t *spi_cfg, const spi_flash_cfg_t *spi_flash_cfg);
-int8_t __real_spi_flash_enable_with_autodetect(const spi_cfg_t *spi_cfg, uint8_t *dev_id);
-int8_t __real_spi_flash_read_data(uint8_t *rd_data_ptr, uint32_t address, uint16_t size,
-                                  uint16_t *actual_size);
-int8_t __real_spi_flash_read_data_buffer(uint8_t *rd_data_ptr, uint32_t address,
-                                         uint16_t size, uint16_t *actual_size);
+/* The original driver functions (GNU ld --wrap) and our replacements, both with the type the
+ * driver header declares: a wrapper below that differs in a parameter does not compile. The
+ * widths matter: the read, write and fill sizes are 32 bits, those of one page are 16. */
+#define WRAPPED(fn)                         \
+    __typeof__(spi_flash_##fn) __real_spi_flash_##fn; \
+    __typeof__(spi_flash_##fn) __wrap_spi_flash_##fn
+
+WRAPPED(configure_env);
+WRAPPED(auto_detect);
+WRAPPED(enable);
+WRAPPED(enable_with_autodetect);
+WRAPPED(read_data);
+WRAPPED(read_data_buffer);
+WRAPPED(page_erase);
+WRAPPED(block_erase);
+WRAPPED(block_erase_no_wait);
+WRAPPED(page_program);
+WRAPPED(page_program_buffer);
+WRAPPED(write_data);
+WRAPPED(write_data_buffer);
+WRAPPED(page_fill);
+WRAPPED(fill);
+WRAPPED(chip_erase);
+WRAPPED(chip_erase_forced);
+WRAPPED(write_status_reg);
+WRAPPED(write_status_config_reg);
+WRAPPED(configure_memory_protection);
+WRAPPED(set_power_mode);
+WRAPPED(set_write_enable);
+WRAPPED(write_enable_volatile);
 #if defined (CFG_SPI_DMA_SUPPORT)
-int8_t __real_spi_flash_read_data_dma(uint8_t *rd_data_ptr, uint32_t address,
-                                      uint16_t size, uint16_t *actual_size);
-#endif
-int8_t __real_spi_flash_page_erase(uint32_t page_address);
-int8_t __real_spi_flash_block_erase(uint32_t address, spi_flash_op_t erase_op);
-int8_t __real_spi_flash_block_erase_no_wait(uint32_t address, spi_flash_op_t erase_op);
-int8_t __real_spi_flash_page_program(uint8_t *wr_data_ptr, uint32_t address, uint16_t size);
-int8_t __real_spi_flash_page_program_buffer(uint8_t *wr_data_ptr, uint32_t address,
-                                            uint16_t size);
-int8_t __real_spi_flash_write_data(uint8_t *wr_data_ptr, uint32_t address, uint16_t size,
-                                   uint16_t *actual_size);
-int8_t __real_spi_flash_write_data_buffer(uint8_t *wr_data_ptr, uint32_t address,
-                                          uint16_t size, uint16_t *actual_size);
-int8_t __real_spi_flash_page_fill(uint8_t value, uint32_t address, uint16_t size);
-int8_t __real_spi_flash_fill(uint8_t value, uint32_t address, uint16_t size,
-                             uint16_t *actual_size);
-#if defined (CFG_SPI_DMA_SUPPORT)
-int8_t __real_spi_flash_page_program_dma(uint8_t *wr_data_ptr, uint32_t address,
-                                         uint16_t size);
-int8_t __real_spi_flash_write_data_dma(uint8_t *wr_data_ptr, uint32_t address,
-                                       uint16_t size, uint16_t *actual_size);
+WRAPPED(read_data_dma);
+WRAPPED(page_program_dma);
+WRAPPED(write_data_dma);
 #endif
 
 /* ---- state ---------------------------------------------------------------------------- */
@@ -154,7 +157,7 @@ static ffw_verdict_t check_program(const uint8_t *data, uint32_t addr, uint32_t 
     ffw_verdict_t v;
 
     if (size == 1u && !ffw.suota) {
-        uint16_t got = 0;
+        uint32_t got = 0;
         if (data == NULL ||
             spi_flash_read_data(&cur, addr, 1, &got) != SPI_FLASH_ERR_OK || got != 1u)
             return FFW_DENY;
@@ -198,41 +201,41 @@ int8_t __wrap_spi_flash_block_erase_no_wait(uint32_t address, spi_flash_op_t era
 
 /* ---- wrappers: program ----------------------------------------------------------------- */
 
+/* `actual`: uint32_t * of the caller, or NULL for a page operation, which has none */
 #define PROGRAM_GATE(data, addr, size, page_op, actual)            \
     do {                                                            \
+        uint32_t *const actual_ = (actual);                         \
         ffw_verdict_t v_ = check_program((data), (addr), (size), (page_op)); \
-        if (v_ == FFW_NOOP) {                                       \
-            if ((actual) != NULL) *(uint16_t *)(actual) = 0;        \
+        if (v_ != FFW_ALLOW && actual_ != NULL)                     \
+            *actual_ = 0;                                           \
+        if (v_ == FFW_NOOP)                                         \
             return SPI_FLASH_ERR_OK;                                \
-        }                                                           \
-        if (v_ != FFW_ALLOW) {                                      \
-            if ((actual) != NULL) *(uint16_t *)(actual) = 0;        \
+        if (v_ != FFW_ALLOW)                                        \
             return refuse(FFW_OP_PROGRAM, (addr));                  \
-        }                                                           \
     } while (0)
 
 int8_t __wrap_spi_flash_page_program(uint8_t *wr_data_ptr, uint32_t address, uint16_t size)
 {
-    PROGRAM_GATE(wr_data_ptr, address, size, true, (uint16_t *)NULL);
+    PROGRAM_GATE(wr_data_ptr, address, size, true, NULL);
     return __real_spi_flash_page_program(wr_data_ptr, address, size);
 }
 
 int8_t __wrap_spi_flash_page_program_buffer(uint8_t *wr_data_ptr, uint32_t address,
                                             uint16_t size)
 {
-    PROGRAM_GATE(wr_data_ptr, address, size, true, (uint16_t *)NULL);
+    PROGRAM_GATE(wr_data_ptr, address, size, true, NULL);
     return __real_spi_flash_page_program_buffer(wr_data_ptr, address, size);
 }
 
-int8_t __wrap_spi_flash_write_data(uint8_t *wr_data_ptr, uint32_t address, uint16_t size,
-                                   uint16_t *actual_size)
+int8_t __wrap_spi_flash_write_data(uint8_t *wr_data_ptr, uint32_t address, uint32_t size,
+                                   uint32_t *actual_size)
 {
     PROGRAM_GATE(wr_data_ptr, address, size, false, actual_size);
     return __real_spi_flash_write_data(wr_data_ptr, address, size, actual_size);
 }
 
 int8_t __wrap_spi_flash_write_data_buffer(uint8_t *wr_data_ptr, uint32_t address,
-                                          uint16_t size, uint16_t *actual_size)
+                                          uint32_t size, uint32_t *actual_size)
 {
     PROGRAM_GATE(wr_data_ptr, address, size, false, actual_size);
     return __real_spi_flash_write_data_buffer(wr_data_ptr, address, size, actual_size);
@@ -240,12 +243,12 @@ int8_t __wrap_spi_flash_write_data_buffer(uint8_t *wr_data_ptr, uint32_t address
 
 int8_t __wrap_spi_flash_page_fill(uint8_t value, uint32_t address, uint16_t size)
 {
-    PROGRAM_GATE(&value, address, size, true, (uint16_t *)NULL);
+    PROGRAM_GATE(&value, address, size, true, NULL);
     return __real_spi_flash_page_fill(value, address, size);
 }
 
-int8_t __wrap_spi_flash_fill(uint8_t value, uint32_t address, uint16_t size,
-                             uint16_t *actual_size)
+int8_t __wrap_spi_flash_fill(uint8_t value, uint32_t address, uint32_t size,
+                             uint32_t *actual_size)
 {
     PROGRAM_GATE(&value, address, size, false, actual_size);
     return __real_spi_flash_fill(value, address, size, actual_size);
@@ -255,12 +258,12 @@ int8_t __wrap_spi_flash_fill(uint8_t value, uint32_t address, uint16_t size,
 int8_t __wrap_spi_flash_page_program_dma(uint8_t *wr_data_ptr, uint32_t address,
                                          uint16_t size)
 {
-    PROGRAM_GATE(wr_data_ptr, address, size, true, (uint16_t *)NULL);
+    PROGRAM_GATE(wr_data_ptr, address, size, true, NULL);
     return __real_spi_flash_page_program_dma(wr_data_ptr, address, size);
 }
 
 int8_t __wrap_spi_flash_write_data_dma(uint8_t *wr_data_ptr, uint32_t address,
-                                       uint16_t size, uint16_t *actual_size)
+                                       uint32_t size, uint32_t *actual_size)
 {
     PROGRAM_GATE(wr_data_ptr, address, size, false, actual_size);
     return __real_spi_flash_write_data_dma(wr_data_ptr, address, size, actual_size);
@@ -304,13 +307,13 @@ int8_t __wrap_spi_flash_enable_with_autodetect(const spi_cfg_t *spi_cfg, uint8_t
     return rc;
 }
 
-static bool read_ok(uint32_t address, uint16_t size)
+static bool read_ok(uint32_t address, uint32_t size)
 {
     return address < FFW_CHIP_SIZE && size <= FFW_CHIP_SIZE - address;
 }
 
-int8_t __wrap_spi_flash_read_data(uint8_t *rd_data_ptr, uint32_t address, uint16_t size,
-                                  uint16_t *actual_size)
+int8_t __wrap_spi_flash_read_data(uint8_t *rd_data_ptr, uint32_t address, uint32_t size,
+                                  uint32_t *actual_size)
 {
     if (!read_ok(address, size)) {
         *actual_size = 0;
@@ -320,7 +323,7 @@ int8_t __wrap_spi_flash_read_data(uint8_t *rd_data_ptr, uint32_t address, uint16
 }
 
 int8_t __wrap_spi_flash_read_data_buffer(uint8_t *rd_data_ptr, uint32_t address,
-                                         uint16_t size, uint16_t *actual_size)
+                                         uint32_t size, uint32_t *actual_size)
 {
     if (!read_ok(address, size)) {
         *actual_size = 0;
@@ -331,7 +334,7 @@ int8_t __wrap_spi_flash_read_data_buffer(uint8_t *rd_data_ptr, uint32_t address,
 
 #if defined (CFG_SPI_DMA_SUPPORT)
 int8_t __wrap_spi_flash_read_data_dma(uint8_t *rd_data_ptr, uint32_t address,
-                                      uint16_t size, uint16_t *actual_size)
+                                      uint32_t size, uint32_t *actual_size)
 {
     if (!read_ok(address, size)) {
         *actual_size = 0;

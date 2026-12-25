@@ -80,7 +80,7 @@ static uint8_t  frame_time;                       /* a time, not "--:--" */
 static uint8_t  frame_fahrenheit;
 /* refresh wait on BUSY (see eink_wake_start): the wake-up controller is armed for this
  * wait, and its interrupt came (set in interrupt context). Plain .bss: every RAM block is
- * retained in extended sleep (CFG_CUSTOM_SCATTER_FILE), and RET_DATA is nearly full in
+ * retained in extended sleep (CFG_RETAIN_RAM_*_BLOCK), and RET_DATA is nearly full in
  * the EINK_TEST image. */
 static uint8_t  eink_wake_armed;
 static volatile uint8_t eink_wake_fired;

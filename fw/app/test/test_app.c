@@ -1325,6 +1325,9 @@ static void test_ffw_check(void)
     CHECK_EQ(ffw_check(&s, FFW_OP_PROGRAM, 0x35F00, 0x100, 0, 0), FFW_ALLOW);
     CHECK_EQ(ffw_check(&s, FFW_OP_PROGRAM, 0x35F01, 0x100, 0, 0), FFW_DENY);
     CHECK_EQ(ffw_check(&s, FFW_OP_PROGRAM, 0x36000, 0, 0, 0), FFW_NOOP);
+    /* the driver takes 32-bit sizes: the low 16 bits alone would fit (0x100) */
+    CHECK_EQ(ffw_check(&s, FFW_OP_PROGRAM, 0x35E00, 0x10100, 0, 0), FFW_DENY);
+    CHECK_EQ(ffw_check(&s, FFW_OP_PROGRAM, 0x20000, 0x10000, 0, 0), FFW_ALLOW);
     CHECK_EQ(ffw_check(&s, FFW_OP_PROGRAM, 0xFFFFFF00u, 0x200, 0, 0), FFW_DENY);
     CHECK_EQ(ffw_check(&s, FFW_OP_PROGRAM, 0x08002, 1, 0xAA, 0x00), FFW_DENY);
     /* in a session the boot-guard rule does not apply outside the window */

@@ -1,4 +1,4 @@
-/* LYWSD02-open: basic build options read by the Dialog SDK 6.0.12 (DA14585 only).
+/* LYWSD02-open: basic build options read by the Dialog SDK 6.0.24 (DA14585 only).
  *
  * The file name and the CFG_* names are the SDK's interface; an option that is not
  * listed here is off. What each option does: UM-B-119, "SDK configuration". */

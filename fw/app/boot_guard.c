@@ -79,7 +79,7 @@ static void flash_end(void)
 
 static bool flash_read(uint32_t addr, uint8_t *buf, uint16_t len)
 {
-    uint16_t got = 0;
+    uint32_t got = 0;
     if (addr >= BG_FLASH_SIZE || len > BG_FLASH_SIZE - addr)
         return false;
     return spi_flash_read_data(buf, addr, len, &got) == SPI_FLASH_ERR_OK && got == len;

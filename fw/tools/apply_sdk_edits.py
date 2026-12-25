@@ -72,7 +72,7 @@ def main():
     digest = hashlib.sha256(data).hexdigest()
     if digest != head["sha256"]:
         fail(f"{src}\n  has SHA-256 {digest}\n  but {script} was written for {head['sha256']}"
-             "\n  (it needs SDK 6.0.12.1020.2 with hotfix_001)")
+             "\n  (it needs SDK 6.0.24.1464)")
     eol = b"\r\n" if b"\r\n" in data else b"\n"
     lines = data.split(eol)
     result, pos = [], 1

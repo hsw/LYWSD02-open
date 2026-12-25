@@ -90,7 +90,7 @@ static void put_u32(uint8_t *p, uint32_t v)
 
 static uint8_t read_flash(uint32_t off, uint8_t *dst, uint16_t n)
 {
-    uint16_t got = 0;
+    uint32_t got = 0;
     int8_t rc;
 
     /* the SUOTA receiver owns the flash while a session is open */

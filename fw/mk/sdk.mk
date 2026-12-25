@@ -1,15 +1,15 @@
 # Builds a DA14585 BLE image from our sources and the user's copy of the Dialog SDK
-# (6.0.12.1020.2 + hotfix_001) with arm-none-eabi-gcc. Included by fw/Makefile.
+# (6.0.24.1464) with arm-none-eabi-gcc. Included by fw/Makefile.
 #
 # Set before including:
 #   NAME          output basename (e.g. lywsd02-open)
 #   OUT_DIR       output directory (absolute)
-#   SRCS          our sources (absolute paths, .c / .S)
+#   SRCS          our sources (absolute paths, .c)
 #   SDK_SRCS      SDK sources on top of the core set below, relative to SDK_ROOT
 #   INC_DIRS      our include dirs, searched BEFORE the SDK ones
 #   PREINCLUDES   headers force-included into every C file (the SDK config headers)
 #   LDS_INC_DIRS  include dirs for preprocessing the linker script
-#   DEFS          extra -D flags (C and asm)
+#   DEFS          extra -D flags
 #   VERSION       version string for the .img header
 #   SDK_EDITS     edit scripts (tools/apply_sdk_edits.py), one SDK file each, applied at
 #                 build time to COPIES in $(OUT_DIR)/gen/sdk. The SDK tree is never modified.
@@ -17,7 +17,7 @@
 # Outputs in OUT_DIR: NAME.elf .map .bin .hex .lst .img
 
 FW_ROOT  ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
-SDK_ROOT ?= $(abspath $(FW_ROOT)/../sdk/dialog-6.0.12)
+SDK_ROOT ?= $(abspath $(FW_ROOT)/../sdk/dialog-6.0.24)
 SDK      := $(SDK_ROOT)/sdk
 MKIMAGE  ?= $(SDK_ROOT)/utilities/mkimage/gcc/mkimage.exe
 
@@ -33,7 +33,7 @@ OBJ_DIR := $(OUT_DIR)/obj
 .DEFAULT_GOAL := all
 
 # ---------------------------------------------------------------------------
-# Include path list: verbatim from the Eclipse .cproject (DA14585 config).
+# Include path list: the DA14585 configuration of the SDK's own GCC projects.
 # ---------------------------------------------------------------------------
 SDK_INC_REL := \
   sdk/app_modules/api \
@@ -75,8 +75,8 @@ SDK_INC_REL := \
   sdk/ble_stack/profiles/wss sdk/ble_stack/profiles/wss/wssc/api sdk/ble_stack/profiles/wss/wsss/api \
   sdk/ble_stack/rwble sdk/ble_stack/rwble_hl \
   sdk/common_project_files \
-  sdk/platform/arch sdk/platform/arch/boot sdk/platform/arch/boot/GCC \
-  sdk/platform/arch/compiler sdk/platform/arch/compiler/GCC \
+  sdk/platform/arch sdk/platform/arch/boot \
+  sdk/platform/arch/compiler \
   sdk/platform/arch/ll sdk/platform/arch/main \
   sdk/platform/core_modules/arch_console sdk/platform/core_modules/common/api \
   sdk/platform/core_modules/crypto sdk/platform/core_modules/dbg/api \
@@ -88,23 +88,24 @@ SDK_INC_REL := \
   sdk/platform/driver/dma sdk/platform/driver/gpio sdk/platform/driver/hw_otpc \
   sdk/platform/driver/i2c sdk/platform/driver/i2c_eeprom sdk/platform/driver/pdm \
   sdk/platform/driver/reg sdk/platform/driver/rtc sdk/platform/driver/spi \
-  sdk/platform/driver/spi_flash sdk/platform/driver/spi_hci sdk/platform/driver/syscntl \
+  sdk/platform/driver/spi_flash sdk/platform/driver/syscntl \
   sdk/platform/driver/systick sdk/platform/driver/timer sdk/platform/driver/trng \
   sdk/platform/driver/uart sdk/platform/driver/wkupct_quadec \
-  sdk/platform/include sdk/platform/system_library/include \
+  sdk/platform/include sdk/platform/include/CMSIS/5.9.0/CMSIS/Core/Include \
+  sdk/platform/system_library/include \
   third_party/hash third_party/rand \
   sdk/platform/utilities/otp_hdr
-# NB: Eclipse also lists sdk/platform/arch/boot/ARM and compiler/ARM; they are
-# dropped here so that the GCC variants of compiler.h etc. always win.
 
 # ---------------------------------------------------------------------------
 # Core SDK source sets (DA14585 target; *_531.c, rf_531.c, ble_arp.c excluded
 # exactly like the Eclipse project does).
 # ---------------------------------------------------------------------------
-# Common to every BLE app (= ble_app_barebone's DA14585 Keil target).
+# Common to every BLE app (= ble_app_barebone's DA14585 Keil target). Start-up is the C
+# file: the assembler ones that the SDK still has put the stack into a section that the
+# linker script does not place, which leaves it with size 0 and no message.
+# system_library_585_586.c installs the patches for the mask ROM.
 SDK_BLE_CORE_SRCS := \
-  sdk/platform/arch/boot/GCC/startup_DA14585_586.S \
-  sdk/platform/arch/boot/GCC/ivtable_DA14585_586.S \
+  sdk/platform/arch/boot/startup_DA14585_586.c \
   sdk/platform/arch/boot/system_DA14585_586.c \
   sdk/platform/arch/main/arch_main.c \
   sdk/platform/arch/main/arch_rom.c \
@@ -113,6 +114,7 @@ SDK_BLE_CORE_SRCS := \
   sdk/platform/arch/main/hardfault_handler.c \
   sdk/platform/arch/main/jump_table.c \
   sdk/platform/arch/main/nmi_handler.c \
+  sdk/platform/system_library/src/DA14585_586/system_library_585_586.c \
   sdk/platform/core_modules/arch_console/arch_console.c \
   sdk/platform/core_modules/nvds/src/nvds.c \
   sdk/platform/core_modules/rf/src/rf_585.c \
@@ -166,29 +168,19 @@ INC_FLAGS := $(addprefix -I,$(INC_DIRS)) $(addprefix -I$(SDK_ROOT)/,$(SDK_INC_RE
 PRE_FLAGS := $(addprefix -include ,$(PREINCLUDES))
 
 CFLAGS   := $(CFLAGS_COMMON) $(DEFS) $(INC_FLAGS) $(PRE_FLAGS) $(EXTRA_CFLAGS)
-ASFLAGS  := $(ARCH_FLAGS) -g3 -x assembler-with-cpp $(DEFS) $(INC_FLAGS) $(EXTRA_ASFLAGS)
 DEPFLAGS  = -MMD -MP
 
-# Vendor SDK sources are built unmodified; silence the GCC 12 diagnostics they
-# are known to trigger (benign, reviewed: -Waddress on weak/callback pointers,
-# -Warray-bounds on app_env[conidx] with 1 connection, -Wmaybe-uninitialized in
-# app_task.c). Our own sources keep the full -Wall set.
-SDK_WARN_QUIET ?= -Wno-address -Wno-array-bounds -Wno-maybe-uninitialized
+# Two warnings of GCC 12 about the SDK's app_task.c, both harmless: -Warray-bounds on
+# app_env[conidx] with one connection (DEV_DEBUG=1 only), -Wcomment on a comment that ends in
+# a backslash. Our own sources keep the full -Wall set.
+SDK_WARN_QUIET ?= -Wno-array-bounds -Wno-comment
 $(OBJ_DIR)$(SDK_ROOT)/%.o: CFLAGS += $(SDK_WARN_QUIET)
 
-LDS_SRC   := $(SDK)/common_project_files/ldscripts/ldscript_common.lds.S
+LDS_SRC   := $(SDK)/common_project_files/ldscripts/ldscript_DA14585_586.lds.S
 CORE_SRCS := $(SDK_BLE_CORE_SRCS)
 LIBS      := -L$(SDK)/platform/system_library/output/Keil_5 -l:da14585_586.lib
-# ROM symbol table: generated copy of the SDK's da14585_symbols.lds in OUT_DIR
-# (found first via -L$(OUT_DIR), shadowing the SDK copy). GNU ld lets a script
-# assignment override an object definition, so the ROM addresses of the three
-# functions that da14585_586.lib(patch.o) re-implements (patched ECDH / P-256
-# code) would silently win over the fixed library versions. Keil's symdefs
-# semantics prefer the object; SDK 6.0.24 drops exactly these three lines
-# from its GCC symbol file. Everything else is used verbatim.
-ROM_SYMS_SRC  := $(SDK)/common_project_files/misc/da14585_symbols.lds
-ROM_SYMS      := $(OUT_DIR)/da14585_symbols.lds
-ROM_SYMS_DROP := PK_PointMult_func llm_create_p256_key_func llm_p256_req_handler_func
+# ROM symbol table, INCLUDEd by the linker script
+ROM_SYMS  := $(SDK)/common_project_files/misc/da14585_symbols.lds
 
 # ---------------------------------------------------------------------------
 # Build-time SDK edits: changed copies in $(SDK_EDIT_DIR).
@@ -220,7 +212,7 @@ endif
 LDS := $(OUT_DIR)/$(notdir $(basename $(LDS_SRC)))
 LDFLAGS := $(ARCH_FLAGS) -Wl,--gc-sections --specs=nano.specs --specs=nosys.specs \
   -Wl,--no-wchar-size-warning -Wl,-Map=$(OUT_DIR)/$(NAME).map -Wl,--cref \
-  -L$(OUT_DIR) -L$(SDK)/common_project_files/misc -T $(LDS) $(EXTRA_LDFLAGS)
+  -L$(dir $(ROM_SYMS)) -T $(LDS) $(EXTRA_LDFLAGS)
 
 SDK_ALL_REL := $(CORE_SRCS) $(SDK_SRCS)
 ALL_SRCS := $(addprefix $(SDK_ROOT)/,$(filter-out $(SDK_EDITED),$(SDK_ALL_REL))) \
@@ -243,35 +235,25 @@ TARGETS := $(ELF) $(BIN) $(HEX) $(LST) $(IMG)
 .PHONY: all clean size
 all: $(TARGETS) size
 
+# The options of this build. The file changes only when they do, and everything that is
+# compiled depends on it, and the linker script: a plain `make` after e.g. DIAG_DUMP=1 in the
+# same OUT_DIR rebuilds. Above both rules: make expands prerequisites where it reads them.
+FLAGS_STAMP := $(OUT_DIR)/build-flags
+.PHONY: FORCE
+FORCE:
+$(FLAGS_STAMP): FORCE | $(OUT_DIR)
+	@printf '%s\n' '$(subst ','\'',$(CC) $(CFLAGS) $(DEFS))' > $@.new
+	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
+
 # Linker script: preprocess the SDK .lds.S like Eclipse's makefile.targets
 # ("$(CC) -I config -I common_project_files -E -P -c x.lds.S -o x.lds").
 $(LDS): $(LDS_SRC) $(MAKEFILE_LIST) $(FLAGS_STAMP) | $(OUT_DIR)
 	$(CC) $(addprefix -I,$(LDS_INC_DIRS)) -I$(SDK)/common_project_files $(LDS_EXTRA_INC) $(DEFS) -MMD -MP -MT $@ -MF $@.d -E -P -c $< -o $@
 
-# The options of this build. The file changes only when they do, and everything that is
-# compiled depends on it: a plain `make` after e.g. DIAG_DUMP=1 in the same OUT_DIR rebuilds.
-FLAGS_STAMP := $(OUT_DIR)/build-flags
-.PHONY: FORCE
-FORCE:
-$(FLAGS_STAMP): FORCE | $(OUT_DIR)
-	@printf '%s\n' '$(subst ','\'',$(CC) $(CFLAGS) $(ASFLAGS) $(DEFS))' > $@.new
-	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
-
 $(OBJ_DIR)/%.o: /%.c $(MAKEFILE_LIST) $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	@echo "  CC   $(notdir $<)"
 	@$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
-
-$(OBJ_DIR)/%.o: /%.S $(MAKEFILE_LIST) $(FLAGS_STAMP)
-	@mkdir -p $(dir $@)
-	@echo "  AS   $(notdir $<)"
-	@$(CC) $(ASFLAGS) $(DEPFLAGS) -c $< -o $@
-
-$(ROM_SYMS): $(ROM_SYMS_SRC) $(MAKEFILE_LIST) | $(OUT_DIR)
-	@echo "  GEN  $(notdir $@) (without: $(ROM_SYMS_DROP))"
-	@sed -E '$(foreach s,$(ROM_SYMS_DROP),s|^($(s) = .*)$$|/* [fw: provided by da14585_586.lib] \1 */|;)' $< > $@.tmp
-	@test $$(grep -c 'fw: provided by' $@.tmp) -eq $(words $(ROM_SYMS_DROP)) || { echo "ROM symbol filter mismatch" >&2; exit 1; }
-	@mv $@.tmp $@
 
 $(ELF): $(OBJS) $(LDS) $(ROM_SYMS)
 	@echo "  LD   $(notdir $@)"
@@ -299,9 +281,17 @@ $(VER): $(MAKEFILE_LIST) | $(OUT_DIR)
 	@printf '#define SDK_VERSION "%s"\n#define SDK_VERSION_DATE "%s"\n' \
 	  '$(VERSION)' "$$(date -u '+%Y-%m-%d %H:%M')" > $@
 
-$(IMG): $(BIN) $(VER)
-	$(MKIMAGE) single $(BIN) $(VER) $@
-	@chmod 644 $@   # mkimage creates it 0600: unreadable outside a container that runs as root
+# mkimage leaves a 0x00 among the header bytes that the boot guard counts in: repaired and
+# checked before the file gets its final name.
+IMG_HDR_TOOL := $(FW_ROOT)/tools/fix_image_header.py
+IMG_HDR_TEST := $(FW_ROOT)/tools/test_fix_image_header.py
+$(IMG): $(BIN) $(VER) $(IMG_HDR_TOOL) $(IMG_HDR_TEST)
+	@python3 -I $(IMG_HDR_TEST)
+	@rm -f $@ $@.new
+	$(MKIMAGE) single $(BIN) $(VER) $@.new
+	@python3 -I $(IMG_HDR_TOOL) $@.new
+	@chmod 644 $@.new   # mkimage creates it 0600: unreadable outside a container that runs as root
+	@mv $@.new $@
 
 size: $(ELF)
 	@$(SIZE) -A -x $< | awk '$$2 != "0x0" || NR<3'

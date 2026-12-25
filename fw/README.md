@@ -69,8 +69,8 @@ written for and our replacement lines, never SDK text; a different SDK file stop
 SDK tree is never modified. 01 `custs1_task.c` (peer write offset → ATT error instead of a
 watchdog reset), 02 `app_task.c` (GAPC command error → warning, LPCBARESDK-1159), 03
 `ldscript_common.lds.S` (the uninit retention area is not zeroed, and moves below the stack, out
-of the bootloader's RAM), 04 `suotar_task.c` (exact SUOTA value lengths). The XTAL16M trim fix
-(LPCBARESDK-706) is in `user_app_init()`. Details: `../docs/behaviour.md` "SDK fixes".
+of the bootloader's RAM), 04 `suotar_task.c` (exact SUOTA value lengths). Details:
+`../docs/behaviour.md` "SDK fixes".
 
 Outputs in `fw/out/` (`fw/out-min/lywsd02-rec.*` for MINIMAL):
 

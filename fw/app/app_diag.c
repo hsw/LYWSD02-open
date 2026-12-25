@@ -17,14 +17,12 @@
 
 #define POR_TIMER_RESET_VAL   0x18u
 
-/* Survives watchdog/SW resets: RAM stays powered and the section is NOLOAD. SDK
- * 6.0.12's linker script puts it inside the startup zero table (__ret_data_start__ at
- * RET_DATA_UNINIT), so it is cleared by Reset_Handler, and at RET_MEM_BASE
- * (0x07FD4xxx), inside the RAM the SDK 6.0.12 secondary bootloader runs from
- * (bootloader_585.sct ER_2 0x07FD4000-0x07FD7FFF) on every reset. fw/sdk-edits/03
- * takes it out of the zero table (6.0.24 layout) and moves it below the stack, under
- * 0x07FD4000; tools/check_ram_layout.py fails the build otherwise. Random after
- * power-on, hence the inverted copy. */
+/* Survives watchdog/SW resets: RAM stays powered and the section is NOLOAD and outside the
+ * startup zero table. The SDK's linker script puts it at RET_MEM_BASE (0x07FD4xxx), inside
+ * the RAM the SDK 6.0.12 secondary bootloader runs from (bootloader_585.sct ER_2
+ * 0x07FD4000-0x07FD7FFF) on every reset. fw/sdk-edits/03 moves it directly below
+ * 0x07FD4000, above the stack; tools/check_ram_layout.py fails the build otherwise. Random
+ * after power-on, hence the inverted copy. */
 static uint32_t diag_mark[2]  __attribute__((section("retention_mem_area_uninit")));
 
 static uint32_t diag_jedec     __SECTION_ZERO("retention_mem_area0");
@@ -37,10 +35,9 @@ static uint16_t diag_batt_mv   __SECTION_ZERO("retention_mem_area0");
 #if !defined (LYWSD02_DEV_DEBUG) && DEVELOPMENT_DEBUG
 #error "production build with DEVELOPMENT_DEBUG on"
 #endif
-/* every RAM block retained in extended sleep (config/da1458x_config_advanced.h) */
-#if !defined (CFG_CUSTOM_SCATTER_FILE) || !defined (CFG_RETAIN_RAM_1_BLOCK) || \
-    !defined (CFG_RETAIN_RAM_2_BLOCK) || !defined (CFG_RETAIN_RAM_3_BLOCK)
-#error "all RAM blocks must be retained (CFG_CUSTOM_SCATTER_FILE + CFG_RETAIN_RAM_1/2/3_BLOCK)"
+/* every RAM block retained in extended sleep: what the SDK made of our three options */
+#if !defined (DO_NOT_RETAIN_ALL_RAM_BLOCKS) || DO_NOT_RETAIN_ALL_RAM_BLOCKS
+#error "all RAM blocks must be retained: CFG_RETAIN_RAM_1/2/3_BLOCK (da1458x_config_advanced.h)"
 #endif
 
 static uint8_t  diag_rtc_vl    __SECTION_ZERO("retention_mem_area0");
@@ -175,7 +172,7 @@ void app_diag_report(void)
 
 uint8_t app_diag_read_hwcfg(void)
 {
-    uint16_t got = 0;
+    uint32_t got = 0;
     bool ok;
 
     memset(diag_hw, 0xFF, sizeof(diag_hw));

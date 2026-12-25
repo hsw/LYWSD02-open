@@ -20,7 +20,7 @@
 #endif
 
 /* Crash record. Uninitialised retained RAM: not in the startup zero/copy tables
- * (fw/sdk-edits/03, checked by tools/check_ram_layout.py), placed below the stack and
+ * (fw/sdk-edits/03, checked by tools/check_ram_layout.py), placed above the stack and
  * below 0x07FD4000, outside the RAM the SDK 6.0.12 secondary bootloader uses
  * (bootloader_585.sct: ER_2 0x07FD4000-0x07FD7FFF) and above our image, which the
  * bootloader copies to 0x07FC0000. Random after power-on: magic + check value. */

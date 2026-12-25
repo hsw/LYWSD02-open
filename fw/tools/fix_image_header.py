@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Make the header of a freshly built .img fit the boot guard (run by `make` after mkimage).
+
+    fix_image_header.py IMG
+
+The boot guard counts the attempts and the good starts of an image in the header bytes
+33..63 (app/boot_guard_logic.h): a cleared bit is a used mark, so a new image must have
+0xFF there. mkimage of SDK 6.0.24 writes byte 33, the padding length of an encrypted image,
+as 0x00. That reads as eight failed starts, and the image would be rolled back at its first
+boot. This tool sets byte 33 to 0xFF, then refuses the file if any of the bytes 33..63 is
+not 0xFF. Nothing else would notice: the CRC in the header covers the code only.
+
+Exit status 0 = OK, 1 = refused. Tests: test_fix_image_header.py
+"""
+import sys
+
+HEADER_LEN = 64
+PAD_BYTE = 33           # mkimage: encryption_pad
+MARKS = range(33, 64)   # bytes the boot guard owns
+
+
+def check(img):
+    """What is wrong with the header, as text; empty = OK."""
+    if len(img) <= HEADER_LEN or img[:2] != b"pQ":
+        return ["not an image: no 64-byte header with the signature 'pQ' and code after it"]
+    return [f"header byte {i} is 0x{img[i]:02X}, not 0xFF: the boot guard would read it as used marks"
+            for i in MARKS if img[i] != 0xFF]
+
+
+def fix(img):
+    """The image with byte 33 set to 0xFF. An encrypted image needs the byte: left alone."""
+    if len(img) > PAD_BYTE and img[PAD_BYTE] == 0:
+        return img[:PAD_BYTE] + b"\xff" + img[PAD_BYTE + 1:]
+    return img
+
+
+def main(argv):
+    if len(argv) != 2:
+        sys.exit(__doc__)
+    with open(argv[1], "rb") as f:
+        old = f.read()
+    new = fix(old)
+    bad = check(new)
+    if bad:
+        for b in bad:
+            print("IMAGE HEADER: " + b, file=sys.stderr)
+        return 1
+    if new != old:
+        with open(argv[1], "wb") as f:
+            f.write(new)
+    print("image header check: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
