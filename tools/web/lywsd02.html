@@ -283,6 +283,8 @@ const EXPERIMENTAL = ["LN", "W2", "W3", "A1"];
 const REPORT = { url: "https://github.com/hsw/LYWSD02-open/blob/main/docs/install.md#if-your-display-is-not-wf",
                  text: "What to look for, and how to report it" };
 const PVVX = { url: "https://pvvx.github.io/LYWSD02MMC/", text: "pvvx's firmware for the Telink clock" };
+const PVVX_OTA = { url: "https://pvvx.github.io/ATC_MiThermometer/TelinkMiFlasher.html",
+                   text: "TelinkMiFlasher: settings and updates over Bluetooth" };
 
 // f: { suota, open, pvvx, telink, rtccal: true / false / null (could not be checked), hw, fw: string or null }
 // The rules are those of README.md, "Is this your clock?".
@@ -291,13 +293,13 @@ function classify(f) {
     return { cls: "ok", title: "The open firmware is already running", chip: "Dialog DA14585",
              more: "Its state is in the Open firmware section below." };
   if (f.pvvx)
-    return { cls: "bad", title: "No: this is another chip", chip: "Telink TLSR825x", link: PVVX,
+    return { cls: "bad", title: "No: this is another chip", chip: "Telink TLSR825x", link: PVVX_OTA,
              more: "The clock already runs pvvx's firmware for Telink devices." };
   if (f.telink)
     return { cls: "bad", title: "No: this is another chip", link: PVVX,
              chip: "Telink TLSR825x" + (f.rtccal === null ? "" : f.rtccal ? ", later Chinese version" : ", global version"),
              more: "This is a Telink clock, which has the same looks. There is other firmware for it, " +
-             "which needs a wired programmer." };
+             "but the first flash needs a wired programmer: the stock firmware takes only Xiaomi's own updates." };
   if (f.suota === null || (!f.suota && f.telink === null))
     return { cls: "bad", title: "Could not check", chip: "unknown",
              more: "The clock did not answer. Move closer, disconnect and try again. Don't flash it on a guess." };

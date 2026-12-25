@@ -21,7 +21,12 @@ Two different devices are sold as "LYWSD02" / "LYWSD02MMC". Go by the chip, not 
 | miio model | Chip | This project |
 |---|---|---|
 | `miaomiaoce.sensor_ht.t1` | **Dialog DA14585** | **yes** |
-| `miaomiaoce.sensor_ht.o2`, `miaomiaoce.sensor_ht.t8` | Telink TLSR825x | **no**: see [pvvx's page](https://pvvx.github.io/LYWSD02MMC/) (wired programmer only) |
+| `miaomiaoce.sensor_ht.o2`, `miaomiaoce.sensor_ht.t8` | Telink TLSR825x | **no**: see [pvvx's firmware](https://pvvx.github.io/LYWSD02MMC/) |
+
+The first flash of a Telink clock needs a wired programmer: its stock firmware takes only Xiaomi's
+own updates over Bluetooth, and the web flasher
+[TelinkMiFlasher](https://pvvx.github.io/ATC_MiThermometer/TelinkMiFlasher.html) finds no update
+service in it. With this clock that page is of use only once pvvx's firmware is installed.
 
 A Dialog unit exposes the SUOTA service `0xFEF5` over Bluetooth. Its hardware revision (Device
 Information, `2a27`) names the display type after the `_`, for example `F2_WF`:

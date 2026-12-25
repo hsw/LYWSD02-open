@@ -8,7 +8,8 @@ the clock over Web Bluetooth:
   the page marks them as experimental, because nobody has tried them on a real clock; other types are
   not supported. A Telink clock is recognised by the Mi
   standard login service or the comfort limits (`ebe0ccd7`), and its version by the clock correction
-  (`ebe0cca5`); the page then links to pvvx's project. A clock with neither set of marks is "unknown".
+  (`ebe0cca5`); the page then links to pvvx's project,
+  or to its web flasher if the clock already runs that firmware. A clock with neither set of marks is "unknown".
   It only reads.
 - **Screen**: a vector drawing of the panel, showing what the clock shows. The clock does not send its
   picture; the page builds it from the values it reads, with the firmware's rules and segment lines.
