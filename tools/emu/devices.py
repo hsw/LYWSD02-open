@@ -21,8 +21,8 @@ The SPI flash is given to new_emu() by the test, because it outlives a reset. Th
 devices are new, as after a power loss with a set clock, in every emulated boot.
 
 PanelBusy is the panel's BUSY line with the wake-up controller. It needs the kernel timers of
-test_recovery.Run, which connects it. The rest of the panel (command words, the picture) is
-still decoded in test_eink_diff.py.
+test_recovery.Run, which connects it. The rest of the panel, its words and its picture, is in
+panel.py.
 """
 from __future__ import annotations
 

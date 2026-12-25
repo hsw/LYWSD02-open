@@ -64,8 +64,9 @@ from devices import Wave
 from emu_core import ChipReset, dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
 from fwstatus import APP_DISP_DRIVEN, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE
+from panel import PANELS, decode, panel_state
 from test_boot_guard import gatt_write
-from test_eink_diff import PANELS, Ours, decode, flow, panel_state
+from test_eink_diff import Ours, flow
 from test_meas import MEAS_TIMER_MS, Bench
 from test_recovery import PERIPH_T, RESULTS, SURVIVE_MS, check, finish
 

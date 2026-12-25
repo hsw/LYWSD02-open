@@ -8,7 +8,7 @@ The boot harness is test_recovery.py's (real periph_init + user_app_init, kernel
 and advertising model, real app_main_periph_init after the recovery window). EINK_TEST
 writes go through the real app_gatt_validate_write(); the job then runs from the real
 kernel-timer callbacks. The e-ink wire (CS/SDA/SCL/RST/BS edges and pin modes) is decoded
-with test_eink_diff.decode() and compared with the production driver path
+with panel.decode() and compared with the production driver path
 (eink_init(NULL) + eink_job_start/step, what display_start() does) run in the same
 emulator.
 
@@ -46,7 +46,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 
 from emu_core import dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
-from test_eink_diff import PANELS, PINS, decode, group_lines, panel_state
+from panel import PANELS, PINS, decode, panel_state
+from test_eink_diff import group_lines
 from test_recovery import PERIPH_T, Unit, check, finish, gatt_write, RESULTS
 
 VERBOSE = "-v" in sys.argv

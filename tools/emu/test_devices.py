@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["unicorn==2.1.4", "pyelftools"]
 # ///
-"""The devices of the emulated clock (devices.py), seen through our firmware (FULL).
+"""The devices of the emulated clock (devices.py, panel.py), seen through our firmware (FULL).
 
 The other suites rely on them, so this one tests the models: what a test sets there must
 reach the firmware through its real drivers, and a fault must look to it as it says. The boot
@@ -26,7 +26,14 @@ Checks:
            panel still runs the refresh that a reset interrupted, ends its first job, or gives
            it up (A1, longer than 3 s) and shows the next one. A refused advertising start is
            reported before a later change of the line. How the waits end when the line does
-           something else: test_eink_busy.py, on A1 test_eink_panels.py.
+           something else: test_eink_busy.py, on A1 test_eink_panels.py;
+  picture  what panel.Screen reads is what the driver was told to show: every digit in every
+           place, temperatures, humidity, every sign on and off, through our renderer and the
+           wire. An error in the font or the segment map of the driver would show;
+  wire     a word that is missing, damaged or sent to a pin that is not driven is an error; an
+           update that is cut off leaves the old picture;
+  face     the whole firmware: its picture follows the RTC, the sensor, the battery, the unit
+           and a connection, one update a minute, and the event log stays short.
 
 On a MINIMAL image (no RTC, sensor, battery or display code) the test passes with 0 checks.
 
@@ -36,14 +43,17 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import sys
+from dataclasses import replace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
 from devices import (A1, ADC_ATTN3X, ADC_EN, ADC_SE, ADC_SEL_SHIFT, ADC_VBAT3V, BATTERY_MV,
                      BUSY_PIN, BUSY_PORT, LN, START, Wave)
-from emu_core import dwarf_lookup
+from emu_core import dwarf_lookup, pack_struct
 from fwboard import build_id, elf_payload, fcall, is_minimal, new_emu, our_elf
+from panel import PINS, PanelError, Picture, Screen, read_picture
 from test_eink_busy import jobs, waits
 from test_recovery import PERIPH_T, RESULTS, SURVIVE_MS, Unit, check, finish
 
@@ -61,6 +71,8 @@ WF, W2, W3 = 0, 2, 3                    # panel types, with LN and A1
 # types with fixed waits
 MEASURED = [1_200], [2_450, 1_500]
 FIXED = {LN: (1_700, 3_800), W2: (2_700, 8_600), W3: (2_700, 8_600), A1: (1_700, 3_700)}
+RAW_LEN, FRAME_LEN = 30, 17             # eink.h: raw state and frame, bytes
+CELL_HINT, CELLS_PERCENT = 0x04, (0x06, 0x07, 0x08)     # ... bytes of the raw state
 ADV_REFUSED = 0x0C                      # a status that an advertising start can end with
 
 
@@ -377,6 +389,393 @@ def scenario_order():
     finish(b.u)
 
 
+class Easel:
+    """The driver alone draws what a test wants, on the panel of a boot whose timers stand still
+    from here on: only step() lets the time pass. The renderer, the job and the wire are the
+    real ones."""
+
+    def __init__(self, name: str):
+        self.b = Bench(name)
+        self.r, self.e = self.b.r, self.b.e
+        self.r.run_until(PERIPH_T + 5_000)      # the first update is over
+        self.screen = Screen(self.r)
+        s, _ = dwarf_lookup(self.e.elf.path, ("eink.c",), structs=("eink_state_t",))
+        self.state = s["eink_state_t"]
+        size = self.state["__size__"][0], RAW_LEN, FRAME_LEN, self.b.job["__size__"][0]
+        self.buf = [self.e.alloc(n) for n in size]
+        self.e.write(self.buf[3], bytes(size[3]))
+
+    def render(self, raw: dict[int, int] | None = None, **state) -> bytes:
+        """The frame of a state (eink_state_t); raw: bytes of the raw state to replace."""
+        s, r, f, _ = self.buf
+        self.e.write(s, pack_struct(self.state, state))
+        fcall(self.e, "eink_state_to_raw", s, r)
+        for at, v in (raw or {}).items():
+            self.e.w8(r + at, v)
+        fcall(self.e, "eink_raw_render", r, f)
+        return self.e.read(f, FRAME_LEN)
+
+    def start(self, full: bool = False, **state):
+        """What display_start() does, without the first step."""
+        self.render(**state)
+        fcall(self.e, "eink_init", 0)
+        fcall(self.e, "eink_job_start", self.buf[3], self.buf[2], int(full))
+
+    def step(self, wait: int | None = None) -> int:
+        """The next step of the job, then its wait, or another one; the wait, 0 at the end."""
+        ms = fcall(self.e, "eink_job_step", self.buf[3])
+        if ms == 0:
+            fcall(self.e, "eink_release_pins")
+        self.r.now += ms if wait is None else wait
+        return ms
+
+    def draw(self, *waits: int | None, full: bool = False, **state):
+        """An update; with waits only so many steps."""
+        self.start(full, **state)
+        if waits:
+            for wait in waits:
+                self.step(wait)
+        else:
+            while self.step():
+                pass
+
+    def reads(self) -> Picture | str:
+        try:
+            return self.screen.read()
+        except PanelError as ex:
+            return str(ex)
+
+
+def scenario_picture():
+    print("\n== picture: Screen reads what the driver shows ==")
+    p = Easel("picture")
+    drawn = 0
+
+    def differ(cases: list[tuple[dict, Picture]]) -> str:
+        """Draws them, every fourth one with a full refresh; what is not read back."""
+        nonlocal drawn
+        bad = []
+        for what, want in cases:
+            p.draw(full=drawn % 4 == 3, **what)
+            drawn += 1
+            got = p.reads()
+            if got != want:
+                bad.append(f"{what}: {got}")
+        return "; ".join(bad[:3])
+
+    # ten pictures, each with different digits side by side: no two places can be mixed up
+    digits = []
+    for k in range(10):
+        d = [(k + i) % 10 for i in range(13)]
+        h, m, rh = (10 * d[i] + d[i + 1] for i in (0, 2, 7))
+        t = 100 * d[4] + 10 * d[5] + d[6]
+        # the battery percentage ends at 100, the hint has no 0: these digits go in directly
+        raw = {CELL_HINT: d[12], **dict(zip(CELLS_PERCENT, d[9:12]))}
+        digits.append((dict(show_clock=1, hour=h, minute=m, show_temp=1, temp_dc=t, show_humidity=1,
+                            humidity=rh, show_batt_pct=1, raw=raw),
+                       Picture(f"{h:02}:{m:02}", f"{t / 10:.1f} C", f"{rh} %",
+                               percent="{}{}{} %".format(*d[9:12]), hint=str(d[12]))))
+    bad = differ(digits)
+    check("picture: every digit in every place", not bad, bad)
+
+    temps = [(0, 0, "0.0 C"), (0, -1, "-0.1 C"), (0, -50, "-5.0 C"), (0, -99, "-9.9 C"),
+             (0, -100, "L"), (0, 99, "9.9 C"), (0, 100, "10.0 C"), (0, 599, "59.9 C"),
+             (1, -200, "-4.0 F"), (1, 0, "32.0 F"), (1, 377, "99.8 F"), (1, 378, "100.0 F"),
+             (1, 433, "109.9 F"), (1, 600, "140.0 F")]
+    bad = differ([(dict(show_temp=1, fahrenheit=f, temp_dc=t), Picture(temperature=text))
+                  for f, t, text in temps])
+    check("picture: temperatures: minus sign, both units, 100 deg F and more, L below -9.9",
+          not bad, bad)
+    bad = differ([(dict(show_humidity=1, humidity=h), Picture(humidity=text))
+                  for h, text in ((0, "0 %"), (7, "7 %"), (10, "10 %"), (99, "99 %"), (100, "99 %"))]
+                 + [(dict(show_batt_pct=1, batt_pct=n), Picture(percent=f"{n} %"))
+                    for n in (0, 7, 10, 99, 100)])
+    check("picture: humidity (100 is shown as 99) and battery percentage", not bad, bad)
+
+    # each sign alone, and everything but this one
+    on = dict(show_clock=1, hour=9, minute=5, show_temp=1, temp_dc=201, show_humidity=1,
+              humidity=58, face=1, battery=1, ble_icon=1, show_batt_pct=1, batt_pct=87, hint=3)
+    all_on = Picture("09:05", "20.1 C", "58 %", "(^_^)", "low", "87 %", True, "3")
+    signs = [(("show_clock", "hour", "minute"), "time"), (("show_temp", "temp_dc"), "temperature"),
+             (("show_humidity", "humidity"), "humidity"), (("face",), "face"),
+             (("battery",), "battery"), (("show_batt_pct", "batt_pct"), "percent"),
+             (("ble_icon",), "ble"), (("hint",), "hint")]
+    cases = [(on, all_on), ({}, Picture())]
+    for keys, name in signs:
+        cases += [({k: on[k] for k in keys}, replace(Picture(), **{name: getattr(all_on, name)})),
+                  ({**on, **dict.fromkeys(keys, 0)},
+                   replace(all_on, **{name: getattr(Picture(), name)}))]
+    cases += [({**on, "face": i}, replace(all_on, face=text))
+              for i, text in ((2, "(-_-)"), (3, "(-^-)"), (4, r"(\_/)"))]
+    cases.append(({**on, "battery": 2}, replace(all_on, battery="full")))
+    bad = differ(cases)
+    check("picture: every sign on and off, alone and among all the others", not bad, bad)
+    ups = p.screen.updates
+    check("picture: one entry in updates for each, partial or full",
+          [u[1] for u in ups] == ["full" if i % 4 == 3 else "partial" for i in range(drawn)],
+          f"{len(ups)} of {drawn}")
+
+    # what no clock means
+    lines = {"a dead line": (0,), "a sign of the overlay": (87,), "half of a 1": (39,),
+             "one dot of the colon": (91,), "the filling of the battery alone": (107,),
+             "a percent sign alone": (41,), "a decimal point alone": (15,), "both units": (19, 29),
+             "a part of a digit": (112,), "a part of the face": (24,),
+             "a digit without its unit": (34, 33, 14, 13, 12, 35)}
+    raws = {"L in the clock": {0: 11, 1: 1, 2: 1, 3: 1, 0x0F: 1, 0x10: 1},
+            "a minus in the humidity": {0x09: 13, 0x0A: 5, 0x19: 1},
+            "-- without the rest of --:--": {0: 13, 1: 13, 0x0F: 1, 0x10: 1},
+            "three digits and a minus": {0: 1, 1: 2, 2: 13, 3: 4, 0x0F: 1, 0x10: 1},
+            "a letter H": {4: 12}, "a gap in the percentage": {6: 1, 7: 10, 8: 5, 0x1A: 1},
+            "all lines of the face": {0x1D: 4}}
+    frames = {n: bytes(sum(0x80 >> (k & 7) for k in ks if k >> 3 == i) for i in range(FRAME_LEN))
+              for n, ks in lines.items()} | {n: p.render(raw=v) for n, v in raws.items()}
+    taken = []
+    for name, frame in frames.items():
+        try:
+            taken.append(f"{name}: {read_picture(frame)}")
+        except PanelError:
+            pass
+    check(f"picture: {len(frames)} combinations that no clock means are errors, not spaces",
+          not taken, "; ".join(taken))
+
+    # one line more or less never gives the same picture
+    same = []
+    for what in (on, {**on, "fahrenheit": 1, "temp_dc": 378}):
+        frame = p.render(**what)
+        for k in range(8 * FRAME_LEN):
+            other = bytearray(frame)
+            other[k >> 3] ^= 0x80 >> (k & 7)
+            try:
+                if read_picture(bytes(other)) == read_picture(frame):
+                    same.append(k)
+            except PanelError:
+                pass
+    check("picture: each of the 136 lines counts: with one of them wrong it is another picture or"
+          " an error", not same, f"lines {same}" if same else "")
+
+    # Screen must not share an error with the driver: spoil the driver's tables
+    def missed(addr: int, value: bytes) -> bool:
+        """With this in the table all of the ten pictures are still read as they should be."""
+        old = p.e.read(addr, len(value))
+        p.e.write(addr, value)
+        try:
+            return all(read_picture(p.render(**what)) == want for what, want in digits)
+        except PanelError:
+            return False
+        finally:
+            p.e.write(addr, old)
+    font, cells = p.e.elf.addr("eink_font"), p.e.elf.addr("map_wf")
+    unseen = [f"glyph {g} segment {'abcdefg'[i]}" for g in range(10) for i in range(7)
+              if missed(font + g, bytes([p.e.u8(font + g) ^ 0x80 >> i]))]
+    for at in range(cells, cells + 13 * 7, 7):
+        lines7 = p.e.read(at, 7)
+        for i in range(7):                      # two lines of a digit mixed up
+            swapped = bytearray(lines7)
+            swapped[i - 1], swapped[i] = lines7[i], lines7[i - 1]
+            if missed(at, bytes(swapped)):
+                unseen.append(f"cell {(at - cells) // 7} segment {'abcdefg'[i]}")
+    check("picture: each of 161 errors in the driver's font and cell map shows",
+          missed(font, p.e.read(font, 1)) and not unseen, "; ".join(unseen))
+    finish(p.b.u)
+
+
+def scenario_wire():
+    print("\n== wire: damaged words, updates that are cut off ==")
+    p = Easel("wire")
+    old, new = (dict(show_clock=1, hour=12, minute=m) for m in (34, 56))
+    was, now = Picture("12:34"), Picture("12:56")
+    pin = {name: port_pin for port_pin, name in PINS.items()}
+    cs, rst, sda, scl = pin["CS"], pin["RST"], pin["SDA"], pin["SCL"]
+
+    def words(ev: list) -> list[list[int]]:
+        """The indexes of the events of each word, from CS low to CS high."""
+        low = [i for i, x in enumerate(ev) if x == ("gpio", *cs, 0)]
+        return [[*range(i, ev.index(("gpio", *cs, 1), i) + 1)] for i in low]
+
+    def lose(word: int):
+        def edit(ev):
+            w = words(ev)[word]
+            del ev[w[0]:w[-1] + 1]
+        return edit
+
+    def clock(ev, word: int, bit: int) -> int:
+        """Where the clock edge of this bit is (0: command or data)."""
+        return [i for i in words(ev)[word] if ev[i] == ("gpio", *scl, 1)][bit]
+
+    def lose_clock(ev):
+        i = clock(ev, -5, 4)
+        del ev[next(k for k in range(i, len(ev)) if ev[k] == ("gpio", *scl, 0))], ev[i]
+
+    def more_clocks(ev):
+        i = clock(ev, -5, 4)
+        ev[i:i] = [("gpio", *scl, 1), ("gpio", *scl, 0)]
+
+    def join_words(ev):
+        w = words(ev)
+        del ev[w[-4][0]], ev[w[-5][-1]]
+
+    def flip(word: int, bit: int):
+        def edit(ev):
+            i = clock(ev, word, bit)
+            level = next((x[3] for x in reversed(ev[:i]) if x[:3] == ("gpio", *sda)), 0)
+            ev[i:i + 1] = [("gpio", *sda, 1 - level), ev[i], ("gpio", *sda, level)]
+        return edit
+
+    def cs_not_driven(ev):
+        ev.insert(0, ("mode", *cs, 0))
+
+    def reset_not_driven(ev):
+        ev[:] = [x for x in ev if x[:3] != ("mode", *rst)]
+    # what the panel got before the step: 0 a reset, 1 another one and 04, 2 the settings, the
+    # waveforms, the old image and at the end 18, its 18 data words and 12
+    cases = [("a byte of the image is missing", 2, lose(-5), "command 18 with 17 data"),
+             ("a byte of a waveform is missing", 2, lose(20), "with 14 data"),
+             ("a command is missing", 2, lose(-20), "command 1C with 36 data"),
+             ("the power-on is missing", 1, lose(-1), "without a power-on"),
+             ("the refresh is missing", 2, lose(-1), "power-off without a refresh"),
+             ("a bit is missing", 2, lose_clock, "a word of 8 bits"),
+             ("a bit too much", 2, more_clocks, "a word of 10 bits"),
+             ("two words in one", 2, join_words, "a word of 18 bits"),
+             ("another command", 2, flip(-1, 8), "command 13 with 0"),
+             ("an unknown refresh mode", 2, flip(6, 8), "unknown kind"),
+             ("CS is not driven", 2, cs_not_driven, "only these pins driven: BS=1"),
+             ("RST is not driven", 0, reset_not_driven, "a reset with only"),
+             ("a line that is not connected", 2, flip(-19, 1), r"lines \[0\]"),
+             ("half a digit", 2, flip(-19 + 109 // 8, 1 + 109 % 8), "hour units: no digit")]
+    for name, step, edit, error in cases:
+        p.draw(**old)
+        good = p.reads()
+        says = ""
+        try:
+            p.start(**new)
+            for k in range(4):
+                if k == step:                   # Screen has looked at everything before this
+                    before = len(p.e.events)
+                    sent = p.e.events[p.screen.start:]
+                    edit(sent)
+                    p.e.events[p.screen.start:] = sent
+                    p.r.ev0 += len(p.e.events) - before
+                p.step()
+            p.screen.read()
+        except PanelError as ex:
+            says = str(ex)
+        check(f"wire: {name}: an error", good == was and re.search(error, says), says)
+    p.draw(**new)
+    check("wire: ... and the next good update is read again", p.reads() == now, str(p.reads()))
+
+    # the waveform of a partial takes 1200 ms from step 1 on, those of a full 2450 and 1500
+    partial, (full1, full2) = MEASURED[0][0], MEASURED[1]
+    p.draw(**old)
+    n = len(p.screen.updates)
+    p.draw(None, partial - 1, **new)
+    got = [p.reads()]
+    p.draw(10_000, **old)                       # begins with a reset; nothing after its step 0
+    got.append(p.reads())
+    check("wire: a reset 1 ms before the end of the refresh: the old picture stays, also when the"
+          " next update ends before its image", got == [was, was], "; ".join(map(str, got)))
+    p.draw(None, partial - 1, 10_000, **new)
+    check("wire: ... and so it does after a power-off then",
+          p.reads() == was and len(p.screen.updates) == n, str(p.reads()))
+    p.draw(None, partial, **new)
+    check("wire: an update that is given up while the refresh runs: the panel goes on alone",
+          p.reads() == now and len(p.screen.updates) == n + 1, str(p.reads()))
+    got = []
+    p.draw(None, full1 - 1, full=True, **old)
+    for more in ((), (None, None, full2 - 1)):
+        for wait in more:
+            p.step(wait)
+        got.append(p.reads())
+        p.r.now += 1
+        got.append(p.reads())
+    check("wire: a full refresh: the old picture, the negative, which is an error, the new one",
+          got[0] == now and got[3] == was and all("are black" in str(x) for x in got[1:3])
+          and [u[1] for u in p.screen.updates[n:]] == ["partial", "full"],
+          "; ".join(str(x)[:40] for x in got))
+    finish(p.b.u)
+
+
+def scenario_face():
+    print("\n== face: the picture of the whole firmware ==")
+    b = Bench("face")
+    r, dev, s = b.r, b.dev, Screen(b.r)
+    try:
+        nothing = str(s.read())
+    except PanelError as ex:
+        nothing = str(ex)
+    check("face: nothing to read before the first update", nothing == "no picture yet", nothing)
+    want = Picture("12:00", "20.1 C", "58 %", "(^_^)", hint="3")
+
+    def shows(name: str, until: int, **change):
+        """At this time the picture is the last one with this change."""
+        nonlocal want
+        r.run_until(until)
+        want, got = replace(want, **change), s.read()
+        check(f"face: {name}", got == want, f"{got}" + ("" if got == want else f", not {want}"))
+
+    def minute(name: str, **change):
+        """... after the next minute tick, with the time of the RTC."""
+        shows(name, (r.now // MINUTE + 1) * MINUTE + 5_000, **{
+            "time": f"{START + dt.timedelta(milliseconds=(r.now // MINUTE + 1) * MINUTE):%H:%M}",
+            **change})
+    shows("the first update, with the digit of the boot guard", PERIPH_T + 5_000)
+    shows("... which goes when the guard's window ends", PERIPH_T + SURVIVE_MS + 9_000, hint="")
+    minute("the next minute")
+    b.set_sensor(-5.04, 100.0)
+    minute("frost, humidity 100", temperature="-5.0 C", humidity="99 %", face="(-^-)")
+    b.set_sensor(-12.0, 5.0)
+    minute("below -9.9 deg C, one digit of humidity", temperature="L", humidity="5 %")
+    b.set_sensor(38.0, 47.0)
+    r.call("app_main_set_units", 1)
+    minute("Fahrenheit, 100 and more", temperature="100.4 F", humidity="47 %")
+    r.call("app_main_connected")
+    minute("a client is connected", ble=True)
+    r.call("app_main_disconnected")
+    dev.absent()
+    minute("no RTC, no sensor, no client", time="--:--", temperature="", humidity="", face="",
+           ble=False)
+    dev.repair()
+    b.set_sensor(22.0, 47.0)
+    minute("all back", temperature="71.6 F", humidity="47 %", face="(^_^)")
+    dev.battery_mv = 2_400
+    r.run_until(r.now + 5 * MINUTE)
+    minute("a weak battery", battery="low")
+    eink_cb = b.e.elf.addr("eink_timer_cb") & ~1
+    r.no_timer = lambda cb: cb & ~1 == eink_cb      # the update ends after its first step
+    before = want.time
+    minute("no timer for the update: the old picture stays", time=before)
+    r.no_timer = lambda cb: False
+    minute("... and the next update is right again")
+
+    # an hour without a look at it
+    n, t0 = len(s.updates), START + dt.timedelta(milliseconds=r.now)
+    r.run_until(r.now + 60 * MINUTE)
+    kept = len(b.e.events), len(r.periph_access)
+    got = [(read_picture(f).time, kind) for _, kind, f in s.updates[n:]]
+    times = [t0 + dt.timedelta(minutes=i + 1) for i in range(60)]
+    check("face: an hour: one update a minute, each with its time, full ones at :00 and :30",
+          got == [(f"{t:%H:%M}", "partial" if t.minute % 30 else "full") for t in times],
+          f"{len(got)} updates, full: {[t for t, kind in got if kind == 'full']}")
+    check("face: ... and less than one update's events are kept in the log",
+          max(kept) < 10_000, str(kept))
+    finish(b.u)
+
+    for ptype in (W2, W3, LN, A1):
+        b = Bench(f"face-type{ptype}", ptype=ptype)
+        s = Screen(b.r)
+        try:
+            b.r.run_until(PERIPH_T + 9_000)
+            got = s.read()
+        except PanelError as ex:
+            got = str(ex)
+        if ptype in (W2, W3):
+            check(f"face: panel type {ptype} has the glass of WF",
+                  got == Picture("12:00", "20.1 C", "58 %", "(^_^)", hint="3"), str(got))
+        else:
+            check(f"face: panel type {ptype} has other words and lines: an error",
+                  isinstance(got, str) and got != "no picture yet", str(got))
+        finish(b.u)
+
+
 def main():
     print(f"build under test: {build_id()}")
     if is_minimal():
@@ -391,6 +790,9 @@ def main():
     scenario_busy()
     scenario_busy_reset()
     scenario_order()
+    scenario_picture()
+    scenario_wire()
+    scenario_face()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     return 1 if failed else 0

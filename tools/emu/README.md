@@ -595,7 +595,7 @@ stock image is needed.
 Runs on the `make EINK_TEST=1` image with test_recovery.py's boot harness (real
 `periph_init`, `user_app_init`, kernel-timer model, real `app_main_periph_init` at
 10.01 s). EINK_TEST writes go through the real `app_gatt_validate_write()`; jobs run from
-the real timer callbacks; the wire is decoded with `test_eink_diff.decode()`. Checks: a
+the real timer callbacks; the wire is decoded with `panel.decode()`. Checks: a
 write in the window is refused with `0x83` and drives no pin; during the first clock-face
 job `0x82`, after which the clock face stays suspended (no e-ink pin activity through the
 survived-mark refresh and two minute ticks); full and clear give the word stream of the

@@ -7,8 +7,8 @@ comparison per panel type stock drives: 0 WF, 1 LN, 2 W2, 3 W3, 6 A1 (--types, d
 
 Both run on the same GPIO model; the wire is captured as level changes of the panel pins
 (PINS, for A1 PINS_A1) plus pin-mode changes, busy-wait markers and timer waits, then
-decoded into 9-bit words (D/C + 8 bits, sampled on SCL rising edges while CS is low, one
-word per CS frame). P0_7 (BUSY) reads high = idle on both sides.
+decoded by panel.py into 9-bit words (D/C + 8 bits, sampled on SCL rising edges while CS is
+low, one word per CS frame). P0_7 (BUSY) reads high = idle on both sides.
 
 Stock (stock/chameleon_plus_wf.img, loaded at 0x07FC0000):
   * __scatterload runs until main (Keil RW/ZI init); panel type byte = the type;
@@ -66,35 +66,13 @@ from __future__ import annotations
 import argparse
 import difflib
 import sys
-from dataclasses import dataclass, field
 
 from emu_core import SYSRAM_BASE, Emu, dwarf_lookup, load_stock_functions, pack_struct
 from fwboard import ELF_PATH, STOCK_IMG_PATH, build_id, fcall, new_emu, our_elf, elf_payload
+from panel import PANELS, PINS, WIDTHS, Tok, decode, panel_state, shown_frame
 
 VERBOSE = "-v" in sys.argv
-PINS = {(1, 0): "CS", (1, 1): "BS", (2, 2): "RST", (2, 3): "SDA", (2, 4): "SCL", (0, 7): "AUX"}
-BUS = ("CS", "SDA", "SCL")
-PINS_A1 = {(2, 2): "CS", (1, 0): "SDA", (1, 1): "SCL", (2, 4): "RST", (0, 7): "AUX", (2, 3): "NC"}
 CPU_HZ = 16_000_000
-
-
-@dataclass(frozen=True)
-class Panel:
-    name: str
-    render: str                  # stock's renderer: maps a 30-byte state, sends the frame
-    pins: dict = field(default_factory=lambda: PINS)
-    exact: bool = False          # number of resets as stock's too, no old plane inserted
-    word_pins: str = "CS BS=1 RST=1 SDA SCL"      # Tok.pins of every word
-
-
-PANELS = {
-    0: Panel("WF", "disp_render_segments"),
-    1: Panel("LN", "disp1_send_frame", exact=True),
-    2: Panel("W2", "disp_render_segments"),
-    3: Panel("W3", "disp_render_segments"),
-    6: Panel("A1", "disp_t6_build_segment_buf", pins=PINS_A1, exact=True,
-             word_pins="CS SDA SCL RST=1 NC=0"),
-}
 
 # stock RAM (docs/eink-controller.md, confirmed by these runs)
 ST_PANEL_TYPE = 0x07FD1A4C
@@ -108,154 +86,8 @@ BATTERY_BYTE, FACE_BYTE = 0x14, 0x1D
 
 
 # ------------------------------------------------------------------------------------
-# decoding
+# comparing
 # ------------------------------------------------------------------------------------
-
-@dataclass
-class Tok:
-    kind: str        # cmd / data / reset / bs / wait / delay / pins / badword
-    val: object
-    t_us: float
-    gap: float = 0.0  # cmd, data, reset, wait: busy-wait us since the one before it
-    pins: str = ""    # cmd, data, reset, wait: the panel pins that were outputs all the time it
-                      # took, and the level of those that hold one: "CS BS=1 RST=1 SDA SCL";
-                      # "BS=1(moved)" if a pin did not hold its level all that time
-
-    def proto(self) -> str:
-        if self.kind in ("cmd", "data"):
-            return f"{self.kind[0].upper()} {self.val:02X}"
-        if self.kind == "wait":
-            return f"WAIT {self.val} ms"
-        if self.kind == "delay":
-            return "DELAY"
-        if self.kind == "reset":
-            return "RESET"
-        return f"{self.kind.upper()} {self.val}"
-
-
-WIDTHS = {"scl_high": "SCL high in a word", "scl_low": "SCL low in a word",
-          "select": "CS low to the first SCL edge", "release": "last SCL edge to CS high",
-          "word": "CS low of a word"}        # decode()[1]
-
-
-def decode(events, pins=PINS) -> tuple[list[Tok], dict]:
-    """events: a panel_state() first, then what the GPIO model and the stubs recorded. A pin
-    set to input is not on the wire whatever its latch says: the tokens name the driven pins."""
-    lv = {n: 0 for n in pins.values()}
-    out: set[str] = set()
-    if events and events[0][0] == "levels":          # panel_state() at capture start
-        lv.update(events[0][1])
-        out |= events[0][2]
-    t = 0.0
-    toks: list[Tok] = []
-    bits: list[int] | None = None
-    rst_low_t = 0.0 if lv["RST"] == 0 else None        # low since the capture started
-    rst_gap = word_gap = 0.0
-    # busy-wait us: SCL phases that begin and end inside a word, the ones CS cuts at its start
-    # and end, CS low of each word; and the SCL level at both CS edges
-    widths = {**{k: [] for k in WIDTHS}, "scl_ends": []}
-    word_scl = 0
-    last_scl: float | None = None               # last edge in this word
-    pending_modes: list[str] = []
-    gap = 0.0                                   # busy-wait time since the last word, reset or wait
-    word_out: set[str] = set()                  # driven since CS went low, since RST went low
-    rst_out: set[str] = set(out)
-    word_moved: set[str] = set()                # level changed since CS went low, since RST did
-    rst_moved: set[str] = set()
-    word_t = 0.0
-
-    def driven(names: set[str], moving: tuple[str, ...], moved: set[str] = frozenset()) -> str:
-        return " ".join(n if n in moving else f"{n}={lv[n]}{'(moved)' if n in moved else ''}"
-                        for n in pins.values() if n in names)
-
-    def flush_gap() -> float:
-        nonlocal gap
-        g, gap = gap, 0.0
-        if g >= 500:
-            toks.append(Tok("delay", g, t))
-        return g
-
-    def flush_modes():
-        if pending_modes:
-            toks.append(Tok("pins", ",".join(pending_modes), t))
-            pending_modes.clear()
-
-    for ev in events:
-        k = ev[0]
-        if k == "delay_us":
-            t += ev[1]
-            if bits is None:
-                gap += ev[1]
-            continue
-        if k == "wait_ms":
-            flush_modes()
-            toks.append(Tok("wait", ev[1], t, flush_gap(), driven(out, ("SDA",))))
-            t += ev[1] * 1000
-            continue
-        if k == "mode":
-            _, port, pin, m = ev
-            if (port, pin) in pins:
-                name, is_out = pins[(port, pin)], (m & 0x300) == 0x300
-                pending_modes.append(f"{name}={'out' if is_out else 'in'}")
-                if not is_out:
-                    for names in (out, word_out, rst_out):
-                        names.discard(name)
-                elif name not in out:
-                    out.add(name)
-                    if name == "RST" and lv["RST"] == 0:      # the pulse starts here
-                        rst_low_t, rst_out, rst_moved = t, set(out), set()
-            continue
-        if k != "gpio":
-            continue
-        _, port, pin, level = ev
-        name = pins.get((port, pin))
-        if name is None:
-            continue
-        flush_modes()
-        lv[name] = level
-        word_moved.add(name)
-        rst_moved.add(name)
-        if name == "CS":
-            if level == 0:
-                word_gap = flush_gap()
-                bits, word_out, word_moved, word_t = [], set(out), set(), t
-                last_scl, word_scl = None, lv["SCL"]
-            elif bits is not None:
-                if len(bits) == 9:
-                    v = 0
-                    for b in bits[1:]:
-                        v = (v << 1) | b
-                    toks.append(Tok("data" if bits[0] else "cmd", v, t, word_gap,
-                                    driven(word_out, BUS, word_moved)))
-                    widths["word"].append(t - word_t)
-                    widths["release"].append(t - last_scl)
-                    widths["scl_ends"].append((word_scl, lv["SCL"]))
-                elif bits:
-                    toks.append(Tok("badword", "".join(map(str, bits)), t))
-                bits = None
-                gap = 0.0
-        elif name == "SCL":
-            if bits is None:
-                continue
-            if level == 1:
-                bits.append(lv["SDA"])
-            if last_scl is None:
-                widths["select"].append(t - word_t)
-            else:
-                widths["scl_low" if level else "scl_high"].append(t - last_scl)
-            last_scl = t
-        elif name == "RST":
-            if level == 0:
-                rst_low_t, rst_gap, rst_out, rst_moved = t, flush_gap(), set(out), set()
-            elif rst_low_t is not None:
-                toks.append(Tok("reset", round(t - rst_low_t, 1), t, rst_gap,
-                                driven(rst_out, ("RST", "SDA"), rst_moved)))
-                rst_low_t, gap = None, 0.0
-        elif name == "BS":
-            toks.append(Tok("bs", level, t))
-    flush_modes()
-    return toks, widths
-
 
 def group_lines(toks: list[Tok], with_timing=False) -> list[str]:
     """One line per command with its data bytes; markers on their own lines."""
@@ -292,12 +124,6 @@ def group_lines(toks: list[Tok], with_timing=False) -> list[str]:
     return out
 
 
-def panel_state(e: Emu, pins=PINS) -> tuple[str, dict[str, int], set[str]]:
-    """What decode() starts from: the latch levels, and which panel pins are outputs."""
-    return ("levels", {n: e.gpio.level(p, i) for (p, i), n in pins.items()},
-            {n for (p, i), n in pins.items() if e.gpio.is_output(p, i)})
-
-
 def start_capture(e: Emu, pins=PINS):
     e.events.clear()
     e.events.append(panel_state(e, pins))
@@ -305,19 +131,6 @@ def start_capture(e: Emu, pins=PINS):
 
 def panel_idle(e: Emu):
     e.gpio.inputs[0] |= 0x80            # P0_7: BUSY released
-
-
-def shown_frame(ptype: int, words: list[tuple[str, int]]) -> bytes:
-    """The frame the last image write in `words` (kind, value) sends, in the driver's form:
-    17 bytes, line k = 0x80 >> (k & 7) of byte k >> 3, 1 = black."""
-    image = 0xA8 if ptype == 6 else 0x18
-    at = max(i for i, w in enumerate(words) if w == ("cmd", image)) + 1
-    n = 15 if ptype == 6 else 17
-    data = [v for k, v in words[at:at + n] if k == "data"]
-    assert len(data) == n, "image write is too short"
-    if ptype == 6:                      # least significant bit first, 120 lines
-        return bytes(int(f"{v:08b}"[::-1], 2) for v in data) + bytes(2)
-    return bytes(v ^ 0xFF for v in data) if ptype == 1 else bytes(data)
 
 
 # ------------------------------------------------------------------------------------
