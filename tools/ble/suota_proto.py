@@ -75,7 +75,7 @@ STATUS_NAMES = {
     0x09: "APP_ERROR",
     0x10: "IMG_STARTED",
     0x11: "INVAL_IMG_BANK",
-    0x12: "INVAL_IMG_HDR (bad signature or first block < 64 bytes)",
+    0x12: "INVAL_IMG_HDR (bad signature, encrypted image or first block < 64 bytes)",
     0x13: "INVAL_IMG_SIZE (image does not fit the bank)",
     0x14: "INVAL_PRODUCT_HDR (no product header in flash)",
     0x15: "SAME_IMG_ERR (target bank already holds this version+timestamp)",

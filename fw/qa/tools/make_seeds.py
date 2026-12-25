@@ -126,9 +126,9 @@ def eink():
 
 
 # ---- suota_rx_guard, suota_rx_fw: sel, [flags per bank (+imageid)], own, code_size u32, seed, block u16, ops
-def suota_prefix(own=1, code=5000, block_v=240 - 64, layout=0):
+def suota_prefix(own=1, code=5000, block_v=240 - 64, layout=0, seed=7):
     return (bytes([layout]) + bytes([3, 1]) + bytes([3, 0]) + bytes([own]) + u32(code - 1) +
-            bytes([7]) + u16(block_v))
+            bytes([seed]) + u16(block_v))
 
 
 START1 = bytes([1, 1])            # MEM_DEV = 0x13000001
@@ -151,6 +151,7 @@ def suota():
                           REST + END + REBOOT,
         # the pins change between the last block and IMG_END
         "pins_at_end": suota_prefix() + START1 + GPIO + REST + bytes([132]) + u32(0x05060301) + END,
+        "encrypted": suota_prefix(seed=0xE1) + START1 + GPIO + REST + END,     # flag 0xE1 in the header
     }
     for name, data in seeds.items():
         write("suota_rx_guard", name, data)

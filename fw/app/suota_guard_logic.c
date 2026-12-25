@@ -79,5 +79,7 @@ sg_verdict_t sg_first_block(const uint8_t *blk, uint32_t block_len, uint32_t win
     if (size == 0u || size > SG_MAX_CODE_SIZE || win_lo >= win_hi ||
         win_hi - win_lo < SG_HDR_LEN || size > win_hi - win_lo - SG_HDR_LEN)
         return verdict(SG_REFUSE, SG_ST_INVAL_IMG_SIZE);
+    if (blk[32] != 0u)
+        return verdict(SG_REFUSE, SG_ST_INVAL_IMG_HDR);
     return verdict(SG_PASS, 0);
 }

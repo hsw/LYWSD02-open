@@ -1430,12 +1430,14 @@ static void test_suota_guard(void)
     CHECK(v.action == SG_REFUSE && v.status == SG_ST_INVAL_IMG_BANK);
     v = sg_mem_dev(0xFE000000u, true, 70620, 70620, SG_PRE_NOT_READY); /* only for 0x13 */
     CHECK(v.action == SG_PASS);
-    /* first block: the image header's code_size must be loadable and fit the window */
+    /* first block: the image header's code_size must be loadable and fit the window, and the
+     * image must not be encrypted */
     {
         uint8_t blk[240];
         CHECK_EQ(SG_MAX_CODE_SIZE, BG_MAX_CODE_SIZE);
         memset(blk, 0xFF, sizeof(blk));
         blk[0] = 0x70; blk[1] = 0x51;
+        blk[32] = 0;
         put32(&blk[4], 70556);
         v = sg_first_block(blk, 240, 0x1F000, 0x36000);
         CHECK(v.action == SG_PASS);
@@ -1443,6 +1445,12 @@ static void test_suota_guard(void)
         CHECK(v.action == SG_PASS);
         v = sg_first_block(blk, 63, 0x1F000, 0x36000);          /* the SDK refuses it */
         CHECK(v.action == SG_PASS);
+        for (int enc = 1; enc < 256; enc++) {
+            blk[32] = (uint8_t)enc;
+            v = sg_first_block(blk, 64, 0x1F000, 0x36000);
+            CHECK(v.action == SG_REFUSE && v.status == SG_ST_INVAL_IMG_HDR);
+        }
+        blk[32] = 0;
         put32(&blk[4], 0);
         v = sg_first_block(blk, 240, 0x1F000, 0x36000);
         CHECK(v.action == SG_REFUSE && v.status == SG_ST_INVAL_IMG_SIZE);

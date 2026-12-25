@@ -23,6 +23,8 @@
  *   L1-LOCKED   flash written after a completed image, one whose valid flag is in the flash
  *               (SUOTAR_SECURE_LOCK_FEATURE; the receiver's own lock variable is not asked)
  *   P1-PINS     pins other than the board's flash pins configured
+ *   E1-ENCRYPTED flash written for an image with the encryption flag (real glue only: the model
+ *               leaves out the check of the image header)
  * and, with the real glue, the receiver never runs the scheduler to wait for an erase: the
  * driver's erase that does not wait leaves the flash busy, so the wrapper in flash_fw.c must not
  * use it (the model has no such erase). Every input starts unlocked, like a boot.
@@ -68,7 +70,9 @@ static const uint32_t prot[][2] = {
 /* ---- SDK stubs -------------------------------------------------------------------- */
 void GPIO_ConfigurePin(GPIO_PORT port, GPIO_PIN pin, GPIO_PUPD mode, GPIO_FUNCTION f, const bool high)
 {
-    (void)port; (void)pin; (void)mode; (void)f; (void)high;
+    static const GPIO_PIN board[] = { [PID_SPI_EN] = 3, [PID_SPI_CLK] = 0, [PID_SPI_DO] = 6,
+                                      [PID_SPI_DI] = 5 };     /* port 0 */
+    (void)high;
     QA_CHECK(suota_state.gpio_map == SUOTAR_FLASH_GPIO_MAP, "P1-PINS pins of GPIO map 0x%08x set up",
              (unsigned)suota_state.gpio_map);
     QA_CHECK(f >= PID_SPI_EN && f <= PID_SPI_DI && port == 0 && pin == board[f] &&
@@ -296,6 +300,11 @@ static void check_target(uint32_t lo, uint32_t hi, const char *what)
 
     QA_CHECK(!completed, "L1-LOCKED %s [0x%05x,0x%05x) after a completed image", what,
              (unsigned)lo, (unsigned)hi);
+#ifdef QA_REAL_GLUE
+    QA_CHECK(suota_state.suota_img_idx != 0 || suota_all_pd[32] == 0,
+             "E1-ENCRYPTED %s [0x%05x,0x%05x), encryption flag 0x%02x", what, (unsigned)lo,
+             (unsigned)hi, suota_all_pd[32]);
+#endif
     QA_CHECK(b >= 0 && len >= 64u, "S1-NOBANK %s [0x%05x,0x%05x) with mem_base_add 0x%x "
              "(banks 0x%x/0x%x)", what, (unsigned)lo, (unsigned)hi, (unsigned)base,
              (unsigned)ph_off[0], (unsigned)ph_off[1]);
@@ -458,7 +467,7 @@ static void make_payload(uint32_t code_size, uint8_t seed)
     memcpy(&payload[4], &code_size, 4);
     memset(&payload[12], 0, 16);
     payload[12] = seed;           /* version */
-    payload[32] = 0;
+    payload[32] = seed >= 0xE0u ? seed : 0;                  /* encryption flag, rarely set */
     memset(&payload[33], (seed & 1u) ? 0x00 : 0xFF, 31);     /* reserved: a peer's choice */
     for (i = 0; i < code_size; i++)
         payload[64 + i] = (uint8_t)(i * 7u + seed);

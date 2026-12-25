@@ -91,7 +91,7 @@ void __wrap_app_suotar_img_hdlr(void)
 
     if (v.action == SG_PASS && !xor_only && suota_state.mem_dev == SUOTAR_IMG_SPI_FLASH &&
         suota_state.suota_img_idx == 0u && suota_state.suota_block_idx != 0u) {
-        /* the image header: its size must be loadable and fit the window */
+        /* the image header: a plain image, its size loadable and within the window */
         uint32_t lo = 0, hi = 0;
         flash_fw_suota_window(&lo, &hi);
         v = sg_first_block(suota_all_pd, suota_state.suota_block_idx, lo, hi);

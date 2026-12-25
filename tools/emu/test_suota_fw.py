@@ -549,6 +549,19 @@ def scenario_header_marks():
               f"bank {b.bank}, rollback {b.rollback_reset}, attempts, survived {dev.counters()}")
 
 
+def scenario_encrypted():
+    print("\n== an encrypted image: we could not check its CRC, and its padding length would be lost ==")
+    for flag in (0x01, 0xFF):
+        rx = Rx(f"encrypted-{flag:02x}")
+        img = bytearray(make_image(3000, seed="encrypted"))
+        img[32] = flag
+        sts = rx.upload(bytes(img), block=240)
+        check(f"header byte 32 = {flag:#04x}: refused at the header block (INVAL_IMG_HDR), nothing"
+              " erased, session closed", sts == [0x10, 0x12] and not rx.ops()
+              and fcall(rx.e, "flash_fw_suota_active") == 0, st_names(sts))
+        rx.finish()
+
+
 def scenario_versions():
     print("\n== versions are not compared ==")
     for name, version in (("lower", b"0.0.0.1"), ("not x.y.z.k", b"0097"),
@@ -1609,6 +1622,7 @@ def main():
     scenario_positive()
     scenario_bank_choice()
     scenario_header_marks()
+    scenario_encrypted()
     scenario_versions()
     scenario_same_image()
     scenario_slow_erase()

@@ -337,8 +337,8 @@ unknown, 2 rolled back, 3 other bank neither fallback nor free, 4 a bank header
 unreadable, 5 other bank free but our own CRC fails, 6 no SUOTA window, 7 not ready
 (`0x20`). The first data
 block (the image header) is also checked: code size 0, above 0x16000 (the bootloader
-could not load it) or longer than the window → status `0x13` INVAL_IMG_SIZE before
-anything is erased.
+could not load it) or longer than the window → status `0x13` INVAL_IMG_SIZE, an encrypted image
+(byte 32 not 0) → status `0x12` INVAL_IMG_HDR, both before anything is erased.
 
 An upload into our own bank destroys the running image's flash copy; the bootloader then
 needs the other bank, so it must be proven bootable first. `tools/ble/suota_upload.py`
@@ -1027,6 +1027,7 @@ What is covered where:
 | disconnect while a sector is erased (the receiver would run the kernel's scheduler meanwhile, close the session in the middle of a block and leave the flash out of deep power-down) | — | the erase without waiting waits all the same |
 | erase running past the end of the image | — | refused when the sector is outside the window; inside it only the target bank |
 | image the bootloader cannot load (code > 0x16000) or longer than the window | refused at the header block (status 0x13) before any erase | the window ends at offset + 0x17000 |
+| encrypted image (its padding length, header byte 33, would be lost, and we cannot check its CRC) | refused at the header block (status 0x12) before any erase | — |
 | last block holding only the XOR byte | completed without any flash access (CRC update, `CMP_OK`) | zero-length program = no-op |
 | `IMG_END` without a complete transfer | refused (status 0x09), receiver reset | — |
 | invalid memory type / patch modes | refused (status 0x08) | — |

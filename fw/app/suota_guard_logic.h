@@ -23,6 +23,7 @@
 #define SG_ST_INVAL_MEM_TYPE   0x08u
 #define SG_ST_APP_ERROR        0x09u
 #define SG_ST_INVAL_IMG_BANK   0x11u
+#define SG_ST_INVAL_IMG_HDR    0x12u
 #define SG_ST_INVAL_IMG_SIZE   0x13u
 /* ours, outside the SDK range: the CRC check of the banks has not finished in this boot
  * (SG_PRE_NOT_READY); nothing was touched, retry in a few seconds */
@@ -88,8 +89,10 @@ sg_verdict_t sg_img_end(uint32_t gpio_map, uint32_t mem_base_add, uint32_t win_l
  * refused with SG_ST_INVAL_IMG_SIZE if its code_size (bytes 4..7) is 0, above
  * SG_MAX_CODE_SIZE (the bootloader would overwrite itself while loading the image and
  * hang with the watchdog frozen: no fallback) or does not fit the SUOTA window
- * (win_lo + 64 + code_size > win_hi). A block shorter than 64 bytes passes: the SDK
- * refuses it itself (INVAL_IMG_HDR). */
+ * (win_lo + 64 + code_size > win_hi), with SG_ST_INVAL_IMG_HDR if the image is encrypted
+ * (byte 32 not 0): the receiver would store 0xFF for its padding length in byte 33
+ * (sdk-edits/05), and the boot guard could not check its CRC. A block shorter than 64 bytes
+ * passes: the SDK refuses it itself (INVAL_IMG_HDR). */
 sg_verdict_t sg_first_block(const uint8_t *blk, uint32_t block_len, uint32_t win_lo,
                             uint32_t win_hi);
 

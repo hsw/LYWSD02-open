@@ -390,6 +390,7 @@ handlers (`Gatt`), with the kernel's message functions stubbed.
 | a valid image in the other bank, the peer asks for bank 0, 1 or 2 | — | the image lands in our own bank and boots; no status register write, nothing refused |
 | header with byte 33 = `0x00` / with all attempts used | — | the reserved bytes are stored as `0xFF`; the next boot runs the image, no rollback |
 | an image that is in the target bank already | — | refused at the header block (`0x15`), no erase, no program; accepted with another time stamp |
+| header with the encryption flag set (`0x01`, `0xFF`) | — | refused at the header block (`0x12`), no erase, no program |
 | versions `0.0.0.1`, `0097`, 16 characters without an end | — | accepted, boot |
 | flash busy for 500 status reads after an erase | — | every erase is waited for, the kernel's scheduler never runs; after a disconnect the flash is in deep power-down |
 | a bank number that does not exist, then `IMG_END` | refused, nothing reaches the flash | `MEM_DEV` refused (`0x11`), state reset; `IMG_END` refused (`0x09`), no flash op |
