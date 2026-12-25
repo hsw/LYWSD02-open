@@ -9,7 +9,8 @@ Each emulated boot runs periph_init() (app_diag_early: reset cause + crash count
 boot_guard_boot) and then user_app_init() itself, with a Python model of the kernel
 timers (app_easy_timer / _cancel / _modify, 10 ms ticks, fake clock in ms; a timer of more
 than 7 min is refused, see LPCBARESDK-787 in docs/behaviour.md) and of the SDK advertising
-calls (get_active / start / stop / update data). BLE is "up" once user_app_adv_start() ran
+calls (get_active / start / stop / update data). The chips are the ones of devices.py, on this
+clock. Kernel messages get a buffer and are dropped. BLE is "up" once user_app_adv_start() ran
 and db_ok is set, as after user_app_on_db_init_complete().
 Connections call recovery_on_connect()/recovery_on_disconnect() (what
 user_app_connection / user_app_disconnect call); CONTROL commands go through the real
@@ -47,9 +48,9 @@ from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP
 
 from emu_core import RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu, dwarf_lookup
 from fwboard import build_id, elf_payload, fcall, is_minimal, new_emu, our_elf
-from i2cmodel import DwI2c
+from devices import PanelBusy, Wave
 from fwstatus import decode_diag
-from test_boot_guard import BANK_B, Device, build_flash, gatt_reset, gatt_write
+from test_boot_guard import BANK_B, HWCFG, Device, build_flash, gatt_reset, gatt_write
 
 VERBOSE = "-v" in sys.argv
 
@@ -84,11 +85,14 @@ def check(name: str, cond: bool, detail: str = ""):
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f" -- {detail}" if detail else ""))
 
 
+MSG_BYTES = 128                       # the longest kernel message of the application
+
+
 class Run:
     """One emulated boot with the kernel-timer / advertising model."""
 
     def __init__(self, dev: Device, reset_kind: str, uninit: bytes | None,
-                 i2c_answers: bool = True):
+                 fault: str = "", wave: Wave | None = Wave()):
         self.dev = dev
         f = dev.flash
         if reset_kind == "power":
@@ -108,6 +112,9 @@ class Run:
         if reset_kind != "power" and uninit is not None:
             e.write(lo, uninit)
         self.now = 0                               # ms since reset
+        e.devices.clock = lambda: self.now
+        if fault:
+            getattr(e.devices, fault)()
         self.timers: dict[int, tuple[int, int, int]] = {}   # handle -> (due, seq, cb)
         self.next_h = 1
         self.cbs: dict[int, int] = {}              # handle -> cb, as in the SDK's timer slots
@@ -155,8 +162,15 @@ class Run:
         e.stub(elf.addr("app_easy_timer"), "app_easy_timer", timer)
         e.stub(elf.addr("app_easy_timer_cancel"), "app_easy_timer_cancel", cancel)
         e.stub(elf.addr("app_easy_timer_modify"), "app_easy_timer_modify", modify)
-        if i2c_answers:
-            e.attach_i2c(DwI2c(status_stop=False))
+        # no kernel here: a message gets a buffer and goes nowhere (test_rtc.py delivers them)
+        self.msg_buf = e.alloc(MSG_BYTES)
+
+        def msg_alloc(em):                         # (id, destination, source, parameter length)
+            assert em.arg(3) <= MSG_BYTES
+            e.write(self.msg_buf, bytes(MSG_BYTES))
+            return self.msg_buf
+        e.rom_impl("ke_msg_alloc", msg_alloc)
+        e.rom_impl("ke_msg_send", lambda em: None)
         if elf.has("default_app_on_init"):
             e.stub(elf.addr("default_app_on_init"), "default_app_on_init", lambda em: None)
 
@@ -199,6 +213,11 @@ class Run:
                 if address == a and self.periph_at is None:
                     self.periph_at = self.now
             e.uc.hook_add(UC_HOOK_CODE, mark, begin=a, end=a)
+
+        self.panel = None
+        if wave is not None and elf.has("hal_da14585_wake_arm"):
+            a1 = f.data[HWCFG + 1] >> 4 == 6      # panel type A1: BUSY high = ready
+            self.panel = PanelBusy(self, wave, idle_high=a1)
 
         with e.reset_expected():          # a rollback
             fcall(e, "periph_init")       # app_diag_early + boot_guard_boot
@@ -247,6 +266,12 @@ class Run:
         e = self.e
         while not self.crashed and not e.resets:
             due = [(d, s, h) for h, (d, s, _) in self.timers.items() if d <= t_ms]
+            busy = self.panel and self.panel.next_event()
+            if busy is not None and busy <= (min(due)[0] if due else t_ms):
+                self.panel.fire()
+                self._scan()
+                self._settle_adv()
+                continue
             if self.refused and (not due or min(due)[0] > self.now):
                 self.refused = False    # after everything else that is due at the same time
                 self.call("user_app_adv_undirect_complete", self.refuse)
@@ -258,6 +283,8 @@ class Run:
             self.cbs.pop(h, None)
             self.now = d
             e.call(cb)
+            if self.panel:
+                self.panel.deliver()
             self._scan()
             self._settle_adv()
         if not e.resets:
@@ -315,20 +342,21 @@ def rc_ad(adv: bytes) -> tuple[int, int] | None:
 
 
 class Unit:
-    """Device with retained-RAM carry-over between boots. No sensor and no RTC chip answers on
-    the I2C bus. i2c_answers=False: the I2C controller does not either, so every transfer ends
-    with the timeout of our HAL (slow to emulate)."""
+    """Device with retained-RAM carry-over between boots, all chips and the panel working.
+    fault: "absent" no RTC chip and no sensor answers, "dead_bus" the I2C controller does not
+    either: the methods of devices.Devices, called at each reset. wave: the BUSY line of the
+    panel; None: the test drives it."""
 
-    def __init__(self, name: str, i2c_answers: bool = True, **flash):
+    def __init__(self, name: str, fault: str = "", wave: Wave | None = Wave(), **flash):
         """flash: build_flash() options, e.g. hwcfg= the 9-byte hardware record."""
-        self.i2c_answers = i2c_answers
+        self.fault, self.wave = fault, wave
         self.dev = Device(name, build_flash(**flash))
         self.dev.boots = []
         self.uninit: bytes | None = None
         self.runs: list[Run] = []
 
     def boot(self, kind: str = "power") -> Run:
-        r = Run(self.dev, kind, self.uninit, self.i2c_answers)
+        r = Run(self.dev, kind, self.uninit, self.fault, self.wave)
         self.runs.append(r)
         return r
 
@@ -422,7 +450,7 @@ def scenario_startup():
 
 def scenario_window():
     print("\n== window: no peripheral access in the first 10 s; fast advert with the flag ==")
-    u = Unit("window", i2c_answers=False)
+    u = Unit("window", fault="dead_bus")
     r = u.boot()
     adv, intv = r.advert()
     st0 = r.adv_starts[0]

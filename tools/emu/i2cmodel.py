@@ -4,9 +4,9 @@
 # ///
 """I2C master (DA14585 DesignWare block at 0x50001300) and two slaves, for the bench.
 
-Opt-in: Emu.attach_i2c(DwI2c(...)). Without it the I2C registers stay a plain register
-file: the controller never answers and our HAL runs into its timeouts (slow to emulate).
-Without slaves, DwI2c(status_stop=False), every address is refused at once.
+devices.py connects them to every emulated clock. Without a model, Emu.attach_i2c(None), the
+I2C registers are a plain register file: the controller never answers and our HAL runs into
+its timeouts (slow to emulate). Without slaves every address is refused at once.
 
 Master model:
   * every command completes at once: STATUS reads ACTIVITY = MST_ACTIVITY = 0,

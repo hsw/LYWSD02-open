@@ -10,7 +10,7 @@ What is emulated
     set, reset and mode registers, with edge listeners), the SPI controller (via
     flashmodel.Da14585Spi), SYS_CTRL_REG (a software reset ends the run, see ChipReset),
     SYS_STAT_REG (every power domain reports "up"), GP_ADC_CTRL_REG (a conversion is over at
-    once, its result is the register file's: 0); every other register is a plain register file
+    once, its result comes from attach_adc(), else 0); every other register is a plain register file
     that accepts writes and reads back the last value written, plus the bits a test
     declares as always set (Emu.status_bits, e.g. a clock-ready flag);
   * the mask ROM, in one of two modes (rommodel.rom_config(), env LYWSD02_ROM):
@@ -24,9 +24,9 @@ What is emulated
       hooks are dispatched the same way. The BLE core (0x40000000) and the patch unit
       (0x40080000) get register models. 0x07F20000-0x07FBFFFF stays trapped as in off
       mode (OTP window, RET_MAGIC).
-  * opt-in: the I2C master and two slaves (attach_i2c, i2cmodel.py) and SysRAM shown at
-    address 0 as after boot (map_remap0); without them the I2C registers are plain and
-    address 0 is unmapped;
+  * the I2C master and two slaves (attach_i2c, i2cmodel.py) and the ADC input (attach_adc):
+    fwboard.new_emu() connects them (devices.py). On a bare Emu the I2C registers are plain;
+  * opt-in: SysRAM shown at address 0 as after boot (map_remap0), else address 0 is unmapped;
   * a guard in both modes: an MMIO register (outside the SPI flash controller) read
     POLL_LIMIT times with the same value and no MMIO write in between raises PollingLoop; a call that runs
     out of its instruction budget raises EmuError. Both name the PC and its symbol;
@@ -79,6 +79,7 @@ SYS_CTRL_REG = 0x50000012
 SYS_STAT_REG = 0x50000014
 POR_TIMER_REG = 0x50000042
 GP_ADC_CTRL_REG, GP_ADC_START = 0x50001500, 0x0002
+GP_ADC_CTRL2_REG, GP_ADC_RESULT_REG = 0x50001502, 0x5000150A
 SPI_REGS = 0x50001200
 I2C_REGS = 0x50001300
 GPIO_REGS = 0x50003000
@@ -313,7 +314,8 @@ class Emu:
         self.status_bits: dict[int, int] = {}     # register -> bits the hardware keeps set
         self.gpio = Gpio(self)
         self.spi = None                           # flashmodel.Da14585Spi, attach_spi()
-        self.i2c = None                           # i2cmodel.DwI2c, attach_i2c() (opt-in)
+        self.i2c = None                           # i2cmodel.DwI2c, attach_i2c()
+        self.adc = None                           # (ctrl, ctrl2) -> result, attach_adc()
         self.events: list[tuple] = []             # ordered trace: gpio edges, markers
         self.rom_calls: list[RomCall] = []
         self.printf: list[str] = []
@@ -411,6 +413,10 @@ class Emu:
         without one they are plain registers."""
         self.i2c = i2c
 
+    def attach_adc(self, result: Callable[[int, int], int]):
+        """result(GP_ADC_CTRL_REG, GP_ADC_CTRL2_REG) gives the result of each conversion."""
+        self.adc = result
+
     def _poll_guard(self, addr: int, value: int):
         """Per register: reads returning the same value since the last MMIO write (a loop
         that polls several registers is caught too). The PC (exact inside an MMIO
@@ -493,6 +499,8 @@ class Emu:
         if addr & ~3 == SYS_CTRL_REG & ~3 and word >> 16 & SW_RESET:
             self.request_reset("SYS_CTRL_REG.SW_RESET")
         if addr == GP_ADC_CTRL_REG:
+            if value & GP_ADC_START and self.adc is not None:
+                self.regs[GP_ADC_RESULT_REG] = self.adc(value, self.regs.get(GP_ADC_CTRL2_REG, 0))
             value &= ~GP_ADC_START      # done; else the driver polls until its timeout
         if size == 4:
             self.regs[addr] = value & 0xFFFF

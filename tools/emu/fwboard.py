@@ -41,6 +41,7 @@ from unicorn.unicorn_const import UC_HOOK_CODE
 
 import rommodel
 from bootloader_model import CODE_OFFSET
+from devices import Devices
 from emu_core import (POR_TIMER_REG, REPO, RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu, ElfImage,
                       dwarf_lookup)
 from flashmodel import Da14585Spi, SpiNorFlash, wire_cs
@@ -174,7 +175,8 @@ def fast_reads(e: Emu, elf: ElfImage, flash: SpiNorFlash):
 
 def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = None,
             power_on: bool = True, rom_init: bool = True) -> Emu:
-    """rom_init=False: leave arch_rom_init() to the firmware (a run from its reset vector)."""
+    """The clock with all its devices working (Emu.devices, devices.py) and this flash.
+    rom_init=False: leave arch_rom_init() to the firmware (a run from its reset vector)."""
     elf = elf or our_elf()
     e = Emu()
     if elf.has("__StackTop"):
@@ -182,6 +184,7 @@ def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = No
         # sections of current builds, and emulated calls would overwrite them
         e.stack_top = elf.addr("__StackTop")
     e.load_raw(SYSRAM_BASE, payload)
+    e.devices = Devices(e)
     if power_on:
         e.regs[POR_TIMER_REG] = POR_RESET_VALUE
     if elf.has("arch_printf"):

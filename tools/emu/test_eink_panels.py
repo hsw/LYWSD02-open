@@ -64,7 +64,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 from emu_core import ChipReset, dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
 from fwstatus import APP_DISP_DRIVEN, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE
-from i2cmodel import Bm8563, DwI2c
 from test_boot_guard import gatt_write
 from test_eink_diff import PANELS, Ours, decode, flow, panel_state
 from test_meas import MEAS_TIMER_MS, Bench
@@ -92,11 +91,9 @@ class Clock(Bench):
     def __init__(self, name: str, ptype: int, busy_high: bool = True, **flash):
         self.ptype = ptype
         self.pins = PANELS[ptype].pins if ptype in PANELS else PANELS[0].pins
-        super().__init__(name, **{"hwcfg": record(ptype), **flash})
+        super().__init__(name, **{"hwcfg": record(ptype), "wave": None, **flash})
         e, elf = self.e, self.e.elf
-        rtc = Bm8563(dt.datetime(2026, 12, 24), clock=lambda: float(self.r.now))
-        rtc.held = bytes(7)                  # "--:--"; units and clock writes work
-        e.attach_i2c(DwI2c(rtc, self.sht, status_stop=False))
+        e.devices.rtc.held = bytes(7)        # "--:--"; units and clock writes work
         self.busy(busy_high)
         self.updates: list[dict] = []        # t, start (event index), state of the pins
         self.wake_errors: list[str] = []

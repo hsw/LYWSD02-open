@@ -5,10 +5,10 @@
 """RTC (BM8563) time and settings (FULL).
 
 The boot harness is test_recovery.py's (kernel-timer model, the real
-app_main_periph_init after the recovery window, the real minute tick). On top, the I2C
-master model with i2cmodel.Bm8563, whose time runs on the kernel-timer clock and which
-logs every register write, and with the SHTC3, so that the display shows a temperature
-with its unit. "The display shows" = time and unit in the frame of the display job.
+app_main_periph_init after the recovery window, the real minute tick), with its chips
+(devices.py): i2cmodel.Bm8563, whose time runs on the kernel-timer clock and which logs
+every register write, and the SHTC3, so that the display shows a temperature with its
+unit. "The display shows" = time and unit in the frame of the display job.
 
 Checks:
   model    the RTC model itself, driven through the master's registers: a burst that is
@@ -71,7 +71,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 import i2cmodel as im
 from emu_core import dwarf_lookup, pack_struct
 from fwboard import build_id, default_handler, is_minimal, msg_handler, our_elf
-from i2cmodel import Bm8563, DwI2c, Shtc3
+from i2cmodel import Bm8563, DwI2c
 from test_recovery import ATT_ERR_APP_ERROR, PERIPH_T, RESULTS, Unit, check, finish
 
 SEC, YEAR = 0x02, 0x08                  # the time registers
@@ -113,16 +113,17 @@ class Bench:
 
     def __init__(self, name: str, rec: bytes, start: dt.datetime = START, vl: bool = False,
                  ptype: int = PTYPE):
-        self.u = Unit(f"rtc-{name}", hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
+        self.u = Unit(f"rtc-{name}", wave=None,
+                      hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
         r = self.r = self.u.boot()
         e = self.e = r.e
         if ptype == A1:
             self.busy(True)
-        rtc = self.rtc = Bm8563(start, clock=lambda: float(r.now))
+        rtc = self.rtc = e.devices.rtc
+        rtc.base = start
         rtc.regs[SET_REG:SET_LAST + 1] = rec
         rtc.vl = vl
-        self.bus = DwI2c(rtc, Shtc3(clock=lambda: float(r.now)), status_stop=False)
-        e.attach_i2c(self.bus)
+        self.bus = e.devices.i2c
         s, _ = dwarf_lookup(e.elf.path, ("app_main.c",), structs=("app_settings_t",))
         self.set_t = s["app_settings_t"]
         s, _ = dwarf_lookup(e.elf.path, ("eink.c",), structs=("eink_job_t",))
@@ -695,7 +696,7 @@ def scenario_write_often():
                                    ("read-back refused", None, ATT_ERR_APP_ERROR, 60_000),
                                    ("accepted", None, 0, 60_000)):
         b = Bench(f"often-{name.replace(' ', '-')}", record(2, True))
-        r, sht = b.r, next(s for s in b.bus.slaves.values() if isinstance(s, Shtc3))
+        r, sht = b.r, b.e.devices.sensor
         r.run_until(WRITE_T)
         if fault:
             b.fault(*fault)

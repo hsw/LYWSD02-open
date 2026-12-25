@@ -6,11 +6,11 @@
 
 The boot harness is test_recovery.py's (kernel-timer model, the real
 app_main_periph_init after the recovery window, the real minute tick and display jobs).
-On top, the I2C master model with an SHTC3 whose result is ready only 12.1 ms after the
-measure command (i2cmodel.Shtc3 with a clock = the kernel-timer time); a read before
-that returns 0xFF bytes, which the driver rejects (CRC), so a too-early read shows up as
-th_valid = false and as a "read, not ready" entry in the sensor log. Every measure
-command gets a new temperature/humidity, so stale values are visible.
+Its SHTC3 (devices.py) has the result ready only 12.1 ms after the measure command, on the
+kernel-timer clock; a read before that returns 0xFF bytes, which the driver rejects (CRC),
+so a too-early read shows up as th_valid = false and as a "read, not ready" entry in the
+sensor log. Every measure command gets a new temperature/humidity, so stale values are
+visible.
 
 One ordered event log holds the sensor's commands and reads and every eink_job_step()
 call (with the job's step and the frame it is about to send).
@@ -39,7 +39,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 
 from emu_core import dwarf_lookup
 from fwboard import build_id, is_minimal, our_elf
-from i2cmodel import DwI2c, Shtc3
 from test_recovery import RESULTS, Unit, check, finish
 
 VERBOSE = "-v" in sys.argv
@@ -52,7 +51,7 @@ MEAS_TIMER_MS = 20
 
 class Bench:
     def __init__(self, name: str, sensor: bool = True, **flash):
-        self.u = Unit(name, **flash)
+        self.u = Unit(name, "" if sensor else "absent", **flash)
         r = self.r = self.u.boot()
         e = self.e = r.e
         elf = e.elf
@@ -61,7 +60,7 @@ class Bench:
         self.values: list[tuple[float, float]] = []
         self.sht = None
         if sensor:
-            sht = self.sht = Shtc3(clock=lambda: float(r.now))
+            sht = self.sht = e.devices.sensor
             orig_write = sht.write
             orig_read = sht.read
 
@@ -82,9 +81,6 @@ class Bench:
                 return orig_read()
             sht.write, sht.read = write, read
             self.next_value()
-            e.attach_i2c(DwI2c(sht, status_stop=False))
-        else:
-            e.attach_i2c(DwI2c(status_stop=False))
 
         s, _ = dwarf_lookup(elf.path, ("eink.c",), structs=("eink_job_t",))
         job = s["eink_job_t"]

@@ -125,7 +125,7 @@ class Responder:
 
 class Bench:
     def __init__(self):
-        self.u = Unit("einktest")
+        self.u = Unit("einktest", wave=None)
         self.r = self.u.boot()
         e = self.r.e
         _, enums = dwarf_lookup(e.elf.path, ("app_gatt.c",), enumerators=("CTRL_IDX_EINK_VAL",))

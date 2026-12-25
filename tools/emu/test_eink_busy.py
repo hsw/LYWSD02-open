@@ -6,10 +6,10 @@
 
 The boot harness is test_recovery.py's (real periph_init + user_app_init, kernel-timer
 model, the real app_main_periph_init after the recovery window, then the real display
-jobs from the minute tick and the end of the boot-guard window). On top, a model of the
-wake-up controller and of the panel's BUSY line:
+jobs from the minute tick and the end of the boot-guard window), with its model of the
+wake-up controller and of the panel's BUSY line (devices.PanelBusy):
 
-  * hal_da14585_wake_arm / hal_da14585_wake_disarm are stubbed: arming records the pin,
+  * hal_da14585_wake_arm / hal_da14585_wake_disarm run for real; the model notes the pin,
     the polarity and the interrupt callback (eink_busy_isr); the controller disables
     itself after one event, as WKUP_QUADEC_Handler does;
   * BUSY follows a per-test waveform relative to DRF (the first arm of a refresh wait):
@@ -58,181 +58,18 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
-from emu_core import dwarf_lookup
+from devices import Wave
 from fwboard import build_id, is_minimal, our_elf
-from test_recovery import RESULTS, Run, Unit, check, finish
+from test_recovery import RESULTS, Unit, check, finish
 
 VERBOSE = "-v" in sys.argv
 
-BUSY_PORT, BUSY_PIN = 0, 7
 PARTIAL_CAP, FULL_CAP = 2_500, 4_100          # the old fixed waits (ms)
 T_PON, T_POF = 100, 100
 RUN_MS = 4 * 60_000 + 15_000
-
-
-@dataclass
-class Wave:
-    rise: dict[str, int | None]               # "partial" / "full1" / "full2" -> ms after DRF
-    glitch: int | None = None                 # high pulse (50 ms) this long after DRF
-    stuck_high: bool = False
-    race: bool = False                        # the timer's callback runs before the message
-
-
-@dataclass
-class Model:
-    r: Run
-    wave: Wave
-    armed: bool = False
-    arm_calls: int = 0
-    disarm_calls: int = 0
-    rearms: int = 0
-    pol_high: bool = True
-    cb: int = 0
-    queue: list[tuple[int, int, int]] = field(default_factory=list)  # (id, dest, src) posted
-    posted: int = 0                           # messages sent (ke_msg_send_basic), delivered
-    to_app: int = 0                           # ... of them addressed to TASK_APP
-    handled: int = 0                          # runs of eink_busy_msg()
-    drf_at: int | None = None                 # start of the current refresh wait
-    kind: str = ""
-    events: list[tuple[int, str]] = field(default_factory=list)   # pending (t, what)
-    steps: list[tuple[int, int, int]] = field(default_factory=list)  # (t, step, full)
-
-    def __post_init__(self):
-        e = self.r.e
-        elf = e.elf
-        s, _ = dwarf_lookup(elf.path, ("eink.c",), structs=("eink_job_t",))
-        job = s["eink_job_t"]
-        _, en = dwarf_lookup(elf.path, ("app_easy_msg_utils.c",), enumerators=("TASK_APP",))
-        self.task_app = en["TASK_APP"]
-        self.param = e.alloc(8)               # the (empty) parameter of a basic message
-        # DISP_JOB: eink_job, or tjob.base (offset 0) in the EINK_TEST image
-        self.job = elf.addr("eink_job") if elf.has("eink_job") else elf.addr("tjob")
-        self.off_step, self.off_full = job["step"][0], job["full"][0]
-        self.set_busy(self.wave.stuck_high)
-
-        def arm(em):
-            p = em.arg(0)
-            assert (p & 0xFF, (p >> 8) & 0xFF) == (BUSY_PORT, BUSY_PIN), hex(p)
-            self.arm_calls += 1
-            self.pol_high = bool(em.arg(1))
-            self.cb = em.arg(2)
-            self.armed = True
-            if self.drf_at is None:           # first arm of this wait = right after DRF
-                self.drf_at = self.r.now
-                self.kind = self.wait_kind()
-                rise = self.wave.rise[self.kind]
-                if self.wave.glitch is not None:
-                    self.events.append((self.drf_at + self.wave.glitch, "glitch"))
-                if rise is not None:
-                    self.events.append((self.drf_at + rise, "rise"))
-            else:
-                self.rearms += 1
-            return 1
-
-        def disarm(em):
-            self.disarm_calls += 1
-            self.armed = False
-            self.end_wait()
-            return None
-
-        def msg_send_basic(em):               # ke_msg_send_basic(id, dest, src): queue it
-            self.queue.append((em.arg(0) & 0xFFFF, em.arg(1) & 0xFFFF, em.arg(2) & 0xFFFF))
-            return None
-
-        def busy_msg(em):
-            self.handled += 1
-
-        e.stub(elf.addr("hal_da14585_wake_arm"), "wake_arm", arm)
-        e.stub(elf.addr("hal_da14585_wake_disarm"), "wake_disarm", disarm)
-        e.rom_impl("ke_msg_send_basic", msg_send_basic)
-        e.stub(elf.addr("arch_ble_force_wakeup"), "arch_ble_force_wakeup", lambda em: 0)
-        e.probe(elf.addr("eink_busy_msg"), busy_msg)
-        self.entry = elf.addr("app_entry_point_handler")
-
-        def step_probe(em):
-            j = em.arg(0)
-            if j == self.job:
-                self.steps.append((self.r.now, em.u8(j + self.off_step), em.u8(j + self.off_full)))
-                if em.u8(j + self.off_step) in (2, 5):   # POF step: the refresh wait is over
-                    self.end_wait()
-        e.probe(elf.addr("eink_job_step"), step_probe)
-
-    def wait_kind(self) -> str:
-        e = self.r.e
-        full, step = e.u8(self.job + self.off_full), e.u8(self.job + self.off_step)
-        return "partial" if not full else ("full1" if step == 2 else "full2")
-
-    def end_wait(self):
-        if self.drf_at is not None:
-            self.drf_at = None
-            self.events = []
-            self.set_busy(self.wave.stuck_high)
-
-    def set_busy(self, high: bool):
-        g = self.r.e.gpio
-        g.inputs[BUSY_PORT] = (g.inputs[BUSY_PORT] | (1 << BUSY_PIN)) if high \
-            else (g.inputs[BUSY_PORT] & ~(1 << BUSY_PIN))
-
-    def busy_level(self) -> bool:
-        return bool(self.r.e.gpio.inputs[BUSY_PORT] & (1 << BUSY_PIN))
-
-    # ---- one BUSY edge -------------------------------------------------------------------
-    def fire(self, t: int, what: str):
-        r, e = self.r, self.r.e
-        r.now = t
-        if what == "low":
-            self.set_busy(False)
-            return
-        self.set_busy(True)
-        if what == "glitch":
-            self.events.append((t + 50, "low"))   # the pulse ends after 50 ms
-        if self.armed and self.pol_high:
-            self.armed = False                 # WKUP_QUADEC_Handler: no more interrupts
-            e.call(self.cb)                    # eink_busy_isr()
-            if what == "glitch":
-                self.set_busy(False)           # the pulse is over before the kernel runs
-            if self.wave.race:                 # the ceiling timer is already queued
-                for h, (d, _, cb) in sorted(r.timers.items(), key=lambda x: x[1][:2]):
-                    if d <= t:
-                        r.timers.pop(h)
-                        e.call(cb)
-            self.deliver()
-            r._scan()
-            r._settle_adv()
-
-    def deliver(self):
-        """The kernel runs the queued messages: TASK_APP's default handler is
-        app_entry_point_handler(msgid, param, dest_id, src_id)."""
-        q, self.queue = self.queue, []
-        for msgid, dest, src in q:
-            self.posted += 1
-            if dest == self.task_app:
-                self.to_app += 1
-                self.r.e.call(self.entry, msgid, self.param, dest, src)
-
-    def run_until(self, t_ms: int):
-        r, e = self.r, self.r.e
-        while not r.crashed:
-            due = [(d, s, h) for h, (d, s, _) in r.timers.items() if d <= t_ms]
-            ev = min((x for x in self.events if x[0] <= t_ms), default=None)
-            if ev is not None and (not due or ev[0] <= min(due)[0]):
-                self.events.remove(ev)
-                self.fire(*ev)
-                continue
-            if not due:
-                break
-            d, _, h = min(due)
-            cb = r.timers.pop(h)[2]
-            r.now = d
-            e.call(cb)
-            self.deliver()
-            r._scan()
-            r._settle_adv()
-        r.now = max(r.now, t_ms)
 
 
 def jobs(steps: list[tuple[int, int, int]]) -> list[list[tuple[int, int, int]]]:
@@ -259,10 +96,10 @@ COUNTERS = ("busy_end", "cap_end", "not_armed")
 def scenario(name: str, wave: Wave, expect: dict[str, int], armed_expected: bool,
              ends: str, glitch: bool = False):
     print(f"\n== {name} ==")
-    u = Unit(f"busy-{name}")
+    u = Unit(f"busy-{name}", wave=wave)
     r = u.boot()
-    m = Model(r, wave)
-    m.run_until(RUN_MS)
+    m = r.panel
+    r.run_until(RUN_MS)
     js = [j for j in jobs(m.steps)]
     done = [j for j in js if j[-1][1] == (3 if not j[0][2] else 6)]
     parts = [j for j in done if not j[0][2]]
