@@ -86,6 +86,9 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
   * `gatt_write`: runs `app_gatt.c` unmodified against the stand-ins in `stubs/`. It sends
     sequences of ATT writes through `app_gatt_validate_write()` and then
     `CUSTS1_VAL_WRITE_IND`, with DUMP_DATA reads and notification confirmations in between.
+    A good clock or units write must set the RTC exactly once, before the answer, and be
+    answered with `0x80` if that fails; no other write may set it. A bad one must get the
+    documented error: `0x0D` for the length, `0x80` for the value or if not ready.
     `app_dump.c` is modelled with the real `app_dump_parse()` and `app_dump_chunk_len()`.
   * `bthome`: calls `app_build_bthome_svc_data()` and the raw encoder with extreme values
     and buffer capacities.

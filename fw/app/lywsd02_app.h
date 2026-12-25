@@ -91,7 +91,10 @@ typedef struct {
 /* Reads the RTC (I2C) for a fresh utc. */
 void app_main_snapshot(app_snapshot_t *s);
 
-/* GATT writes, already validated. Return 0 on success. */
+/* GATT writes, syntax already checked, only after app_main_ready(). Return 0 only if the RTC
+ * took the new value: the time is read back, the settings are acknowledged. After a failed
+ * time write the time in the RTC can have changed, fully or in part (then it can also be a
+ * wrong one that passes as valid): the next snapshot shows it. */
 int  app_main_set_time(uint32_t utc, bool tz_present, int8_t tz_hours);
 int  app_main_set_units(bool fahrenheit);
 

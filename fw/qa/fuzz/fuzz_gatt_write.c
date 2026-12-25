@@ -5,9 +5,8 @@
  * goes through app_gatt_validate_write() exactly like custs1_task.c does; an accepted
  * write is delivered as CUSTS1_VAL_WRITE_IND with a heap buffer of exactly `length`
  * value bytes (ASan catches any read past it). Invariants:
- *   G1  an accepted clock write has 4/5 bytes, an epoch in 2000..2099 and a valid tz;
- *       app_main_set_time() only ever sees such values;
- *   G2  an accepted units write is 1 byte of 0x00 / 0x01 / 0xFF;
+ *   G1  a good clock write has 4/5 bytes, an epoch in 2000..2099 and a valid tz;
+ *   G2  a good units write is 1 byte of 0x00 / 0x01 / 0xFF;
  *   G3  ROLLBACK runs boot_guard_rollback() only for the exact 8-byte command and only
  *       if boot_guard_can_rollback(); REBOOT only for the exact 6-byte command;
  *       HOLD / RESUME reach recovery_hold() / recovery_resume() only for the exact
@@ -15,7 +14,12 @@
  *       anything else on CONTROL is rejected and has no side effect;
  *   G4  a reset is scheduled only after an accepted ROLLBACK / REBOOT;
  *   G5  writes with offset != 0 are rejected; other attributes are accepted unchanged.
- *   G6  clock and units writes are rejected until app_main_ready().
+ *   G6  clock and units writes are rejected until app_main_ready();
+ *   G7  a good clock / units write calls its app_main_set_*() once, with the values sent,
+ *       in app_gatt_validate_write(): accepted if that returns 0, else answered with
+ *       0x80. Any other write, and the write indication, never call them.
+ *   G8  a bad clock / units write is answered with 0x0D for an offset or a wrong length
+ *       (also before app_main_ready()), with 0x80 for a bad value or if not ready;
  *   D1  (when app_dump.h exists) DUMP_REQ requests accepted by app_dump_parse() lie
  *       inside their region (no wrap), a DUMP_DATA value never exceeds min(MTU-3, 240)
  *       and the dump buffer is never overrun (app_dump.c's hardware reads are modelled
@@ -39,6 +43,7 @@ static struct {
     bool can_rollback;
     bool ready;              /* app_main_ready(): peripherals initialised */
     int rollback_rc;
+    int set_rc;              /* app_main_set_time() / app_main_set_units() result */
     uint8_t hold_rc;         /* recovery_hold() answer: 0 or 0x81 (window closed) */
     unsigned rollback_calls, survived_calls, reset_calls, set_time_calls, set_units_calls;
     unsigned hold_calls, resume_calls;
@@ -47,6 +52,7 @@ static struct {
     uint32_t last_utc;
     bool last_tz_present;
     int8_t last_tz;
+    bool last_f;
 } st;
 
 void *qa_ke_msg_alloc(ke_msg_id_t id, ke_task_id_t dest, ke_task_id_t src, size_t size)
@@ -99,14 +105,14 @@ int app_main_set_time(uint32_t utc, bool tz_present, int8_t tz_hours)
     st.last_utc = utc;
     st.last_tz_present = tz_present;
     st.last_tz = tz_hours;
-    return 0;
+    return st.set_rc;
 }
 
 int app_main_set_units(bool fahrenheit)
 {
-    (void)fahrenheit;
     st.set_units_calls++;
-    return 0;
+    st.last_f = fahrenheit;
+    return st.set_rc;
 }
 
 bool boot_guard_can_rollback(void) { return st.can_rollback; }
@@ -212,12 +218,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint16_t len = (uint16_t)(qa_u8(&r) % 24u);
         uint8_t *v = malloc(len ? len : 1u);   /* exact size: ASan sees overreads */
         uint8_t rc, before_rb, before_sv, before_hd, before_rs;
-        bool is_rb, is_rbt, is_hd, is_rs;
+        bool is_rb, is_rbt, is_hd, is_rs, good_t = false, good_u = false;
+        bool len_ok = att == ENV_IDX_TIME_VAL ? len == 4 || len == 5 : len == 1;
+        unsigned before_t = st.set_time_calls, before_u = st.set_units_calls;
+        uint32_t t = 0;
 
         QA_CHECK(v != NULL, "oom");
         qa_bytes(&r, v, len);
         st.can_rollback = (sel & 0x40u) != 0;
         st.rollback_rc = (sel & 0x80u) ? -3 : 0;
+        st.set_rc = (sel & 0x80u) ? -2 : 0;
         before_rb = (uint8_t)st.rollback_calls;
         before_sv = (uint8_t)st.survived_calls;
         before_hd = (uint8_t)st.hold_calls;
@@ -232,26 +242,35 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         is_rbt = len == 6 && memcmp(v, "REBOOT", 6) == 0;
         is_hd = len == 4 && memcmp(v, "HOLD", 4) == 0;
         is_rs = len == 6 && memcmp(v, "RESUME", 6) == 0;
+        if (att == ENV_IDX_TIME_VAL && off == 0 && st.ready && (len == 4 || len == 5)) {
+            t = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) |
+                ((uint32_t)v[3] << 24);
+            good_t = t >= APP_EPOCH_MIN && t <= APP_EPOCH_MAX &&
+                     (len == 4 || ((int8_t)v[4] >= APP_TZ_MIN && (int8_t)v[4] <= APP_TZ_MAX));
+        }
+        if (att == ENV_IDX_UNITS_VAL && off == 0 && st.ready && len == 1)
+            good_u = v[0] == 0x00 || v[0] == 0x01 || v[0] == 0xFF;
+        QA_CHECK(st.set_time_calls - before_t == (good_t ? 1u : 0u),
+                 "G7 att %u len %u: %u set_time calls", att, len, st.set_time_calls - before_t);
+        QA_CHECK(st.set_units_calls - before_u == (good_u ? 1u : 0u),
+                 "G7 att %u len %u: %u set_units calls", att, len, st.set_units_calls - before_u);
+        if (good_t)
+            QA_CHECK(st.last_utc == t && st.last_tz_present == (len == 5) &&
+                     (len == 4 || st.last_tz == (int8_t)v[4]), "G7 set_time(%u, %d, %d)",
+                     (unsigned)st.last_utc, st.last_tz_present, st.last_tz);
+        if (good_u)
+            QA_CHECK(st.last_f == (v[0] == 0x01), "G7 set_units(%d) for %02x", st.last_f, v[0]);
         switch (att) {
         case ENV_IDX_TIME_VAL:
-            if (rc == ATT_ERR_NO_ERROR) {
-                QA_CHECK(st.ready, "G6 clock accepted before app_main_ready()");
-                uint32_t t = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) |
-                             ((uint32_t)v[3] << 24);
-                QA_CHECK(len == 4 || len == 5, "time len %u accepted", len);
-                QA_CHECK(t >= APP_EPOCH_MIN && t <= APP_EPOCH_MAX, "epoch %u accepted",
-                         (unsigned)t);
-                if (len == 5)
-                    QA_CHECK((int8_t)v[4] >= APP_TZ_MIN && (int8_t)v[4] <= APP_TZ_MAX,
-                             "tz %d accepted", (int8_t)v[4]);
-            }
-            break;
         case ENV_IDX_UNITS_VAL:
-            if (rc == ATT_ERR_NO_ERROR)
-                QA_CHECK(st.ready, "G6 units accepted before app_main_ready()");
-            if (rc == ATT_ERR_NO_ERROR)
-                QA_CHECK(len == 1 && (v[0] == 0x00 || v[0] == 0x01 || v[0] == 0xFF),
-                         "units len %u val %02x accepted", len, len ? v[0] : 0);
+            if (good_t || good_u)
+                QA_CHECK(rc == (st.set_rc ? ATT_ERR_APP_ERROR : ATT_ERR_NO_ERROR),
+                         "G7 att %u answered %u, app_main_set_*() said %d", att, rc, st.set_rc);
+            else
+                QA_CHECK(rc == (off == 0 && len_ok ? ATT_ERR_APP_ERROR
+                                                   : ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN),
+                         "G8 att %u off %u len %u ready %d answered 0x%02x", att, off, len,
+                         st.ready, rc);
             break;
         case CTRL_IDX_CMD_VAL:
             if (st.rollback_calls != before_rb)
@@ -284,13 +303,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
 
         if (rc == ATT_ERR_NO_ERROR) {
-            unsigned set_before = st.set_time_calls, timers_before = st.timers;
+            unsigned timers_before = st.timers;
+            before_t = st.set_time_calls;
+            before_u = st.set_units_calls;
             deliver(att, v, len);
-            if (st.set_time_calls != set_before) {
-                QA_CHECK(app_epoch_valid(st.last_utc), "set_time utc %u", (unsigned)st.last_utc);
-                if (st.last_tz_present)
-                    QA_CHECK(app_tz_valid(st.last_tz), "set_time tz %d", st.last_tz);
-            }
+            QA_CHECK(st.set_time_calls == before_t && st.set_units_calls == before_u,
+                     "G7 the write indication for att %u wrote the RTC", att);
             if (st.timers != timers_before)
                 QA_CHECK(att == CTRL_IDX_CMD_VAL && (is_rb || is_rbt), "reset timer for att %u",
                          att);

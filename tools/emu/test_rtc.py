@@ -20,7 +20,18 @@ Checks:
   store    a record that is not good is written once, with the defaults or, if only a
            register outside the settings is wrong, with the same settings;
   retry    no answer or a refused store at boot: no time is shown, the next minute tick
-           tries again.
+           tries again;
+  lost     VL set, or registers that hold no valid time: the display shows no time, the
+           time registers are not written, a clock write puts it right;
+  write    a clock write is answered with success only if the RTC then has that time and
+           the time zone; after a refused write the display follows what the RTC has, the
+           minute tick is not put off, and the same write works once the fault is gone. A
+           write that leaves no valid date: the ticks stay a minute apart. Writes twice a
+           second for minutes, refused or accepted: every minute tick and measurement comes;
+  units    the same for a units write; a store that failed half-way is repaired by writing
+           the old value again, or by any clock write;
+  late     a write to an RTC that did not work at boot: refused, or the record is read
+           first, so the setting that was not sent is kept.
 Connections and disconnections go through the SDK's message handlers of the application
 task and the callbacks of user_app.c. A client's write goes through the SDK's handler of
 the profile task (CUSTS1), found in its message table; the answer is the ATT status in the
@@ -488,6 +499,289 @@ def scenario_retry():
         finish(b.u)
 
 
+def scenario_lost():
+    print("\n== lost: VL set or no valid time, it is only flagged ==")
+    for name, held in (("VL set", None), ("registers all 0", bytes(7))):
+        b = Bench(f"lost-{name.replace(' ', '-')}", record(2, False), vl=held is None)
+        b.rtc.held = held
+        b.r.run_until(PERIPH_T + 3 * 60_000)
+        check(f"lost: {name}: no time is shown, the settings are used",
+              b.state() == RTC_UNSET and b.settings() == (2, False)
+              and b.shown() == (NO_TIME, "C"), f"{b.state()} {b.settings()} {b.shown()}")
+        check("lost: ... the time registers were never written",
+              not b.rtc.written(SEC, YEAR) and b.rtc.vl == (held is None) and b.rtc.held == held,
+              str(b.rtc.written(SEC, YEAR)))
+        check("lost: ... one minute tick per minute", len(b.ticks) in (2, 3), str(b.ticks))
+        b.r.run_until(b.r.now + 10_000)         # no display update runs
+        rc, new = b.write_time(START), local(START, 2)
+        check("lost: ... a clock write puts it right", rc == 0 and b.rtc.now() == START
+              and b.state() == RTC_OK and b.tick_aligned() and b.redrawn(new, "C"),
+              f"rc {rc:#x}, {b.rtc.now()}, {b.shown()}")
+        finish(b.u)
+
+
+def write_again(b: Bench):
+    """The fault is gone: the refused clock write, NEW_T and UTC-7, is accepted now."""
+    rc = b.write_time(NEW_T, -7)
+    ok = rc == 0 and b.rtc.now() == NEW_T and not b.rtc.vl and b.state() == RTC_OK \
+        and b.utc() == epoch(NEW_T) and b.settings() == (-7, True) \
+        and b.record() == b.stored() == record(-7, True) and b.tick_aligned() and b.updating()
+    seen = f"rc {rc:#x}, {b.rtc.now()}, state {b.state()}, {b.settings()}, tick in {b.tick_ms()} ms"
+    b.r.run_until(b.r.now + 10_000)     # the refused write's display update can come first
+    check("write: ... the same write works afterwards",
+          ok and b.shown() == (local(NEW_T, -7), "F"), f"{seen}, {b.shown()}")
+
+
+def scenario_write():
+    print("\n== write: a clock write is answered with what the RTC took ==")
+    new = NEW_T
+    b = Bench("write", record(2, True), vl=True)
+    b.r.run_until(WRITE_T)
+    check("write: before it: no valid time, no display update runs",
+          b.state() == RTC_UNSET and not b.updating(), f"state {b.state()}")
+    rc = b.write_time(new, -7)
+    check("write: accepted; time, VL and time zone are in the RTC",
+          rc == 0 and b.rtc.now() == new and not b.rtc.vl and b.record() == record(-7, True)
+          and b.stored() == record(-7, True), f"rc {rc:#x}, {b.rtc.now()}, {b.record().hex()}")
+    check("write: ... and used: time, time zone, minute tick, display update",
+          b.state() == RTC_OK and b.utc() == epoch(new) and b.settings() == (-7, True)
+          and b.tick_aligned() and b.redrawn(local(new, -7), "F"),
+          f"state {b.state()}, {b.settings()}, tick in {b.tick_ms()} ms, {b.shown()}")
+    b.r.run_until(b.r.now + 30_500)
+    check("write: the next tick comes at the new full minute",
+          b.utc() == epoch(new) + 30, f"utc {b.utc()} want {epoch(new) + 30}")
+    n = len(b.stored())
+    rcs = [b.write_time(new, -7), b.write_time(new)]
+    check("write: the same time zone, or none: the record is not written",
+          rcs == [0, 0] and len(b.stored()) == n and b.settings() == (-7, True), f"rc {rcs}")
+    finish(b.u)
+
+
+def scenario_readback():
+    print("\n== write: the answer follows the time that is read back ==")
+    new, old_rec = NEW_T, record(2, True)
+    # What the RTC has after the time write, and the answer
+    for name, off, vl, want in (("0 s off", 0, False, 0), ("1 s ahead", 1, False, 0),
+                                ("2 s ahead", 2, False, ATT_ERR_APP_ERROR),
+                                ("1 s behind", -1, False, ATT_ERR_APP_ERROR),
+                                ("VL still set", 0, True, ATT_ERR_APP_ERROR)):
+        b = Bench(f"readback-{name.replace(' ', '-')}", old_rec)
+        b.r.run_until(WRITE_T)
+        rtc, orig, tick = b.rtc, b.rtc._set_time, b.tick_ms()
+
+        def set_time(regs, rtc=rtc, orig=orig, off=off, vl=vl):
+            orig(regs)
+            rtc.base += dt.timedelta(seconds=off)
+            rtc.vl = vl
+        rtc._set_time = set_time
+        rc = b.write_time(new, -7)
+        rec, aligned = old_rec if want else record(-7, True), b.tick_aligned()
+        check(f"write: read back {name}: {'refused' if want else 'accepted'}",
+              rc == want and b.state() == (RTC_UNSET if vl else RTC_OK), f"rc {rc:#x}")
+        check(f"write: ... time zone {'kept' if want else 'stored'}",
+              b.record() == rec and b.settings() == (2 if want else -7, True)
+              and len(b.stored()) == (0 if want else SET_LEN),
+              f"{b.settings()}, {b.record().hex()}")
+        time = NO_TIME if vl else local(rtc.now(), 2 if want else -7)
+        check("write: ... the display follows the RTC, the minute tick "
+              + ("is not put off" if want else "too"),
+              (b.tick_ms() == tick if want else aligned) and b.redrawn(time, "F"),
+              f"tick in {b.tick_ms()} ms, {b.shown()}")
+        if want:
+            rtc._set_time = orig
+            write_again(b)
+        finish(b.u)
+
+
+def scenario_write_faults():
+    print("\n== write: transfers that fail during a clock write ==")
+    new, old_rec = NEW_T, record(2, True)
+    for name, fault in (("no answer", ()), ("only the read-back is refused", None),
+                        ("time write refused", (SEC, 1)),
+                        ("time write fails after 3 registers", (SEC, 4)),
+                        ("time zone store refused", (SET_REG, 1))):
+        b = Bench(f"write-{name.replace(' ', '-')}", old_rec)
+        b.r.run_until(WRITE_T)
+        before, tick = b.rtc.now(), b.tick_ms()
+        if fault is None:
+            b.rtc.refuse_readback = True
+        else:
+            b.fault(*fault)
+        rc = b.write_time(new, -7)
+        check(f"write: {name}: refused, the time zone is kept",
+              rc == ATT_ERR_APP_ERROR and b.record() == old_rec and not b.stored()
+              and b.settings() == (2, True), f"rc {rc:#x}, {b.settings()}")
+        if not fault:
+            check("write: ... no time is shown, the minute tick is not put off",
+                  b.state() == RTC_FAIL and b.tick_ms() == tick and b.redrawn(NO_TIME, "F")
+                  and b.rtc.now() == (before if fault == () else new),
+                  f"{b.rtc.now()}, state {b.state()}, tick in {b.tick_ms()} ms, {b.shown()}")
+        else:
+            now = {(SEC, 1): before, (SET_REG, 1): new,
+                   (SEC, 4): before.replace(hour=23, minute=59, second=30)}[fault]
+            check(f"write: ... the display follows the RTC, now {now}, the minute tick is not "
+                  "put off",
+                  b.rtc.now().replace(microsecond=0) == now.replace(microsecond=0)
+                  and b.utc() == epoch(b.rtc.now()) and b.tick_ms() == tick
+                  and b.redrawn(local(now, 2), "F"),
+                  f"{b.rtc.now()}, utc {b.utc()}, tick in {b.tick_ms()} ms, {b.shown()}")
+            b.r.run_until(b.r.now + tick)
+            check("write: ... and follows the RTC from the next one on", b.tick_aligned(),
+                  f"{b.rtc.now()}, tick in {b.tick_ms()} ms")
+        b.heal()
+        write_again(b)
+        finish(b.u)
+
+
+def scenario_no_date():
+    print("\n== write: a clock write that leaves no valid date ==")
+    # 31 January over November, broken off after the day: 31 November. The firmware read the
+    # time last at second 59, with the connection tick: nothing may be aligned to that.
+    b = Bench("write-no-date", record(2, True), start=START.replace(month=11))
+    b.connect()
+    b.r.run_until(WRITE_T + 44_000)
+    last = b.utc() % 60
+    b.fault(SEC, 5)
+    rc = b.write_time(NEW_T, -7)
+    check("write: a write that leaves 31 November: refused, no time is shown",
+          rc == ATT_ERR_APP_ERROR and last == 59 and b.rtc.held is not None
+          and b.state() == RTC_UNSET and b.redrawn(NO_TIME, "F"),
+          f"rc {rc:#x}, second {last}, state {b.state()}, {b.shown()}")
+    b.heal()
+    b.disconnect()
+    n = len(b.ticks)
+    b.r.run_until(b.r.now + 3 * 60_000 + 10_000)
+    t = b.ticks[n:]
+    check("write: ... the minute ticks stay 60 s apart",
+          len(t) == 4 and {y - x for x, y in zip(t, t[1:])} == {60_000}, str(t[:5]))
+    write_again(b)
+    finish(b.u)
+
+
+def scenario_write_often():
+    print("\n== write: writes that repeat do not put the minute tick off ==")
+    # "accepted", "read-back refused": a client that is right, it sends the time the RTC has
+    # without any write. In the second case the time goes and comes back at the connection
+    # tick, which aligns the minute tick each time.
+    # "time zone refused": each write puts the RTC back to second 30, so a tick aligns the
+    # next one to come 30 s later.
+    for name, fault, want, gap in (("refused", (SEC, 1), ATT_ERR_APP_ERROR, 60_000),
+                                   ("time zone refused", (SET_REG, 1), ATT_ERR_APP_ERROR, 30_000),
+                                   ("read-back refused", None, ATT_ERR_APP_ERROR, 60_000),
+                                   ("accepted", None, 0, 60_000)):
+        b = Bench(f"often-{name.replace(' ', '-')}", record(2, True))
+        r, sht = b.r, next(s for s in b.bus.slaves.values() if isinstance(s, Shtc3))
+        r.run_until(WRITE_T)
+        if fault:
+            b.fault(*fault)
+        elif want:
+            b.connect()
+            b.rtc.refuse_readback = True
+        n, m, rcs = len(b.ticks), sht.commands.count(MEASURE), set()
+        while r.now < WRITE_T + 5 * 60_000:
+            t = NEW_T if fault else START + dt.timedelta(seconds=r.now // 1000)
+            rcs.add(b.write_time(t, -7 if fault else None))
+            r.run_until(r.now + 500)
+        t = b.ticks[n:]
+        check(f"often: {name} twice a second for 5 min: a tick and a measurement every "
+              f"{gap // 1000} s",
+              t and rcs == {want} and len(t) == sht.commands.count(MEASURE) - m
+              and t[0] <= WRITE_T + 61_100 and r.now <= t[-1] + gap + 1_100
+              and all(gap - 1_100 <= y - x <= gap + 1_100 for x, y in zip(t, t[1:])),
+              f"rc {rcs}, ticks {t}, {sht.commands.count(MEASURE) - m} measurements")
+        finish(b.u)
+
+    # the worst case: the time was read late in a second, so the tick comes in second 1; the
+    # next write comes just before it
+    b = Bench("often-edge", record(2, True), start=START + dt.timedelta(milliseconds=970))
+    b.r.run_until(PERIPH_T)
+    due = b.r.now + b.tick_ms()
+    b.r.run_until(due - 10)
+    second, rc = b.rtc.now().second, b.write_time(b.rtc.now())
+    check("often: ... also a write in second 1, just before the tick",
+          rc == 0 and second == 1 and due == b.r.now + b.tick_ms(),
+          f"rc {rc:#x}, second {second}, due {due}, now {b.r.now} + {b.tick_ms()}")
+
+    # another time, at second 0: the tick that runs may stay, then it is right again
+    b.r.run_until(due + 30_000)
+    rc, tick = b.write_time(NEW_T.replace(second=0)), b.tick_ms()
+    b.r.run_until(b.r.now + tick)
+    check("often: a new time at second 0: a tick within a minute, aligned from then on",
+          rc == 0 and tick <= 60_050 and b.tick_aligned(), f"rc {rc:#x}, {tick}, {b.tick_ms()}")
+    finish(b.u)
+
+
+def scenario_units():
+    print("\n== units: a units write is answered with what the RTC took ==")
+    b = Bench("units", record(3, True))
+    b.r.run_until(WRITE_T)
+    rc = b.write_units(True)
+    check("units: the same value: accepted, nothing written, no display update",
+          rc == 0 and not b.stored() and not b.updating(), f"rc {rc:#x}")
+    rc = b.write_units(False)
+    check("units: another value: accepted, stored, used, display update",
+          rc == 0 and b.stored() == b.record() == record(3, False)
+          and b.settings() == (3, False) and b.redrawn(local(b.rtc.now(), 3), "C"),
+          f"rc {rc:#x}, {b.record().hex()}, {b.shown()}")
+    finish(b.u)
+
+    print("\n== units: a store that fails half-way, then the old value again ==")
+    old = record(3, True)
+    # registers the chip takes before the NACK: 0 to n - 1; SET_LEN: all
+    for name, put_new, put_old, new, n in (
+            ("units", lambda b: b.write_units(False), lambda b: b.write_units(True),
+             record(3, False), SET_LEN + 1),
+            ("time zone", lambda b: b.write_time(b.rtc.now(), -7),
+             lambda b: b.write_time(b.rtc.now(), 3), record(-7, True), SET_LEN + 1),
+            ("units, then a clock write without a time zone", lambda b: b.write_units(False),
+             lambda b: b.write_time(b.rtc.now()), record(3, False), SET_LEN)):
+        b = Bench(f"half-{name.replace(',', '').replace(' ', '-')}", old)
+        b.r.run_until(WRITE_T)
+        bad = []
+        for k in range(n):
+            b.fault(SET_REG, 1 + k)
+            rc_new, half = put_new(b), b.record()
+            b.heal()
+            kept = b.settings() == (3, True)
+            rc_old = put_old(b)
+            want_rc = ATT_ERR_APP_ERROR if k < SET_LEN else 0
+            if (rc_new, rc_old) != (want_rc, 0) or half != new[:k] + old[k:] \
+                    or kept != (k < SET_LEN) or b.record() != old or b.settings() != (3, True):
+                bad.append(f"{k}: rc {rc_new:#x} {rc_old:#x}, {half.hex()} -> {b.record().hex()}")
+        check(f"units: {name}: refused, and the old record is back after 0 to 6 registers",
+              not bad, "; ".join(bad))
+        finish(b.u)
+
+
+def scenario_late():
+    print("\n== late: a write to an RTC that did not work at boot ==")
+    old, new = record(-7, True), NEW_T
+    for name, fault in (("no answer", ()), ("control write refused", (CTRL1, 1))):
+        for what, put, settings in (
+                ("clock write", lambda b: b.write_time(new), (-7, True)),
+                ("clock + time zone write", lambda b: b.write_time(new, 5), (5, True)),
+                ("units write C", lambda b: b.write_units(False), (-7, False)),
+                ("units write F", lambda b: b.write_units(True), (-7, True))):
+            b = Bench(f"late-{name}-{what}".replace(" ", "-"), old)
+            b.fault(*fault)
+            b.r.run_until(WRITE_T)
+            rc = put(b)
+            check(f"late: {name}, {what}: refused, nothing written",
+                  rc == ATT_ERR_APP_ERROR and not b.rtc.writes and b.record() == old,
+                  f"rc {rc:#x}, writes {b.rtc.writes}")
+            b.heal()
+            time = new if "clock" in what else b.rtc.now()
+            rc = put(b)
+            check(f"late: ... RTC back: accepted, the settings are {settings}",
+                  rc == 0 and b.settings() == settings and b.record() == record(*settings),
+                  f"rc {rc:#x}, {b.settings()}, {b.record().hex()}")
+            check("late: ... the time is right, the display shows it and the settings",
+                  b.rtc.now() == time and b.state() == RTC_OK
+                  and b.redrawn(local(time, settings[0]), "F" if settings[1] else "C"),
+                  f"{b.rtc.now()}, state {b.state()}, updating {b.updating()}, {b.shown()}")
+            finish(b.u)
+
+
 def main():
     print(f"build under test: {build_id()}")
     if is_minimal():
@@ -510,6 +804,14 @@ def main():
     scenario_boot()
     scenario_store()
     scenario_retry()
+    scenario_lost()
+    scenario_write()
+    scenario_readback()
+    scenario_write_faults()
+    scenario_no_date()
+    scenario_write_often()
+    scenario_units()
+    scenario_late()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     return 1 if failed else 0

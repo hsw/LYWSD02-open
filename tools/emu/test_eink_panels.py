@@ -8,7 +8,8 @@ refresh, sleep and wake, minute updates, lost jobs. Types 0 WF, 1 LN, 2 W2, 3 W3
 test_eink_diff.py proves the driver's bus words against stock; this suite proves what the
 application does with the driver. The boot harness is test_meas.py's (test_recovery.py's
 kernel-timer model, the real app_main_periph_init, minute tick and display jobs, an SHTC3
-with new values at every measurement, so every minute shows another frame). On top:
+with new values at every measurement, so every minute shows another frame), with an RTC that
+answers but holds no valid time (test_rtc.py tests the RTC). On top:
 
   * the hardware record of the emulated flash names the panel type;
   * P0_7 (BUSY) reads high = idle unless a scenario pulls it low;
@@ -54,6 +55,7 @@ Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_eink_pan
 """
 from __future__ import annotations
 
+import datetime as dt
 import os
 import sys
 
@@ -62,6 +64,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 from emu_core import ChipReset, dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
 from fwstatus import APP_DISP_DRIVEN, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE
+from i2cmodel import Bm8563, DwI2c
 from test_boot_guard import gatt_write
 from test_eink_diff import PANELS, Ours, decode, flow, panel_state
 from test_meas import MEAS_TIMER_MS, Bench
@@ -72,7 +75,7 @@ VERBOSE = "-v" in sys.argv
 # LN, A1: no reset between updates, pins stay driven
 KEEPS = tuple(t for t, p in PANELS.items() if p.exact)
 WINDOW_END = PERIPH_T + SURVIVE_MS  # survived mark: end of the boot-guard hint
-FIRST_MINUTE = PERIPH_T + 60_000    # no RTC on this bus: 60 s from the peripheral start
+FIRST_MINUTE = PERIPH_T + 60_000    # no time in the RTC: 60 s from the peripheral start
 MINUTE = 60_000
 PARTIAL, FULL = 0, 1
 # all waits of an update, ms (BUSY high throughout)
@@ -91,6 +94,9 @@ class Clock(Bench):
         self.pins = PANELS[ptype].pins if ptype in PANELS else PANELS[0].pins
         super().__init__(name, **{"hwcfg": record(ptype), **flash})
         e, elf = self.e, self.e.elf
+        rtc = Bm8563(dt.datetime(2026, 12, 24), clock=lambda: float(self.r.now))
+        rtc.held = bytes(7)                  # "--:--"; units and clock writes work
+        e.attach_i2c(DwI2c(rtc, self.sht, status_stop=False))
         self.busy(busy_high)
         self.updates: list[dict] = []        # t, start (event index), state of the pins
         self.wake_errors: list[str] = []

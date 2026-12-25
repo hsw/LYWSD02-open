@@ -64,7 +64,8 @@ def boot_guard():
 
 # ---- gatt_write: mtu16, ready, n + {sel, [off16], len, bytes}...
 # sel: att (5 bits) | 0x10 conn tick | 0x20 offset follows | 0x40 can_rollback (CMD) /
-#      0x80 rollback fails (CMD) and, after the write, a DUMP_DATA read + ntf confirm
+#      0x80 rollback fails (CMD), the RTC refuses (TIME, UNITS) and, after the write, a
+#      DUMP_DATA read + ntf confirm
 def w(att, data, off=None, flags=0):
     sel = att | flags | (0x20 if off is not None else 0)
     return bytes([sel]) + (u16(off) if off is not None else b"") + bytes([len(data)]) + data
@@ -86,8 +87,17 @@ def gatt():
     t = u32(1766000000)
     write("gatt_write", "time5", gpre() + bytes([2]) + w(ENV_TIME, t + bytes([2])) + w(ENV_TIME, t))
     write("gatt_write", "time_not_ready", gpre(ready=False) + bytes([1]) + w(ENV_TIME, t))
+    bad_len = (w(ENV_TIME, b"") + w(ENV_TIME, t[:3]) + w(ENV_TIME, t + bytes([2, 0])) +
+               w(ENV_UNITS, b"") + w(ENV_UNITS, b"\x01\x00"))
+    write("gatt_write", "bad_length", gpre() + bytes([5]) + bad_len)
+    write("gatt_write", "bad_length_not_ready", gpre(ready=False) + bytes([5]) + bad_len)
+    write("gatt_write", "bad_value", gpre() + bytes([3]) + w(ENV_TIME, u32(0)) +
+          w(ENV_TIME, t + bytes([15])) + w(ENV_UNITS, b"\x02"))
     write("gatt_write", "units", gpre() + bytes([3]) + w(ENV_UNITS, b"\x01") +
           w(ENV_UNITS, b"\xff") + w(ENV_UNITS, b"\x00"))
+    write("gatt_write", "rtc_refuses", gpre() + bytes([4]) +
+          w(ENV_TIME, t + bytes([2]), flags=0x80) + w(ENV_UNITS, b"\x01", flags=0x80) +
+          w(ENV_TIME, t + bytes([2])) + w(ENV_UNITS, b"\x01"))
     write("gatt_write", "rollback", gpre() + bytes([1]) + w(CTRL_CMD, b"ROLLBACK", flags=0x40))
     write("gatt_write", "rollback_denied", gpre() + bytes([1]) + w(CTRL_CMD, b"ROLLBACK"))
     write("gatt_write", "reboot", gpre() + bytes([1]) + w(CTRL_CMD, b"REBOOT"))

@@ -293,14 +293,19 @@ uint8_t app_gatt_validate_write(uint16_t att_idx, uint16_t offset, uint16_t size
             return ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;
         if (!app_main_ready())
             return ATT_ERR_APP_ERROR;      /* RTC not initialised yet (first seconds) */
-        return app_time_decode(value, size, &utc, &tz, &tz_present) ? ATT_ERR_NO_ERROR
-                                                                    : ATT_ERR_APP_ERROR;
+        /* the RTC is written here, so that the answer says if it took the time */
+        if (!app_time_decode(value, size, &utc, &tz, &tz_present) ||
+            app_main_set_time(utc, tz_present, tz) != 0)
+            return ATT_ERR_APP_ERROR;
+        return ATT_ERR_NO_ERROR;
     case ENV_IDX_UNITS_VAL:
         if (size != 1)
             return ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;
         if (!app_main_ready())
             return ATT_ERR_APP_ERROR;
-        return app_units_decode(value[0], &f) ? ATT_ERR_NO_ERROR : ATT_ERR_APP_ERROR;
+        if (!app_units_decode(value[0], &f) || app_main_set_units(f) != 0)
+            return ATT_ERR_APP_ERROR;
+        return ATT_ERR_NO_ERROR;
 #endif
 #if APP_DIAG_DUMP
     case CTRL_IDX_DUMP_REQ_VAL:
@@ -364,12 +369,11 @@ uint8_t app_gatt_validate_write(uint16_t att_idx, uint16_t offset, uint16_t size
     }
 }
 
+/* An accepted write, after the value was stored. Clock and units are already set
+ * (app_gatt_validate_write): only refresh the values here. */
 static void on_write(struct custs1_val_write_ind const *w)
 {
 #if !APP_MINIMAL
-    uint32_t utc;
-    int8_t tz = 0;
-    bool tz_present, f;
     app_snapshot_t s;
 #endif
 
@@ -386,14 +390,10 @@ static void on_write(struct custs1_val_write_ind const *w)
 #endif
 #if !APP_MINIMAL
     case ENV_IDX_TIME_VAL:
-        if (app_time_decode(w->value, w->length, &utc, &tz, &tz_present))
-            app_main_set_time(utc, tz_present, tz);
         app_main_snapshot(&s);
         update_time(&s);          /* also restores a 5-byte value after a 4-byte write */
         break;
     case ENV_IDX_UNITS_VAL:
-        if (app_units_decode(w->value[0], &f))
-            app_main_set_units(f);
         app_main_snapshot(&s);
         update_readings(&s, false);   /* normalises 0x00 to 0xFF */
         break;

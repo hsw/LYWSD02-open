@@ -73,6 +73,10 @@ static uint8_t  eink_ok             __SECTION_ZERO("retention_mem_area0");
 static uint8_t  eink_busy           __SECTION_ZERO("retention_mem_area0");
 static uint8_t  eink_pending        __SECTION_ZERO("retention_mem_area0"); /* 1 = update, 2 = full */
 static uint8_t  boot_screen         __SECTION_ZERO("retention_mem_area0"); /* gesture hint shown */
+/* What the last frame was built with (see display_follow_rtc), also if its update was lost
+ * (no free timer, A1 gave up). Plain .bss, see below. */
+static uint8_t  frame_time;                       /* a time, not "--:--" */
+static uint8_t  frame_fahrenheit;
 /* refresh wait on BUSY (see eink_wake_start): the wake-up controller is armed for this
  * wait, and its interrupt came (set in interrupt context). Plain .bss: every RAM block is
  * retained in extended sleep (CFG_CUSTOM_SCATTER_FILE), and RET_DATA is nearly full in
@@ -169,7 +173,28 @@ static void rtc_init(void)
     rtc_state = RTC_UNSET;   /* refined by rtc_read() */
 }
 
-/* Read the RTC; updates rtc_state and last_utc. Returns true if the RTC answered. */
+/* RTC set up, now if it did not work before. While it is not, `settings` can hold the
+ * defaults, which must not replace a good record: write nothing. */
+static bool rtc_ready(void)
+{
+    if (!rtc_inited)
+        rtc_init();
+    return rtc_inited != 0;
+}
+
+/* A client's settings: store them, and use them only if the RTC has them. */
+static bool settings_change(const app_settings_t *want)
+{
+    uint8_t regs[APP_RTC_SETTINGS_LEN];
+
+    if (!settings_store(want, settings_read(regs) ? regs : NULL))
+        return false;
+    settings = *want;
+    return true;
+}
+
+/* Read the RTC; updates rtc_state and last_utc. Returns true if last_utc is a time that was
+ * read now (not trusted if rtc_state is RTC_UNSET). */
 static bool rtc_read(void)
 {
     bm8563_time_t t;
@@ -177,11 +202,8 @@ static bool rtc_read(void)
     uint32_t utc;
     int rc;
 
-    if (!rtc_inited) {
-        rtc_init();
-        if (!rtc_inited)
-            return false;
-    }
+    if (!rtc_ready())
+        return false;
     rc = bm8563_get(&t, &lost);
     if (rc == BM8563_ERR_I2C) {
         rtc_state = RTC_FAIL;
@@ -344,6 +366,8 @@ static void build_frame(uint8_t frame[EINK_FRAME_BYTES])
         raw[EINK_S_MIN_TENS] = EINK_GLYPH_MINUS;
         raw[EINK_S_MIN_UNITS] = EINK_GLYPH_MINUS;
     }
+    frame_time = (rtc_state == RTC_OK) ? 1u : 0u;
+    frame_fahrenheit = settings.fahrenheit ? 1u : 0u;
     eink_raw_render(raw, frame);
 }
 
@@ -761,10 +785,11 @@ uint16_t app_main_eink_test_value(uint8_t *out)
 
 static void minute_timer_cb(void);
 
-static void minute_schedule(void)
+/* aligned: last_utc was read now; else its second says nothing, try again in a minute */
+static void minute_schedule(bool aligned)
 {
     uint32_t ms = 60000u;
-    if (rtc_state != RTC_FAIL) {
+    if (aligned) {
         uint8_t h, m, s;
         app_local_hms(last_utc, 0, &h, &m, &s);   /* seconds are offset-independent */
         ms = app_ms_to_next_minute(s);
@@ -772,12 +797,40 @@ static void minute_schedule(void)
     minute_timer = app_easy_timer(MS_TO_TICKS(ms), minute_timer_cb);
 }
 
+/* Align the tick to last_utc, read just now. In the seconds 0 and 1 a running tick stays:
+ * the one for this minute comes up to 1.05 s after the full minute, and any other comes
+ * within a minute too. So calls that repeat (a client that writes the right time again and
+ * again) do not put it off while the clock runs. */
+static void minute_align(void)
+{
+    if (minute_timer != EASY_TIMER_INVALID_TIMER) {
+        if (last_utc % 60u <= 1u)
+            return;
+        app_easy_timer_cancel(minute_timer);
+    }
+    minute_schedule(true);
+}
+
+/* After an RTC read outside the minute tick: if the display shows "--:--" but there is a
+ * time now, or the other unit (the settings were read late, or changed), update it now
+ * and not with the next tick, which is not aligned yet if the last one had no time. */
+static void display_follow_rtc(void)
+{
+    bool time_back = rtc_state == RTC_OK && !frame_time;
+
+    if (!eink_ok)
+        return;                 /* no frame is ever built: do not set the tick every second */
+    if (time_back)
+        minute_align();
+    if (time_back || settings.fahrenheit != (frame_fahrenheit != 0))
+        (void)display_request(false);
+}
+
 static void minute_timer_cb(void)
 {
     minute_timer = EASY_TIMER_INVALID_TIMER;
 
-    rtc_read();
-    minute_schedule();           /* re-aligned to the RTC second every minute */
+    minute_schedule(rtc_read()); /* re-aligned to the RTC second every minute */
 
     if (rtc_state == RTC_OK) {
         uint8_t h, m, s;
@@ -830,6 +883,7 @@ bool app_main_ready(void)
 void app_main_periph_init(void)
 {
     eink_config_t cfg;
+    bool have_time;
 
     if (periph_ready)
         return;
@@ -838,7 +892,7 @@ void app_main_periph_init(void)
 
     /* 1. clock + settings */
     rtc_init();
-    rtc_read();
+    have_time = rtc_read();
     app_diag_set_rtc_vl(rtc_state == RTC_FAIL ? APP_DIAG_RTC_NO_ANSWER :
                         (rtc_state == RTC_UNSET ? 1u : 0u));
     arch_printf("rtc: %s, utc %lu, tz %d, %s\r\n",
@@ -883,7 +937,7 @@ void app_main_periph_init(void)
     app_diag_progress(APP_PROG_PERIPH);
 
     /* 4. minute tick aligned to the RTC */
-    minute_schedule();
+    minute_schedule(have_time);
 }
 
 void app_main_connected(void)
@@ -911,7 +965,7 @@ void app_main_snapshot(app_snapshot_t *s)
         s->fahrenheit = settings.fahrenheit;
         return;
     }
-    rtc_read();
+    (void)rtc_read();
     s->rtc_ok = (rtc_state != RTC_FAIL);
     s->time_valid = (rtc_state == RTC_OK);
     s->utc = last_utc;
@@ -923,43 +977,55 @@ void app_main_snapshot(app_snapshot_t *s)
     s->batt_pct = rd.batt_pct;
 }
 
+/* The client is answered with the result, so success is what the RTC holds afterwards
+ * (time: read back; settings: see settings_store()), not what was sent to it. */
 int app_main_set_time(uint32_t utc, bool tz_present, int8_t tz_hours)
 {
+    app_settings_t want;
     bm8563_time_t t;
+    bool have_time, ok;
 
-    if (!periph_ready)
-        return -3;
     if (bm8563_from_epoch(utc, &t) != BM8563_OK)
         return -1;
-    if (!rtc_inited)
-        rtc_init();
-    if (bm8563_set(&t) != BM8563_OK)       /* also clears VL */
+    if (!rtc_ready())
         return -2;
-    if (tz_present && tz_hours != settings.tz_hours) {
-        settings.tz_hours = tz_hours;
-        if (!settings_store(&settings, NULL))
-            arch_printf("rtc: settings store failed\r\n");
+    (void)bm8563_set(&t);                  /* also clears VL; the read-back is the check */
+    /* + 1: the second can roll over in between */
+    have_time = rtc_read();
+    ok = have_time && rtc_state == RTC_OK && last_utc - utc <= 1u;
+    if (ok) {
+        want = settings;
+        if (tz_present)
+            want.tz_hours = tz_hours;
+        ok = settings_change(&want);       /* also repairs a record that a failed write left */
     }
-    rtc_read();
-    arch_printf("time set: utc %lu tz %d\r\n", (unsigned long)utc, settings.tz_hours);
+    arch_printf("time set: utc %lu tz %d: %s\r\n", (unsigned long)utc, settings.tz_hours,
+                ok ? "ok" : "FAILED");
 
-    /* re-align the minute tick and show the new time now */
-    if (minute_timer != EASY_TIMER_INVALID_TIMER)
-        app_easy_timer_cancel(minute_timer);
-    minute_schedule();
+    /* Show the time now, after a failure too: the time in the RTC may have changed. But a
+     * refused write leaves a running tick alone: a client that tries again and again must
+     * not put it off, and it aligns itself when it comes. */
+    if (ok)
+        minute_align();
+    else if (minute_timer == EASY_TIMER_INVALID_TIMER)
+        minute_schedule(have_time);
     (void)display_request(false);
-    return 0;
+    return ok ? 0 : -2;
 }
 
 int app_main_set_units(bool fahrenheit)
 {
-    if (!periph_ready)
-        return -3;
-    if (fahrenheit == settings.fahrenheit)
-        return 0;
-    settings.fahrenheit = fahrenheit;
-    if (!settings_store(&settings, NULL))
+    app_settings_t want;
+
+    if (!rtc_ready())
+        return -2;
+    want = settings;
+    want.fahrenheit = fahrenheit;
+    if (!settings_change(&want)) {
         arch_printf("rtc: settings store failed\r\n");
-    (void)display_request(false);
+        return -2;
+    }
+    (void)rtc_read();                      /* after rtc_init() no time is known yet */
+    display_follow_rtc();
     return 0;
 }
