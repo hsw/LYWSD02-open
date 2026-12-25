@@ -130,7 +130,7 @@ static void bdaddr_from_flash_uid(void)
     if (spi_flash_read_unique_id(&uid) != SPI_FLASH_ERR_OK)
         return;
     if (app_bdaddr_from_flash_uid(uid, addr)) {
-        uint8_t i;
+        size_t i;
         for (i = 0; i < sizeof addr; i++)
             dev_bdaddr.addr[i] = addr[i];
     }

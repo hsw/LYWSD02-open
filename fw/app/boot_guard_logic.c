@@ -131,7 +131,7 @@ int bg_suota_target(uint8_t own, bg_other_t other, bg_crc_t own_crc)
     if (other == BG_OTHER_FALLBACK)
         return own;
     if (other == BG_OTHER_FREE && own_crc == BG_CRC_MATCH)
-        return own ^ 1u;
+        return (int)(own ^ 1u);
     return -1;
 }
 

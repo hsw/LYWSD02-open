@@ -433,6 +433,7 @@ void user_app_adv_undirect_complete(uint8_t status)
 
 void user_app_disconnect(struct gapc_disconnect_ind const *param)
 {
+    (void)param;                        /* only in the log line */
     arch_printf("disconnected, reason 0x%02x\r\n", param->reason);
     conn_active = 0;
 #if !APP_MINIMAL
@@ -489,14 +490,9 @@ void user_on_suotar_status_change(const uint8_t suotar_event)
              * a verified fallback (we run from SysRAM, so erasing ours is safe; an aborted
              * upload leaves it invalid and the bootloader boots the fallback), the other
              * bank only when it holds nothing bootable (ours stays untouched) */
-            if (bank != suota_state.suota_image_bank) {
-                arch_printf("suota: bank %d requested, forced to bank %d (%s)\r\n",
-                            suota_state.suota_image_bank, bank,
-                            target == own ? "ours" : "the free one");
-            } else {
-                arch_printf("suota: into bank %d (%s)\r\n", bank,
-                            target == own ? "ours" : "the free one");
-            }
+            arch_printf("suota: bank %d requested, writing to bank %d (%s)\r\n",
+                        suota_state.suota_image_bank, bank,
+                        target == own ? "ours" : "the free one");
             suota_state.suota_image_bank = bank;
         } else {
             /* not reachable: the MEM_DEV wrapper refuses a session without a target */

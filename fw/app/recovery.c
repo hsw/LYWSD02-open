@@ -122,12 +122,9 @@ void recovery_start(void)
     periph_timer = EASY_TIMER_INVALID_TIMER;
 #endif
     rc_boot(&rc, !APP_MINIMAL, (crash_flags & RC_CB_SAFE) != 0, &o);
-    if (rc.mode == RC_MODE_SAFE) {
-        arch_printf("recovery: SAFE MODE, %d watchdog/fault resets in a row; "
-                    "peripherals off until RESUME\r\n", crash_count);
-    } else {
-        arch_printf("recovery: mode %d, crash counter %d\r\n", rc.mode, crash_count);
-    }
+    arch_printf("recovery: mode %d%s, %d watchdog/fault resets in a row\r\n", rc.mode,
+                rc.mode == RC_MODE_SAFE ? " (SAFE MODE, peripherals off until RESUME)" : "",
+                crash_count);
     apply(&o);
 }
 
