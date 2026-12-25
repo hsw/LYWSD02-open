@@ -14,6 +14,10 @@ suota_block_idx = its length and app_suotar_img_hdlr() runs. Two entry points pe
            of our firmware reaches (GNU ld --wrap), i.e. SUOTA layer + firewall;
   real     app_suotar_read_mem / app_suotar_img_hdlr by their plain names: the SDK code
            without the SUOTA layer, so only the flash firewall is in front of the flash.
+The lock and the message formats sit in front of that, so those scenarios send messages:
+TaskRx to the application's SUOTAR handlers, Gatt to the profile task (a client's writes) and
+to the GAPC handlers. In ROM mode scenario_client() runs the whole stack with a connected
+client (fwboard.Client).
 Everything else runs for real: the SUOTAR_START/END status hook (user_app.c: guard stop,
 bank forcing, firewall window), app_read_image_headers, app_flash_write_data (with the
 SDK's SUOTAR_SPI_DELATE_SECTOR_ERASE), app_set_image_valid_flag, the spi_flash driver.
@@ -43,14 +47,18 @@ import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
+from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1,
+                               UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R12)
+
 from bootloader_model import select_boot_bank
-from emu_core import dwarf_lookup
+from emu_core import RET_MAGIC, SYSRAM_BASE, EmuError, dwarf_lookup, pack_struct
 from flashmodel import JEDEC_W25X20CL
-from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, build_id, count_insns,
-                     elf_payload, fcall, is_minimal, new_emu, our_elf, suota_window)
+from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, Client, MainLoop, build_id,
+                     count_insns, default_handler, elf_payload, fcall, is_minimal,
+                     msg_handler, new_emu, our_elf, suota_window, system_init_native)
 from fwstatus import decode_boot_status, decode_diag
-from test_boot_guard import (BANK_A, BANK_B, HWCFG, PRODUCT_HDR, PROTECTED, build_flash,
-                             real_dump_flash)
+from test_boot_guard import (BANK_A, BANK_B, HWCFG, PRODUCT_HDR, PROTECTED, Device,
+                             build_flash, real_dump_flash)
 
 VERBOSE = "-v" in sys.argv
 WIN = suota_window(BANK_B, BANK_A)         # our bank's SUOTA window
@@ -67,6 +75,13 @@ ST_NOT_READY = 0x20
 MEM_DEV_BUDGET = 50_000          # ~5 ms
 CHECK_STEP_BUDGET = 400_000      # ~40 ms
 OP_ERASE, OP_PROGRAM, OP_READ = 1, 2, 6
+STATUS_WRITES = {0x01, 0x11, 0x31, 0x50}        # WRSR, its variants, volatile write enable
+TIMESTAMP = 28                   # offset in an image header
+MARKS = slice(33, 64)            # reserved bytes of an image header; the boot guard's marks
+CLK_RADIO_REG, BLE_ENABLE = 0x50000008, 0x0080
+ATT_ERR_LEN = 0x0D               # invalid attribute value length
+CALL_REGS = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R12,
+             UC_ARM_REG_LR)     # what a call may change
 RESULTS: list[tuple[str, bool, str]] = []
 
 
@@ -272,6 +287,156 @@ def make_image(code_len: int, version=b"9.9.9-emu", seed="img") -> bytes:
     return bytes(hdr) + code
 
 
+class Kernel:
+    """The kernel's messages for handlers that are called directly: each gets a buffer, `sent`
+    has (message id, destination, parameters) in the order of sending. Ids and message
+    layouts come from the DWARF."""
+
+    FILES = ("app_suotar_task.c", "suotar_task.c", "app_task.c", "app_gatt.c")
+    IDS = ("SUOTAR_PATCH_MEM_DEV_IND", "SUOTAR_GPIO_MAP_IND", "SUOTAR_PATCH_LEN_IND",
+           "SUOTAR_PATCH_DATA_IND", "TASK_ID_SUOTAR", "TASK_APP", "TASK_GATTC", "TASK_GAPC",
+           "GATTC_WRITE_REQ_IND", "GATTC_WRITE_CFM", "GAPC_CMP_EVT", "GAPC_DISCONNECT_IND",
+           "GAPC_DISCONNECT_CMD", "GAPC_DISCONNECT", "GAPC_UPDATE_PARAMS", "GAPC_ENCRYPT",
+           "APP_CONNECTED", "SUOTA_IDX_PATCH_MEM_DEV_VAL", "SUOTA_IDX_GPIO_MAP_VAL",
+           "SUOTA_IDX_PATCH_LEN_VAL", "SUOTA_IDX_PATCH_STATUS_NTF_CFG", "CUSTS1_ATT_INFO_REQ",
+           "CUSTS1_ATT_INFO_RSP")
+    STRUCTS = ("suotar_patch_mem_dev_ind", "suotar_gpio_map_ind", "suotar_patch_len_ind",
+               "suotar_patch_data_ind", "suotar_env_tag", "gattc_write_req_ind",
+               "gattc_write_cfm", "gapc_cmp_evt", "gapc_disconnect_ind", "ke_msg_handler",
+               "ke_state_handler", "app_env_tag", "custs1_att_info_req", "custs1_att_info_rsp")
+    SIZE = 64                           # of a message buffer
+    dwarf = None
+
+    def __init__(self, e):
+        if Kernel.dwarf is None:
+            Kernel.dwarf = dwarf_lookup(ELF_PATH, self.FILES, self.STRUCTS, self.IDS)
+        self.e, (self.structs, self.ids) = e, Kernel.dwarf
+        self.sent: list[tuple[int, int, bytes]] = []
+        self.state = 0                  # of every task
+        self.args = e.alloc(self.SIZE)
+        free, allocated = [e.alloc(self.SIZE) for _ in range(4)], {}
+
+        def alloc(em):
+            assert em.arg(3) <= self.SIZE
+            buf = free.pop()
+            em.write(buf, bytes(em.arg(3)))
+            allocated[buf] = em.arg(0) & 0xFFFF, em.arg(1) & 0xFFFF, em.arg(3)
+            return buf
+
+        def send(em):
+            mid, dst, n = allocated.pop(em.arg(0))
+            free.append(em.arg(0))
+            self.sent.append((mid, dst, em.read(em.arg(0), n)))
+        e.rom_impl("ke_msg_alloc", alloc)
+        e.rom_impl("ke_msg_send", send)
+        e.rom_impl("ke_state_get", lambda _em: self.state)
+        e.rom_impl("ke_state_set", lambda _em: None)
+
+    def param(self, struct_name: str, tail: bytes = b"", **values) -> int:
+        """A message's parameters in memory, valid until the next call; the tail follows the
+        last named member."""
+        m = self.structs[struct_name]
+        data = pack_struct(m, values)
+        if tail:
+            data = data[:max(m[k][0] + m[k][1] for k in values)] + tail
+        # what a handler reads past the end is not zero
+        self.e.write(self.args, data.ljust(self.SIZE, b"\xa5"))
+        return self.args
+
+    def get(self, struct_name: str, data: bytes, member: str) -> int:
+        off, n = self.structs[struct_name][member]
+        return int.from_bytes(data[off:off + n], "little")
+
+
+class TaskRx(Rx):
+    """The same receiver, but each write is a message to app_suotar_process_handler(), the
+    application's side of the SUOTAR task: the secure lock is checked there."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.kernel = Kernel(self.e)
+        # connected
+        env, m = self.e.elf.addr("app_env"), self.kernel.structs["app_env_tag"]
+        self.e.w8(env + m["conidx"][0], 0)
+
+    def message(self, msg: str, struct_name: str, tail=b"", **values) -> list[int]:
+        """The statuses that one message leads to."""
+        k, e = self.kernel, self.e
+        param = k.param(struct_name, tail, char_code=1, **values)
+        sp = e.stack_top - 16
+        e.w32(sp, sp + 8)               # 5th argument: where the result goes
+        n = len(self.status)
+        e.call(e.elf.addr("app_suotar_process_handler"), k.ids[msg], param, k.ids["TASK_APP"],
+               k.ids["TASK_ID_SUOTAR"], sp=sp)
+        return self.status[n:]
+
+    def mem_dev(self, v, wrapped=True):
+        return self.message("SUOTAR_PATCH_MEM_DEV_IND", "suotar_patch_mem_dev_ind", mem_dev=v)
+
+    def gpio_map(self, v):
+        return self.message("SUOTAR_GPIO_MAP_IND", "suotar_gpio_map_ind", gpio_map=v)
+
+    def patch_len(self, n):
+        return self.message("SUOTAR_PATCH_LEN_IND", "suotar_patch_len_ind", len=n)
+
+    def patch_data(self, data):
+        return self.message("SUOTAR_PATCH_DATA_IND", "suotar_patch_data_ind", tail=data,
+                            len=len(data))
+
+    def block(self, data, wrapped=True):
+        out = self.patch_len(len(data)) if self.field("new_patch_len") != len(data) else []
+        for i in range(0, len(data), 20):
+            out += self.patch_data(data[i:i + 20])
+        return out
+
+
+class Gatt(TaskRx):
+    """Also what lies before and beside: a client's writes at the SUOTAR profile task, the
+    connection's events at the application."""
+    HDL = 0x40                          # any first handle for the service
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        e, k = self.e, self.kernel
+        m = k.structs["suotar_env_tag"]
+        self.env = e.alloc(m["__size__"][0])
+        e.write(self.env, pack_struct(m, {"prf_env": k.ids["TASK_APP"], "suota_shdl": self.HDL}))
+        e.stub(e.elf.addr("prf_env_get"), "prf_env_get", lambda _em: self.env)
+        e.rom_impl("attmdb_att_set_value", lambda _em: 0)
+        e.rom_impl("gapc_get_conhdl", lambda _em: 0)
+
+    def write(self, attribute: str, value: bytes) -> tuple[int, int]:
+        """A write request: (ATT status, number of messages to the application)."""
+        k, e = self.kernel, self.e
+        k.state, n = 0, len(k.sent)     # SUOTAR_IDLE
+        msg = k.ids["GATTC_WRITE_REQ_IND"]
+        e.call(default_handler(e, k.structs, "suotar_default_handler", msg), msg,
+               k.param("gattc_write_req_ind", value, handle=self.HDL + k.ids[attribute],
+                       offset=0, length=len(value)),
+               k.ids["TASK_ID_SUOTAR"], k.ids["TASK_GATTC"])
+        new = k.sent[n:]
+        answer, = (d for i, _, d in new if i == k.ids["GATTC_WRITE_CFM"])
+        return k.get("gattc_write_cfm", answer, "status"), len(new) - 1
+
+    def ntf_cfg(self) -> int:
+        off, n = self.kernel.structs["suotar_env_tag"]["ntf_cfg"]
+        return int.from_bytes(self.e.read(self.env + off, n), "little")
+
+    def gapc(self, msg: str, struct_name: str, **values) -> str:
+        """A message of the connection for the application: what came of it."""
+        k, e = self.kernel, self.e
+        k.state = k.ids["APP_CONNECTED"]
+        table = "app_gap_process_handlers"
+        func = msg_handler(e, k.structs, e.elf.addr(table), e.elf.size(table), k.ids[msg])
+        try:
+            with e.reset_expected():
+                e.call(func, k.ids[msg], k.param(struct_name, **values), k.ids["TASK_APP"],
+                       k.ids["TASK_GAPC"], max_insns=200_000)
+        except EmuError:                # a fatal assert waits for the watchdog
+            return "hang"
+        return "reset" if e.resets else "ok"
+
+
 def st_names(sts):
     return ",".join(ST.get(s, f"{s:#04x}") for s in sts)
 
@@ -340,32 +505,148 @@ def scenario_end_without_data():
         rx.finish()
 
 
-def locked(rx):
-    """suota_guard.c sg_locked (static, retention RAM)."""
-    return rx.e.read(rx.e.elf.addr("sg_locked"), 1)[0]
+def scenario_bank_choice():
+    print("\n== verified image in the other bank: whatever bank the peer asks for, ours is written ==")
+    for bank in (0, 1, 2):
+        rx = Rx(f"bank-{bank}")
+        img = make_image(5000, seed=f"bank{bank}")
+        n = len(rx.flash.opcodes)
+        sts = rx.upload(img, block=240, bank=bank)
+        d = select_boot_bank(rx.flash)
+        check(f"peer asks for bank {bank}: the image lands in our own bank 2 and boots, the other"
+              " one is not touched", sts[-1] == 0x02 and rx.field("suota_image_bank") == 2
+              and d.bank == 2 and d.headers[2].version == "9.9.9-emu" and d.headers[1].valid
+              and not rx.outside_window(), f"{st_names(sts[-1:])}, {d}")
+        ops = set(rx.flash.opcodes[n:])
+        check(f"... no status register write in {len(rx.flash.opcodes) - n} flash commands, nothing"
+              " refused", not ops & STATUS_WRITES and rx.refused() == rx.refused0,
+              " ".join(f"{o:02X}" for o in sorted(ops)))
+        rx.finish()
+
+
+def scenario_header_marks():
+    print("\n== reserved bytes of an uploaded header: no boot guard marks from outside ==")
+    ours = bytearray(IMG_PATH.read_bytes())
+    ours[TIMESTAMP] ^= 1                  # another timestamp: not the image in the flash
+    for name, marks in (("byte 33 = 0x00", b"\x00" + b"\xff" * 30),
+                        ("all attempts used, none survived", b"\x00" * 15 + b"\xff" * 16)):
+        img = bytes(ours[:MARKS.start]) + marks + bytes(ours[MARKS.stop:])
+        rx = Rx(f"marks-{marks.count(0)}")
+        sts = rx.upload(img)
+        hdr = bytes(rx.flash.data[BANK_B:BANK_B + 64])
+        want = bytearray(img[:64])
+        want[2], want[3], want[MARKS] = 0xAA, hdr[3], b"\xff" * 31
+        check(f"{name}: stored as 0xFF, the other header bytes as sent", sts[-1] == 0x02
+              and hdr == bytes(want), f"{st_names(sts[-1:])}, marks {hdr[MARKS].hex()}")
+        rx.finish()
+        dev = Device(rx.name, rx.flash)
+        b = dev.boot(20.0, "sw")
+        check(f"{name}: the image starts and stays, no rollback, this is its first attempt",
+              b.ran_ours and not b.rollback_reset and dev.counters()[:2] == (1, 1),
+              f"bank {b.bank}, rollback {b.rollback_reset}, attempts, survived {dev.counters()}")
+
+
+def scenario_versions():
+    print("\n== versions are not compared ==")
+    for name, version in (("lower", b"0.0.0.1"), ("not x.y.z.k", b"0097"),
+                          ("16 characters, no end", b"no-version-at-al")):
+        rx = Rx(f"version-{version.decode()}")
+        sts = rx.upload(make_image(3000, version=version, seed="version"), block=240)
+        d = select_boot_bank(rx.flash)
+        check(f"version {version.decode()} ({name}): accepted and boots", sts[-1] == 0x02
+              and d.bank == 2 and bytes(rx.flash.data[BANK_B + 12:BANK_B + 28])
+              == version.ljust(16, b"\0"), f"{st_names(sts[-1:])}, bank {d.bank}")
+        rx.finish()
+
+
+def scenario_same_image():
+    print("\n== the image that is in the target bank already ==")
+    img = bytearray(IMG_PATH.read_bytes())
+    img[TIMESTAMP] ^= 1                 # our image, but not the one in the flash
+    rx = Rx("same-image-first")
+    sts = rx.upload(bytes(img))
+    check("our image with another time stamp, same version: accepted", sts[-1] == 0x02,
+          st_names(sts[-1:]))
+    rx.finish()
+    rx.flash.power_cycle()
+    rx = Rx("same-image", rx.flash)     # it boots
+    sts = rx.upload(bytes(img))
+    check("after its first boot the same image again: refused at the header block (SAME_IMG_ERR 0x15),"
+          " no erase, no program", sts == [0x10, 0x15] and not rx.ops() and rx.refused() == rx.refused0,
+          f"{st_names(sts[:3])}, {len(rx.ops())} operations")
+    img[TIMESTAMP] ^= 2
+    sts = rx.upload(bytes(img), stop_after=2)
+    check("... with another time stamp it is accepted again, in the same connection", sts == [0x10, 0x02, 0x02]
+          and any(op.kind == "erase" for op in rx.ops()), st_names(sts))
+    rx.finish()
+
+
+def scenario_slow_erase():
+    print("\n== the flash is busy with an erase for 500 status reads ==")
+    rx = Rx("slow-erase")
+    # the receiver runs the scheduler while the flash is busy, if the radio is on
+    rx.e.regs[CLK_RADIO_REG] = rx.e.regs.get(CLK_RADIO_REG, 0) | BLE_ENABLE
+    scheduled, polls = [], []
+    rx.e.rom_impl("rwip_schedule", lambda _em: scheduled.append(1))
+    rx.flash.erase_polls = 500
+    rx.flash.on_erase_poll = lambda: polls.append(1)
+    img = make_image(9000, seed="slow")
+    sts = rx.upload(img)
+    erases = sum(op.kind == "erase" for op in rx.ops())
+    d = select_boot_bank(rx.flash)
+    check("upload completes and boots; every erase is waited for", sts[-1] == 0x02 and d.bank == 2
+          and erases > 1 and len(polls) == 500 * erases, f"{erases} erases, {len(polls)} busy reads")
+    check("the kernel's scheduler never runs inside the receiver", not scheduled,
+          f"{len(scheduled)} times")
+    rx.finish()
+
+    rx = Rx("slow-erase-disconnect")
+    rx.flash.erase_polls = 500
+    polls = []
+    rx.flash.on_erase_poll = lambda: polls.append(1)
+    rx.upload(img, stop_after=1)
+    base = rx.field("mem_base_add")
+    fcall(rx.e, "user_app_disconnect", rx.e.alloc(8))       # it arrived during the erase
+    check("a disconnect after a block with an erase: the block went to our bank, flash in deep"
+          " power-down, nothing refused or ignored", len(polls) >= 500 and base == BANK_B
+          and rx.flash.dpd and rx.refused() == rx.refused0 and not
+          [op for op in rx.flash.log[rx.log0:] if op.kind == "ignored" and "busy" in op.detail],
+          f"base {base:#x}, dpd {rx.flash.dpd}, refused +{rx.refused() - rx.refused0}")
+    rx.finish()
 
 
 def scenario_lock():
-    print("\n== secure lock (SDK 6.0.24 feature, missing in 6.0.12): after a completed image only REBOOT ==")
-    rx = Rx("lock")
+    print("\n== secure lock: after a completed image only REBOOT, until the reboot ==")
+    rx = TaskRx("lock")
     img = make_image(3000, seed="lock")
     sts = rx.upload(img, block=240)
-    n_ops = len(rx.ops())
-    s1 = rx.mem_dev(0x13000000)
-    s2 = rx.mem_dev(0x13000002)
-    s3 = rx.mem_dev(0xFE000000)
-    s4 = rx.mem_dev(0xFF000000)
-    check("upload completes, then every MEM_DEV except REBOOT gets LOCKED (0x19), no session, "
-          "no flash op", sts[-1] == 0x02 and s1 == s2 == s3 == s4 == [0x19]
-          and len(rx.ops()) == n_ops and fcall(rx.e, "flash_fw_suota_active") == 0
-          and locked(rx) == 1,
-          f"{st_names(sts[-1:])} then {st_names(s1 + s2 + s3 + s4)}")
+    n_ops, n_msg = len(rx.ops()), len(rx.kernel.sent)
+    fields = "mem_dev", "gpio_map", "new_patch_len", "suota_block_idx", "suota_img_idx"
+    before = [rx.field(f) for f in fields]
+    check("upload through the task's handlers completes and locks", sts[-1] == 0x02
+          and rx.field("suota_secure_lock") == 1, st_names(sts[-1:]))
+    for name, fn in (("MEM_DEV, a new session", lambda: rx.mem_dev(0x13000000)),
+                     ("MEM_DEV, bank 2", lambda: rx.mem_dev(0x13000002)),
+                     ("IMG_END", lambda: rx.mem_dev(0xFE000000)),
+                     ("EXIT", lambda: rx.mem_dev(0xFF000000)),
+                     ("GPIO_MAP", lambda: rx.gpio_map(0x20212223)),
+                     ("PATCH_LEN", lambda: rx.patch_len(20)),
+                     ("PATCH_DATA", lambda: rx.patch_data(img[:20]))):
+        st = fn()
+        check(f"locked: {name} -> LOCKED (0x19), nothing starts", st == [0x19]
+              and len(rx.ops()) == n_ops and fcall(rx.e, "flash_fw_suota_active") == 0
+              and [rx.field(f) for f in fields] == before, st_names(st))
+    st = rx.mem_dev(0xFD000000)
+    check("locked: REBOOT passes and asks for the disconnect", st == []
+          and rx.field("reboot_requested") == 1
+          and [m[0] for m in rx.kernel.sent[n_msg:]] == [rx.kernel.ids["GAPC_DISCONNECT_CMD"]],
+          st_names(st))
     d = select_boot_bank(rx.flash)
     check("the completed image stays valid in bank 2", d.bank == 2 and d.headers[2].version == "9.9.9-emu",
           str(d))
     rx.finish()
 
-    rx = Rx("lock-crc-error")
+    rx = TaskRx("lock-crc-error")
     img = make_image(3000, seed="lock2")
     bad = bytearray(img + bytes([xor_all(img) ^ 0x5A]))
     out = rx.mem_dev(0x13000000)
@@ -375,10 +656,212 @@ def scenario_lock():
     out += rx.mem_dev(0xFE000000)
     s1 = rx.mem_dev(0x13000000)
     check("IMG_END with a CRC error does not lock: a new session starts (IMG_STARTED)",
-          out[-1] == 0x04 and s1 == [0x10] and locked(rx) == 0,
+          out[-1] == 0x04 and s1 == [0x10] and rx.field("suota_secure_lock") == 0,
           f"{st_names(out[-1:])} then {st_names(s1)}")
     rx.mem_dev(0xFF000000)
     rx.finish()
+
+    rx = TaskRx("lock-flag-error")
+    rx.upload(img, block=240, img_end=False)
+    rx.flash.busy_left = 1000           # the driver refuses to write to a busy flash
+    s1 = rx.mem_dev(0xFE000000)
+    rx.flash.busy_left = 0
+    check("valid flag not written: an error, the image is not valid, no lock", len(s1) == 1
+          and s1 != [0x02] and rx.flash.data[BANK_B + 2] != 0xAA
+          and rx.field("suota_secure_lock") == 0, st_names(s1))
+    sts = rx.upload(img, block=240)
+    d = select_boot_bank(rx.flash)
+    check("... a new upload is allowed, completes and boots", sts[0] == 0x10 and sts[-1] == 0x02
+          and d.bank == 2, f"{st_names(sts[:1] + sts[-1:])}, bank {d.bank}")
+    rx.finish()
+
+
+def scenario_write_lengths():
+    print("\n== writes of a wrong length at the profile task ==")
+    rx = Gatt("lengths")
+    for attribute, size in (("SUOTA_IDX_PATCH_MEM_DEV_VAL", 4), ("SUOTA_IDX_GPIO_MAP_VAL", 4),
+                            ("SUOTA_IDX_PATCH_LEN_VAL", 2), ("SUOTA_IDX_PATCH_STATUS_NTF_CFG", 2)):
+        got = [rx.write(attribute, (b"\x01\x00\x00\x13" + bytes(4))[:n]) for n in range(size + 2)]
+        name = attribute.removeprefix("SUOTA_IDX_")
+        want = [(ATT_ERR_LEN, 0)] * (size + 2)
+        want[size] = (0, 0 if attribute.endswith("NTF_CFG") else 1)
+        check(f"{name}: only {size} bytes are accepted, every other length is refused and the"
+              " application hears nothing", got == want, str(got))
+        if attribute.endswith("NTF_CFG"):
+            rx.write(attribute, b"\x00\x00")
+            rx.write(attribute, b"\x01")
+            check(f"{name}: a refused write leaves the configuration alone", rx.ntf_cfg() == 0,
+                  f"{rx.ntf_cfg():#x}")
+    check("nothing started", rx.field("mem_dev") == 0x14 and not rx.ops())
+    rx.finish()
+
+
+def scenario_connection_errors():
+    print("\n== commands of the connection that end with an error ==")
+    rx = Gatt("connection-errors")
+    ids = rx.kernel.ids
+    sts = rx.upload(make_image(3000, seed="reboot"), block=240)
+    rx.mem_dev(0xFD000000)
+    ok = sts[-1] == 0x02 and rx.field("reboot_requested") == 1
+    for operation, status in (("GAPC_UPDATE_PARAMS", 0x43), ("GAPC_ENCRYPT", 0x9C),
+                              ("GAPC_DISCONNECT", 0x43), ("GAPC_DISCONNECT", 0x9C)):
+        if rx.e.resets:
+            break
+        got = rx.gapc("GAPC_CMP_EVT", "gapc_cmp_evt", operation=ids[operation], status=status)
+        check(f"{operation} ends with {status:#04x}: no reset", ok and got == "ok", got)
+    got = rx.gapc("GAPC_DISCONNECT_IND", "gapc_disconnect_ind", reason=0x13)
+    check("the planned reboot follows the disconnect indication, flash awake", got == "reset"
+          and len(rx.e.dpd_at_reset) == 1 and not rx.e.dpd_at_reset[0][1], f"{got}, {rx.e.resets}")
+    rx.finish()
+
+
+def scenario_attribute_info():
+    print("\n== attribute info requests (the stack asks before a prepared write) ==")
+    rx = Rx("attribute-info")
+    k = Kernel(rx.e)
+    good = []
+    for i in range(256):
+        n = len(k.sent)
+        fcall(rx.e, "user_catch_rest_hndl", k.ids["CUSTS1_ATT_INFO_REQ"],
+              k.param("custs1_att_info_req", conidx=0, att_idx=i), k.ids["TASK_APP"], 20)
+        (mid, _, d), = k.sent[n:]
+        if mid != k.ids["CUSTS1_ATT_INFO_RSP"] or k.get("custs1_att_info_rsp", d, "att_idx") != i \
+                or k.get("custs1_att_info_rsp", d, "status") == 0:
+            good.append(i)
+    check("the answer is an error for each of the 256 attribute indexes", not good, str(good[:5]))
+    rx.finish()
+
+
+class Live:
+    """ROM mode: the whole firmware up and advertising, a client connected to it."""
+    UUIDS = {"mem_dev": "8082caa8-41a6-4021-91c6-56f9b954cc34",
+             "gpio_map": "724249f0-5ec3-4b5f-8804-42345af08651",
+             "patch_len": "9d84b9a3-000c-49d8-9183-855b673fda31",
+             "patch_data": "457871e8-d516-4ca1-9116-57d0b17b9cb2",
+             "status": "5f78df94-798c-46f5-990a-b3eb6a065c88"}
+
+    def __init__(self):
+        self.flash = build_flash()
+        self.e = e = new_emu(select_boot_bank(self.flash).payload, self.flash, power_on=True)
+        system_init_native(e)
+        loop = MainLoop(e)
+        loop.run_until(5_000_000)       # the background CRC check of the banks is over
+        self.client = Client(e, loop)
+        self.client.connect()
+        self.attributes = self.client.attributes()
+        by_uuid = {v[::-1].hex(): h for h, v in self.attributes.items()}
+        self.hdl = {k: by_uuid[u.replace("-", "")] for k, u in self.UUIDS.items()}
+        self.statuses()
+
+    def statuses(self) -> list[int]:
+        """The notified SUOTA statuses since the last call."""
+        n, self.client.notified = self.client.notified, []
+        return [v[0] for h, v in n if h == self.hdl["status"]]
+
+    def upload(self, img: bytes, stop=lambda: False) -> list[int]:
+        """What an uploader sends; the statuses. stop(): asked after every block."""
+        c, h, out = self.client, self.hdl, []
+        c.write(h["status"] + 1, b"\x01\x00")
+        c.write(h["mem_dev"], struct.pack("<I", 0x13000000))
+        c.write(h["gpio_map"], struct.pack("<I", GPIO_MAP_BOARD))
+        data = img + bytes([xor_all(img)])
+        size = 0
+        for pos in range(0, len(data), 240):
+            chunk = data[pos:pos + 240]
+            if size != len(chunk):
+                size = len(chunk)
+                c.write(h["patch_len"], struct.pack("<H", size))
+            for i in range(0, size, 20):
+                c.post(c.write_req(h["patch_data"], chunk[i:i + 20], command=True))
+                c.run(1)
+            c.run(20)
+            out += self.statuses()
+            if stop():
+                return out
+        c.write(h["mem_dev"], struct.pack("<I", 0xFE000000))
+        return out + self.statuses()
+
+
+def scenario_client():
+    print("\n== the whole stack with a connected client ==")
+    lv = Live()
+    e, c, h = lv.e, lv.client, lv.hdl
+    active, mem_dev = e.elf.addr("conn_active"), e.elf.addr("suota_state") + layout()["mem_dev"][0]
+    check("connected, the SUOTA service is there", e.u8(active) == 1 and len(lv.attributes) > 20,
+          f"{len(lv.attributes)} attributes")
+
+    short = {k: c.write(h[k], b"\x13" * n) for k, n in (("mem_dev", 3), ("gpio_map", 3), ("patch_len", 1))}
+    short["status configuration"] = c.write(h["status"] + 1, b"\x01")
+    check("short writes are answered with the length error, no session", set(short.values())
+          == {ATT_ERR_LEN} and not lv.statuses() and e.u8(mem_dev) == 0x14, str(short))
+
+
+def scenario_client_disconnect():
+    print("\n== the client goes away during an erase ==")
+    lv = Live()
+    e, c = lv.e, lv.client
+    active, mem_dev = e.elf.addr("conn_active"), e.elf.addr("suota_state") + layout()["mem_dev"][0]
+
+    # the event comes in at a status read in the middle of the driver's wait: a call that
+    # queues it is put in front, then the interrupted function goes on
+    refused = e.u16(e.elf.addr("ffw_refused"))
+    status_read = e.elf.addr("spi_flash_read_status_reg")
+    trace, saved, nested = [], {}, []
+    e.probe(e.elf.addr("user_app_disconnect"), lambda _em: trace.append("disconnect"))
+    e.probe(e.elf.addr("__wrap_app_suotar_img_hdlr"), lambda _em: trace.append("block"))
+    e.probe(e.rom.names["rwip_schedule"], lambda em: nested.append(em.reg(UC_ARM_REG_LR))
+            if em.reg(UC_ARM_REG_LR) & ~1 != RET_MAGIC else None)
+    message = c.disconnect_message()
+
+    def arrive(em):
+        while saved:                    # back from the call
+            em.uc.reg_write(*saved.popitem())
+        if "arrived" in trace or not (lv.flash.erasing and 0 < lv.flash.busy_left < 400):
+            return
+        saved.update({reg: em.reg(reg) for reg in CALL_REGS})
+        trace.append("arrived")
+        em.uc.reg_write(UC_ARM_REG_R0, message)
+        em.uc.reg_write(UC_ARM_REG_LR, status_read | 1)
+        em.uc.reg_write(UC_ARM_REG_PC, em.rom.names["hci_send_2_host"] | 1)
+    e.probe(status_read, arrive)
+    e.probe(e.elf.addr("suotar_send_mem_info_update_req"), lambda _em: trace.append("block done")
+            if trace and trace[-1] != "block done" else None)
+    lv.flash.erase_polls = 500
+    lv.upload(make_image(3000, seed="client"), stop=lambda: "arrived" in trace)
+    c.run(500)
+    i = trace.index("arrived") if "arrived" in trace else 0
+    check("the peer disconnects during an erase: handled after the block, the scheduler does not"
+          " run inside it", trace[i:i + 3]
+          == ["arrived", "block done", "disconnect"] and not nested, f"{trace[i:i + 4]}, nested {len(nested)}")
+    check("... session closed, flash in deep power-down, nothing refused",
+          e.u8(active) == 0 and e.u8(mem_dev) == 0x14 and lv.flash.dpd and not e.resets
+          and e.u16(e.elf.addr("ffw_refused")) == refused,
+          f"dpd {lv.flash.dpd}, refused +{e.u16(e.elf.addr('ffw_refused')) - refused}")
+
+
+def scenario_client_upload():
+    print("\n== a client uploads an image and reboots ==")
+    lv = Live()
+    e, c, h = lv.e, lv.client, lv.hdl
+    sts = lv.upload(make_image(3000, seed="client"))
+    check("the upload completes", sts[:1] == [0x10] and sts[-1:] == [0x02],
+          st_names(sts))
+    c.write(h["mem_dev"], struct.pack("<I", 0x13000000))
+    st = lv.statuses()
+    check("... and locks the receiver", st == [0x19], st_names(st))
+    c.write(h["mem_dev"], struct.pack("<I", 0xFD000000))
+    c.run(200)
+    check("REBOOT: no reset before the disconnect", not e.resets, str(e.resets))
+    with e.reset_expected():
+        c.disconnected()
+        c.loop.run_until(e.now_us + 50_000, stop=lambda em: em.resets)
+    d = select_boot_bank(lv.flash)
+    check("the disconnect brings the reset, flash awake, and the new image boots", len(e.resets) == 1
+          and not e.dpd_at_reset[0][1] and d.bank == 2 and d.headers[2].version == "9.9.9-emu",
+          f"{e.resets}, {d}")
+    ops = [op for op in lv.flash.log if op.kind in ("program", "erase", "wrsr")]
+    outside = [op for op in ops if op.kind == "wrsr" or op.addr < WIN[0] or op.addr + op.length > WIN[1]]
+    check("nothing written outside our bank's window", ops and not outside, f"{len(ops)} operations")
 
 
 def scenario_img_end_base():
@@ -390,7 +873,7 @@ def scenario_img_end_base():
     s1 = rx.mem_dev(0xFE000000)
     check("complete transfer but a wrong mem_base_add: IMG_END refused (APP_ERROR), no program",
           sts[-1] == 0x02 and s1 == [0x09] and not rx.outside_window()
-          and rx.refused() == rx.refused0 and locked(rx) == 0,
+          and rx.refused() == rx.refused0 and rx.field("suota_secure_lock") == 0,
           f"{st_names(s1)}, refused +{rx.refused() - rx.refused0}")
     rx.finish()
 
@@ -524,6 +1007,16 @@ def scenario_premature_end():
 def scenario_gpio_map():
     print("\n== GPIO map other than the board's SPI pins ==")
     bad = 0x20212223                            # P2_3/P2_2/P2_1/P2_0 (P2_0 = strap pin)
+    rx = Rx("gpio-at-end")
+    rx.upload(make_image(3000, seed="gpio"), block=240, img_end=False)
+    rx.gpio_map(bad)
+    ev0, n_ops = len(rx.e.events), len(rx.ops())
+    s = rx.mem_dev(0xFE000000)
+    modes = [ev for ev in rx.e.events[ev0:] if ev[0] == "mode" and ev[1] == 2]
+    check("map changed after the last block: IMG_END refused (INVAL_MEM_TYPE), no P2 pin"
+          " reconfigured, no valid flag", s == [0x08] and not modes and len(rx.ops()) == n_ops
+          and rx.flash.data[BANK_B + 2] != 0xAA, f"{st_names(s)}, P2 mode changes {len(modes)}")
+    rx.finish()
     rx = Rx("gpio-wrapped")
     rx.mem_dev(0x13000000)
     rx.gpio_map(bad)
@@ -725,7 +1218,7 @@ def scenario_wrappers():
     rx = Rx("wrappers")
     e = rx.e
     r0 = rx.refused()
-    rc = fcall(e, "__wrap_spi_flash_block_erase", BANK_B, 0x20) & 0xFF
+    rc = fcall(e, "__wrap_spi_flash_block_erase_no_wait", BANK_B, 0x20) & 0xFF
     check("sector erase of our own bank outside a session: refused (-3)", rc == 0xFD and not rx.ops())
     buf = e.alloc(16)
     e.write(buf, b"\x00" * 16)
@@ -735,28 +1228,58 @@ def scenario_wrappers():
     rc = fcall(e, "__wrap_spi_flash_page_program", buf, BANK_A + 2, 1) & 0xFF
     check("1-byte program of the stock validflag: refused", rc == 0xFD and not rx.ops())
     got = e.alloc(4)
-    e.write(got, b"\xff\xff\xff\xff")
-    rc = fcall(e, "__wrap_spi_flash_write_data", buf, PRODUCT_HDR, 0, got) & 0xFF
+
+    def sized(name, data, addr, n) -> tuple[int, int]:
+        """read_data or write_data: the return code and all 32 bits of *actual_size."""
+        e.w32(got, 0xFFFFFFFF)
+        return fcall(e, f"__wrap_spi_flash_{name}", data, addr, n, got) & 0xFF, e.u32(got)
+
+    rc, n = sized("write_data", buf, PRODUCT_HDR, 0)
     check("zero-length write_data: no-op (OK, nothing sent, never an erase)",
-          rc == 0 and not rx.ops() and e.u16(got) == 0, f"rc {rc}")
-    for addr, n in ((0x7FFFF, 2), (0x80000, 1), (0xFFFFFFF0, 0x20)):
-        rc = fcall(e, "__wrap_spi_flash_read_data", buf, addr, n, got) & 0xFF
-        check(f"read {addr:#x}+{n} beyond 0x80000 refused (driver length clamp underflow)",
-              rc == 0xFD and e.u16(got) == 0)
+          rc == 0 and not rx.ops() and n == 0, f"rc {rc}, actual {n:#x}")
+    # sizes have 32 bits: the low 16 of the last one alone would be a good read
+    for addr, size in ((0x7FFFF, 2), (0x80000, 1), (0xFFFFFFF0, 0x20), (0x7FFF0, 0x10010)):
+        rc, n = sized("read_data", buf, addr, size)
+        check(f"read {addr:#x}+{size:#x} beyond 0x80000 refused (driver length clamp underflow)",
+              rc == 0xFD and n == 0, f"rc {rc:#x}, actual {n:#x}")
     dg = rx.diag()
     check("DIAG: refusals counted, last = read beyond 0x80000 (op 6)",
           rx.refused() - r0 == 6 and dg["last_op"] == OP_READ, f"+{rx.refused() - r0} {dg['last_op_name']}")
     fcall(e, "app_flash_open")                  # wake the flash (it sleeps between accesses)
-    rc = fcall(e, "__wrap_spi_flash_read_data", buf, 0x7FFF0, 16, got) & 0xFF
-    check("read of the last 16 bytes allowed", rc == 0 and e.u16(got) == 16
+    rc, n = sized("read_data", buf, 0x7FFF0, 16)
+    check("read of the last 16 bytes allowed", rc == 0 and n == 16
           and e.read(buf, 16) == bytes(rx.flash.data[0x7FFF0:0x80000]), f"rc {rc}")
     fcall(e, "app_flash_close")
     cfg = e.elf.addr("spi_flash_cfg_env")
+    r0, n = rx.refused(), len(rx.flash.opcodes)
+    rc = fcall(e, "__wrap_spi_flash_configure_memory_protection", 0) & 0xFF
+    check("protection NONE: OK, no flash command, not counted", rc == 0 and rx.refused() == r0
+          and len(rx.flash.opcodes) == n, f"rc {rc:#x}, refused +{rx.refused() - r0}")
+    for k, v in enumerate((0x04, 0x1C, 0xFF), 1):
+        rc = fcall(e, "__wrap_spi_flash_configure_memory_protection", v) & 0xFF
+        check(f"protection {v:#04x}: refused (-3) and counted, no flash command", rc == 0xFD
+              and rx.refused() == r0 + k and len(rx.flash.opcodes) == n,
+              f"rc {rc:#x}, refused +{rx.refused() - r0}")
     small = e.alloc(12)
     e.write(small, struct.pack("<BxxxII", 1, 0xEF3012, 0x40000))
     fcall(e, "__wrap_spi_flash_configure_env", small)
     check("configure_env(chip_size 0x40000) keeps 0x80000", e.u32(cfg + 8) == 0x80000,
           f"{e.u32(cfg + 8):#x}")
+
+    # the same for writes, which only a session allows; the data is the image in SysRAM
+    rx.mem_dev(0x13000000)
+    fcall(e, "app_flash_open")
+    r0, n_ops = rx.refused(), len(rx.ops())
+    for size in (0x10010, 0x10000):         # the low 16 bits: 16 bytes in the window, none
+        rc, n = sized("write_data", SYSRAM_BASE, WIN[1] - 0x1000, size)
+        check(f"write {WIN[1] - 0x1000:#x}+{size:#x} in a session, beyond the window: refused, nothing"
+              " programmed", rc == 0xFD and n == 0 and len(rx.ops()) == n_ops, f"rc {rc:#x}, actual {n:#x}")
+    rc, n = sized("write_data", SYSRAM_BASE, WIN[0], 0x10010)
+    check(f"write {WIN[0]:#x}+0x10010 in a session, inside the window: programmed to the last byte",
+          rc == 0 and n == 0x10010 and sum(op.length for op in rx.ops()[n_ops:]) == n
+          and rx.refused() == r0 + 2, f"rc {rc:#x}, actual {n:#x}, refused +{rx.refused() - r0}")
+    fcall(e, "app_flash_close")
+    rx.mem_dev(0xFF000000)
     rx.finish()
 
     fl = build_flash(JEDEC_W25X20CL)
@@ -767,7 +1290,7 @@ def scenario_wrappers():
           e.u32(e.elf.addr("spi_flash_cfg_env") + 8) == 0x80000)
     names = sorted(n for n in e.elf.symbols if n.startswith("__wrap_spi_flash"))
     print(f"    linked wrappers: {', '.join(names)} (chip erase, status/config register,"
-          " protection, power-mode, bare WREN wrappers are not linked: nothing references them;"
+          " power-mode, bare WREN wrappers are not linked: nothing references them;"
           " fw/tools/check_flash_wrap.py proves no code reaches the real functions)")
     rx.finish()
 
@@ -854,6 +1377,14 @@ def main():
     print(f"  flash layout {EMU_LAYOUT}: stock @ {BANK_A:#x}, ours @ {BANK_B:#x}, window "
           f"{WIN[0]:#x}-{WIN[1]:#x}")
     scenario_positive()
+    scenario_bank_choice()
+    scenario_header_marks()
+    scenario_versions()
+    scenario_same_image()
+    scenario_slow_erase()
+    scenario_write_lengths()
+    scenario_connection_errors()
+    scenario_attribute_info()
     scenario_bad_bank()
     scenario_end_without_data()
     scenario_img_end_base()
@@ -867,6 +1398,12 @@ def main():
     scenario_preconditions()
     scenario_wrappers()
     scenario_dump()
+    if new_emu(elf_payload(our_elf()), None).rom is None:
+        print("\n  [SKIP] the whole stack with a client: needs the ROM dump")
+    else:
+        scenario_client()
+        scenario_client_disconnect()
+        scenario_client_upload()
     scenario_real_dump()
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

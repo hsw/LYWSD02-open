@@ -8,9 +8,10 @@
  *   offsetN  64-byte image header + code
  * Image header (app_suotar.h image_header_t / mkimage):
  *   0 'p' 'Q' | 2 validflag (0xAA) | 3 imageid | 4 code_size (u32) | 8 CRC32 (u32)
- *   12 version[16] | 28 timestamp (u32) | 32 encryption | 33..63 reserved[31] (0xFF:
- *   SUOTA erases the sector and writes the header from a 0xFF-filled buffer; mkimage
- *   also writes 0xFF).
+ *   12 version[16] | 28 timestamp (u32) | 32 encryption | 33..63 reserved[31], 0xFF in a
+ *   fresh image. mkimage writes 0x00 into byte 33, which fw/tools/fix_image_header.py
+ *   repairs in the file; whatever a peer uploads, fw/sdk-edits/05 makes the receiver store
+ *   0xFF there.
  * The bootloader CRC covers only the code, so programming header bytes keeps it valid. */
 #ifndef BOOT_GUARD_LOGIC_H
 #define BOOT_GUARD_LOGIC_H

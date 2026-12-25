@@ -314,15 +314,26 @@ refuses such an upload unless byte 30 bit6 is set and bit7 clear (it waits up to
 the background check to report). Further receiver rules (SUOTA layer, `fw/app/suota_guard.c`): `IMG_END`
 only after the complete image arrived in an open session **and** the receiver's base
 address is the start of our bank window (proves the header block went into our bank);
-after an `IMG_END` that completed an image (XOR checksum 0), every
-further `MEM_DEV` except `REBOOT` is refused with status `0x19` LOCKED until the device
-reboots (SDK 6.0.24 secure lock: a second session cannot re-erase the image just
-validated); other memory types (`0x14`,
+other memory types (`0x14`,
 I2C, SysRAM patch modes) are refused; the GPIO map must be the board's SPI pins
-(`0x05060300`); a block that would only carry the trailing XOR byte is handled without
+(`0x05060300`) at every block and at `IMG_END`; a block that would only carry the trailing
+XOR byte is handled without
 a flash access. A disconnect
 during an unfinished upload ends the session explicitly: receiver state cleared,
-firewall window closed, flash back to deep power-down.
+firewall window closed, flash back to deep power-down. One that arrives while a sector is
+being erased is handled after the block: the erase is waited for.
+
+The receiver itself (the SDK's) locks after an `IMG_END` that wrote the valid flag: every
+further `MEM_DEV` except `REBOOT`, and every write to `GPIO_MAP`, `PATCH_LEN` and
+`PATCH_DATA`, gets status `0x19` LOCKED until the device reboots, so a second session cannot
+erase the image just validated. After a checksum error or a valid flag that could not be
+written there is no lock, and a new upload can start.
+
+The version of an uploaded image is not checked: an older one, the stock one and one with any
+other text are accepted (only an image with the version **and** the time stamp of the one in
+the target bank is refused, status `0x15`). A version is not signed, so a check would keep out
+nobody. The 31 reserved bytes of the image header are stored as `0xFF` whatever the peer sent:
+the boot guard keeps its marks there.
 
 DIAG (format 4; format 3 = bytes 0..27 with byte 0 = 3, format 2 = bytes 0..23 with
 byte 0 = 2, format 1 = bytes 0..11 with byte 0 = 1):
@@ -940,7 +951,8 @@ mutating driver function that is linked is wrapped (the build fails otherwise).
 
 | Operation | Rule |
 |---|---|
-| chip erase, status/config register write, memory protection, power mode, bare write-enable | always refused |
+| chip erase, status/config register write, power mode, bare write-enable | always refused |
+| memory protection | "none", which the SUOTA receiver asks for with every block: OK, nothing is sent and nothing is counted. Any other value: refused. The build stops if the driver is configured to write the status register for it |
 | erase (page, 4 KB sector, 32/64 KB block) | only during an active SUOTA session, only inside the window (the erased range is aligned as the flash aligns it) |
 | program (page program, write_data, fill) | zero length: no-op (never an erase). In a SUOTA session: inside the window. Otherwise: one byte, boot-guard rule (bit-clear in our own 64-byte header: valid flag or bytes 33–62) |
 | read | only inside 0..0x7FFFF |
@@ -967,14 +979,15 @@ What is covered where:
 | Hazard | SUOTA layer (`suota_guard.c`) | Firewall (`flash_fw.c`) |
 |---|---|---|
 | `IMG_END` before any image data | refused (status 0x09): base address ≠ our window start | anything outside the window is refused |
-| second session after a completed image (no lock in 6.0.12) | refused, status 0x19 LOCKED, until reboot | — |
+| second session after a completed image | the SDK's lock, before this layer: status 0x19 LOCKED until reboot | — |
 | invalid bank number | refused at `MEM_DEV` (status 0x11), receiver reset | anything outside the window is refused |
+| disconnect while a sector is erased (the receiver would run the kernel's scheduler meanwhile, close the session in the middle of a block and leave the flash out of deep power-down) | — | the erase without waiting waits all the same |
 | erase running past the end of the image | — | refused when the sector is outside the window; inside it only the target bank |
 | image the bootloader cannot load (code > 0x16000) or longer than the window | refused at the header block (status 0x13) before any erase | the window ends at offset + 0x17000 |
 | last block holding only the XOR byte | completed without any flash access (CRC update, `CMP_OK`) | zero-length program = no-op |
 | `IMG_END` without a complete transfer | refused (status 0x09), receiver reset | — |
 | invalid memory type / patch modes | refused (status 0x08) | — |
-| foreign GPIO map (would reconfigure other pins) | refused (status 0x08) | — |
+| foreign GPIO map (would reconfigure other pins) | refused at a block and at `IMG_END` (status 0x08) | — |
 | upload while the fallback is unproven | refused at `MEM_DEV` (self-OTA preconditions; `0x20` while the CRC check has no result) | — |
 | disconnect mid-upload | session ended, receiver reset, flash to deep power-down | window closed |
 | any other code (ours, SDK) writing outside the rules | — | refused and counted |
@@ -996,12 +1009,14 @@ stops if the hash does not match:
 | Finding | Fix |
 |---|---|
 | H1 XTAL16M OTP trim lost after the first sleep (LPCBARESDK-706) | fixed in the SDK: `xtal16m_calibration_check()` records the active trim whatever set it |
-| H2 peer write offset ≠ 0 → `ASSERT_ERROR` (watchdog reset) in `custs1_task.c` | edit 01: ATT error Invalid Offset |
-| M1 GAPC command error → `ASSERT_ERROR` (races the SUOTA reboot disconnect) | edit 02: `ASSERT_WARNING` (LPCBARESDK-1159) |
+| H2 write offset ≠ 0 → `ASSERT_ERROR` (watchdog reset) in `custs1_task.c` | no peer gets there: only a prepared write has an offset, and `app_gatt.c` answers every attribute info request, which the stack sends first, with an error |
+| M1 GAPC command error → `ASSERT_ERROR` (races the SUOTA reboot disconnect) | edit 02: `ASSERT_WARNING` for every status (LPCBARESDK-1159). The SDK lets only a disconnect with 0x43 pass; this ROM reports 0x9C when ours races the peer's |
 | M2 uninit retention area zeroed at every reset | edit 03: the area is outside the zero table; `check_ram_layout.py` |
 | M3 RAM retention sized from the code end only | `CFG_CUSTOM_SCATTER_FILE` + all blocks retained (`#error` otherwise); `check_ram_layout.py` checks every RAM section and the stack against the retained blocks and prints what the SDK's automatic sizing would have done |
-| M4/U5 no secure lock after IMG_END | `suota_guard.c` (status 0x19) |
-| L1 `suotar_task.c` reads 4/2 value bytes whatever the write length | edit 04: exact lengths, offset 0 |
+| M4/U5 no secure lock after IMG_END | fixed in the SDK: `SUOTAR_SECURE_LOCK_FEATURE` (`#error` otherwise; status 0x19) |
+| L1 `suotar_task.c` reads 4/2 value bytes whatever the write length | edit 04: exact lengths, for `MEM_DEV`, `GPIO_MAP`, `PATCH_LEN` and the status configuration (ATT error `0x0D`) |
+| the receiver stores the reserved header bytes as the peer sent them, and the boot guard would take them for its marks | edit 05: `0xFF`. It also takes out the `#warning` about the bank selection, which we need |
+| the receiver runs the kernel's scheduler while the flash erases | `flash_fw.c`: the erase is waited for |
 | L4 `attm_db_128.c` 32-attribute limit | `_Static_assert(CUSTS1_IDX_NB <= 32)` (17 FULL, 22 with DUMP, 12 MINIMAL) |
 
 **Resets and deep power-down.** Renesas AN-B-010 warns that a software or watchdog

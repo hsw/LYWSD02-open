@@ -6,9 +6,10 @@
  *             spi_flash_write_data_buffer, spi_flash_page_fill, spi_flash_fill
  *             (+ the _dma variants when CFG_SPI_DMA_SUPPORT is defined)
  *   refused:  spi_flash_chip_erase, spi_flash_chip_erase_forced, spi_flash_write_status_reg,
- *             spi_flash_write_status_config_reg, spi_flash_configure_memory_protection,
- *             spi_flash_set_power_mode, spi_flash_set_write_enable,
- *             spi_flash_write_enable_volatile
+ *             spi_flash_write_status_config_reg, spi_flash_set_power_mode,
+ *             spi_flash_set_write_enable, spi_flash_write_enable_volatile
+ *   protect:  spi_flash_configure_memory_protection: "no protection" is answered with OK and
+ *             does nothing, any other value is refused
  *   size:     spi_flash_configure_env, spi_flash_auto_detect, spi_flash_enable,
  *             spi_flash_enable_with_autodetect: the driver's chip_size is always
  *             FFW_CHIP_SIZE (0x80000). Auto-detection may know a smaller part, or fail
@@ -71,6 +72,12 @@ WRAPPED(write_enable_volatile);
 WRAPPED(read_data_dma);
 WRAPPED(page_program_dma);
 WRAPPED(write_data_dma);
+#endif
+
+/* With this option the driver would write the status register: inside spi_flash_enable*(),
+ * where --wrap does not reach, and the wrapper below would report a success that is none. */
+#if defined (CFG_SPI_FLASH_MEM_PROTECT_USING_STATUS_REG1)
+#error "CFG_SPI_FLASH_MEM_PROTECT_USING_STATUS_REG1 bypasses the flash firewall"
 #endif
 
 /* ---- state ---------------------------------------------------------------------------- */
@@ -192,11 +199,16 @@ int8_t __wrap_spi_flash_block_erase(uint32_t address, spi_flash_op_t erase_op)
     return __real_spi_flash_block_erase(address, erase_op);
 }
 
+/* Waits all the same. The one caller, the SUOTA receiver, would poll the flash and run the
+ * kernel's scheduler meanwhile, in the middle of its block handler. A disconnect handled
+ * there closes the session: the flash is busy and does not take the power-down command, which
+ * nobody repeats, and the receiver goes on with base address 0. With the erase done, its
+ * first look at the status finds the flash ready and the scheduler is not run. An erase that
+ * never ends does not get that far: the driver gives up after 2,000,000 status reads, 8 s of
+ * SPI clocks alone, and the watchdog, which nothing feeds here, resets the chip after 2 s. */
 int8_t __wrap_spi_flash_block_erase_no_wait(uint32_t address, spi_flash_op_t erase_op)
 {
-    if (check_erase(address, ffw_erase_size((uint8_t)erase_op)) != FFW_ALLOW)
-        return refuse(FFW_OP_ERASE, address);
-    return __real_spi_flash_block_erase_no_wait(address, erase_op);
+    return __wrap_spi_flash_block_erase(address, erase_op);
 }
 
 /* ---- wrappers: program ----------------------------------------------------------------- */
@@ -344,7 +356,7 @@ int8_t __wrap_spi_flash_read_data_dma(uint8_t *rd_data_ptr, uint32_t address,
 }
 #endif
 
-/* ---- wrappers: always refused ----------------------------------------------------------- */
+/* ---- wrappers: refused ------------------------------------------------------------------ */
 
 int8_t __wrap_spi_flash_chip_erase(void)
 {
@@ -368,9 +380,12 @@ int8_t __wrap_spi_flash_write_status_config_reg(uint32_t data)
     return refuse(FFW_OP_REG_WRITE, 0);
 }
 
+/* The SUOTA receiver asks for "no protection" with every block. The real function does nothing
+ * then (without the option refused above), and a refusal would only fill the counters. */
 int8_t __wrap_spi_flash_configure_memory_protection(uint8_t data)
 {
-    (void)data;
+    if (data == SPI_FLASH_MEM_PROT_NONE)
+        return SPI_FLASH_ERR_OK;
     return refuse(FFW_OP_REG_WRITE, 0);
 }
 

@@ -153,15 +153,16 @@ SUOTA_WRAP := app_suotar_read_mem app_suotar_img_hdlr
 EXTRA_LDFLAGS += $(foreach f,$(FLASH_WRAP) $(SUOTA_WRAP),-Wl,--wrap=$(f))
 
 # --- SDK fixes applied at build time to copies in $(OUT_DIR)/gen/sdk (mk/sdk.mk) ----
-#   01 custs1_task.c: a peer-supplied write offset gets ATT "invalid offset" instead of
-#      ASSERT_ERROR (= watchdog reset in production)
 #   02 app_task.c: every error completion of a GAPC command is ASSERT_WARNING, not
-#      ASSERT_ERROR (the SDK tolerates only a disconnect with "command disallowed")
+#      ASSERT_ERROR (= watchdog reset in production). The SDK tolerates only a disconnect
+#      with 0x43; the ROM answers one that races the peer's with 0x9C
 #   03 ldscript_DA14585_586.lds.S: copy and zero table lengths in words, as the start-up
 #      code reads them; retention_mem_area_uninit (app_diag.c reset-cause marks) and the
 #      stack below the bootloader's RAM; size and overlap checks
-#   04 suotar_task.c: MEM_DEV/GPIO_MAP/PATCH_LEN writes of the wrong length or with an
-#      offset are refused (the task read 4/2 value bytes whatever was written)
+#   04 suotar_task.c: writes of the wrong length to MEM_DEV, GPIO_MAP, PATCH_LEN and the
+#      status configuration are refused (the task read 4/2 value bytes whatever was written)
+#   05 app_suotar.c: the reserved bytes of an uploaded image header are stored as 0xFF (the
+#      boot guard keeps its marks there); no #warning about the bank selection
 SDK_EDITS := $(sort $(wildcard $(FW_ROOT)/sdk-edits/*.edit))
 
 include $(FW_ROOT)/mk/sdk.mk

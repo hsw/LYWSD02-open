@@ -50,8 +50,9 @@ else off. Each test prints one line naming the mode, e.g.
 
 All suites pass in both modes on FULL and MINIMAL. Their ROM use is limited to the
 compiler helpers (`memcmp`, `__aeabi_uidiv`, `__aeabi_idiv`, `__ARM_common_switch8`,
-`__aeabi_memset`), which run natively in ROM mode. Two suites go further: `test_rom.py` runs
-the BLE stack, and `test_bootloader.py` its start-up. `tools/verify.sh` runs every suite in
+`__aeabi_memset`), which run natively in ROM mode. Three suites go further: `test_rom.py` runs
+the BLE stack, `test_suota_fw.py` too with a connected client (`fwboard.Client`), and
+`test_bootloader.py` its start-up. `tools/verify.sh` runs every suite in
 the default mode and again with `LYWSD02_ROM=off`.
 
 `LYWSD02_ROM_TRACE=1` (stderr) or `=<file>` logs every entry into a ROM function: native
@@ -88,7 +89,7 @@ The tests exit with status 0 only if every check passes.
 | `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_rtc.py`, `test_meas.py` and `test_eink_panels.py` |
 | `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
 | `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
-| `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop` |
+| `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop`, and `Client`, a connected central: ATT requests to the ROM's server, no radio and no L2CAP |
 | `fwstatus.py` | decoders for BOOT_STATUS (format 1/2) and DIAG (format 1/2/3/4) |
 | `test_boot_guard.py` | boot-guard scenarios over persistent flash, fault injection, survived gating |
 | `test_bootloader.py` | the clock's own bootloader against `bootloader_model.py`, then our image from its reset vector: power-on, watchdog resets, rollback |
@@ -109,7 +110,7 @@ The tests exit with status 0 only if every check passes.
 | Mask ROM, ROM mode | the verified dump runs natively at `0x07F00000–0x07F1FFFF` (`0x07F20000–0x07FBFFFF`, the OTP window and the return magic stay trapped as in off mode). See "ROM mode in detail" |
 | SysRAM at address 0 | opt-in `Emu.map_remap0()`: SysRAM is shown at `0x00000000` as well (the chip remaps address 0 to SysRAM after boot), so a NULL-pointer access lands in `0x07FC0000 + addr`; writes through it are recorded in `Emu.remap0_writes`. Without it address 0 is unmapped and such an access stops the run |
 | Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write ends the run as a reset (see "Chip resets"). **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value; `Emu.status_bits` (opt-in) names bits that always read as set, e.g. a clock-ready flag. **GP_ADC_CTRL_REG**: a conversion is over at once, with the result 0 |
-| SPI flash | `SpiNorFlash` (every transaction's opcode is also kept in `opcodes`): `9F`, `90`, `05`, `06`/`04`, `01` (logged), `02` page program (AND semantics, wraps within the 256-byte page), `20/52/D8/60/C7` erase, `03`/`0B` read, `B9` deep power-down, `AB` release (+ RES ID). In deep power-down every command except `AB` is ignored and logged, and MISO reads `0xFF`. Programs and erases take effect when CS goes high and are logged with their address ranges. After a write operation the status register reports BUSY for one read, which exercises the driver's polling. JEDEC: `856013` (an unknown 4-Mbit ID, P25Q40H) or `EF3012` (W25X20CL) |
+| SPI flash | `SpiNorFlash` (every transaction's opcode is also kept in `opcodes`): `9F`, `90`, `05`, `06`/`04`, `01` (logged), `02` page program (AND semantics, wraps within the 256-byte page), `20/52/D8/60/C7` erase, `03`/`0B` read, `B9` deep power-down, `AB` release (+ RES ID). In deep power-down every command except `AB` is ignored and logged, and MISO reads `0xFF`. Programs and erases take effect when CS goes high and are logged with their address ranges. After a write operation the status register reports BUSY for one read (`busy_polls`; `erase_polls` for longer erases), which exercises the driver's polling; until then every other command is ignored and logged. JEDEC: `856013` (an unknown 4-Mbit ID, P25Q40H) or `EF3012` (W25X20CL) |
 | BLE core `0x40000000` | off mode: plain RAM. ROM mode: `rommodel.BleCore` (see below) |
 | Not modelled | interrupts/NVIC (the ROM-mode main loop calls `rwble_isr` itself), SysTick, timers, sleep, clocks, radio, I2C, ADC, UART output (I2C is plain registers: I2C enable never reads back, so the HAL's bounded handshake fails and the drivers report "no answer"; `i2cmodel.py` is an opt-in model. ADC: no input values, see GP_ADC_CTRL_REG above) |
 | Guard (both modes) | a peripheral or BLE register (the SPI flash controller excepted: it is a modelled device) read 200 000 times with the same value and no MMIO write in between stops the run with `PollingLoop`; a call that uses up its instruction budget (`max_insns`, 20 M) raises `EmuError`. Both messages name the PC and its symbol (ROM symbol in ROM mode, else the ELF function), e.g. `MMIO polling loop: pc=0x7f0c8be (ROM ea_time_get_slot_rounded+0x6) read 0x400000fc = 0x1 200000 times`. `Emu.call(timeout_s=…)` adds a wall-clock limit |
@@ -337,24 +338,40 @@ Each call goes either through the wrapper the SUOTAR task reaches (`__wrap_app_s
 SUOTA layer + firewall) or through the plain SDK name (only the firewall). The status
 hook in `user_app.c` (guard stop, bank forcing, firewall window), `app_read_image_headers`,
 `app_flash_write_data`, `app_set_image_valid_flag` and the flash driver all run for real.
+The lock and the write lengths are checked in front of that. Those scenarios send messages: to
+the application's SUOTAR handlers (`TaskRx`), to the SUOTAR profile task and to the GAPC
+handlers (`Gatt`), with the kernel's message functions stubbed.
 
 | Scenario | Real receiver (firewall only) | Wrapped (SUOTA layer) |
 |---|---|---|
 | valid 5 KB upload | — | completes, erases/programs only in `[0x20000, 0x36000)`, boots from bank 2 |
+| a valid image in the other bank, the peer asks for bank 0, 1 or 2 | — | the image lands in our own bank and boots; no status register write, nothing refused |
+| header with byte 33 = `0x00` / with all attempts used | — | the reserved bytes are stored as `0xFF`; the next boot runs the image, no rollback |
+| an image that is in the target bank already | — | refused at the header block (`0x15`), no erase, no program; accepted with another time stamp |
+| versions `0.0.0.1`, `0097`, 16 characters without an end | — | accepted, boot |
+| flash busy for 500 status reads after an erase | — | every erase is waited for, the kernel's scheduler never runs; after a disconnect the flash is in deep power-down |
 | a bank number that does not exist, then `IMG_END` | refused, nothing reaches the flash | `MEM_DEV` refused (`0x11`), state reset; `IMG_END` refused (`0x09`), no flash op |
 | `IMG_END` without any image data | nothing reaches the flash | `IMG_END` refused (`0x09`), no flash op |
 | `IMG_END` base check: complete transfer, wrong base address | — | `IMG_END` refused (`0x09`), no program |
-| secure lock: second `MEM_DEV` after a completed image | — | `0x13…`, `IMG_END`, `SERVICE_EXIT` all get `0x19` LOCKED, no flash op; an `IMG_END` with a CRC error does not lock |
+| secure lock after a completed image (messages) | — | `0x13…`, `IMG_END`, `SERVICE_EXIT`, `GPIO_MAP`, `PATCH_LEN`, `PATCH_DATA` all get `0x19` LOCKED and change nothing, `REBOOT` passes; an `IMG_END` with a CRC error or with a valid flag that cannot be written does not lock |
+| writes of every wrong length (messages) | — | `0x0D` for `MEM_DEV`, `GPIO_MAP`, `PATCH_LEN` and the status configuration; the application hears nothing |
+| GAPC commands that end with an error (messages) | — | `DISCONNECT` with `0x43` and `0x9C` and two others: no reset; the planned reboot follows the disconnect indication |
+| attribute info requests | — | an error for each of the 256 indexes |
 | image ending exactly at the end of our window | nothing from that address on changes | the upload completes and boots |
 | image ending on a sector boundary inside our bank | an erase inside our bank is allowed | — |
 | link lost mid-upload | stale SDK state + real handler: firewall refuses | `user_app_disconnect`: receiver reset, window closed, flash in deep power-down; later block/`IMG_END` refused |
 | premature `IMG_END` | CRC error (or a partial image marked valid inside our window: the bootloader's CRC check rejects it) | refused (`0x09`) |
-| foreign GPIO map (P2_x) | the SDK reconfigures P2_0..P2_3 as SPI | refused (`0x08`) before any pin change |
+| foreign GPIO map (P2_x) | the SDK reconfigures P2_0..P2_3 as SPI | refused (`0x08`) before any pin change, at a block and at `IMG_END` |
 | background CRC check, instruction budgets | — | `MEM_DEV` before the check finished → `0x20` NOT_READY, receiver reset, no flash op, the check (re)started; each check step < 400 000 instructions (≈ 110 000 for 2 KB); the whole `MEM_DEV` wrapper call < 50 000 instructions (≈ 9 600; the synchronous CRC took 8.4 M, ≈ 0.9 s, and dropped the link); a changed other-bank header voids the cached result (NOT_READY, re-check); same budgets on the real dump layout |
 | preconditions | — | other bank CRC broken / not bootable → session forced into that free bank (after such a session the free bank's CRC result is gone: NOT_READY until re-checked); our own CRC broken with a free other bank / own bank unknown → `MEM_DEV` refused (`0x09`), no session; bank 1 requested → forced to bank 2 |
 
-Plus the firewall wrappers called directly (writes outside a session, stock validflag,
-zero-length write = no-op, reads past `0x80000` refused as op 6, `configure_env` /
+In ROM mode the whole firmware also runs with a connected client (`fwboard.Client`): short
+writes, a disconnect that arrives in the middle of an erase, an upload up to the reboot.
+
+Plus the firewall wrappers called directly (writes outside a session, stock validflag, memory
+protection: "none" is OK, anything else refused and counted,
+zero-length write = no-op, reads past `0x80000` refused as op 6, sizes above 16 bits judged and
+reported whole, `configure_env` /
 `auto_detect` keep `chip_size` 0x80000 on a W25X20CL), and the DUMP handlers (MINIMAL, or
 a build with DUMP): flash/ROM/OTP/register regions, bounds statuses 1/2/3, status 4 while
 a SUOTA session is open, and only `03`/`05`/`9F`/`AB`/`B9` flash commands.

@@ -161,10 +161,12 @@ def main():
 
     if a.sdk_source:
         src = open(a.sdk_source, errors="replace").read()
-        defined = set(re.findall(r"^(?:int8_t|int32_t|void|uint32_t)\s+(spi_flash_\w+)\s*\(", src, re.M))
+        defined = set(re.findall(r"^(?:int8_t|int32_t|void|uint32_t|bool)\s+(spi_flash_\w+)\s*\(", src, re.M))
         mutating = {d for d in defined if re.search(
             r"erase|program|write|fill|protect|power_mode|status_reg|config_reg|"
-            r"configure_env|auto_detect|enable|read_data", d)}
+            # not spi_flash_power_down(), which our code uses; the deeper mode and the switch
+            # of the supply pin are not for this board
+            r"configure_env|auto_detect|enable|read_data|ultra_deep|power_pin", d)}
         missing = sorted(mutating - set(funcs))
         for m in missing:
             if m in syms:

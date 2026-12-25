@@ -70,7 +70,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 
 import i2cmodel as im
 from emu_core import dwarf_lookup, pack_struct
-from fwboard import build_id, is_minimal, our_elf
+from fwboard import build_id, default_handler, is_minimal, msg_handler, our_elf
 from i2cmodel import Bm8563, DwI2c, Shtc3
 from test_recovery import ATT_ERR_APP_ERROR, PERIPH_T, RESULTS, Unit, check, finish
 
@@ -281,20 +281,10 @@ class Bench:
                        CUSTS1_TASK if em.arg(0) == IDX["TASK_ID_CUSTS1"] else 0xFF)
         self.r.call("app_gatt_db_ready")
 
-    def _handler(self, table: int, size: int, msg: str) -> int:
-        """The function for a message in a handler table of `size` bytes."""
-        e, m = self.e, self.msg["ke_msg_handler"]
-        entry, = (a for a in range(table, table + size, m["__size__"][0])
-                  if e.u16(a + m["id"][0]) == IDX[msg])
-        return e.u32(entry + m["func"][0])
-
     def _custs1(self, msg: str):
         """The message with the parameters in self.param for the profile task."""
-        e, h = self.e, self.msg["ke_state_handler"]
-        default = e.elf.addr("custs1_default_handler")
-        size = e.u16(default + h["msg_cnt"][0]) * self.msg["ke_msg_handler"]["__size__"][0]
-        e.call(self._handler(e.u32(default + h["msg_table"][0]), size, msg), IDX[msg],
-               self.param, CUSTS1_TASK, IDX["TASK_GATTC"])
+        self.e.call(default_handler(self.e, self.msg, "custs1_default_handler", IDX[msg]), IDX[msg],
+                    self.param, CUSTS1_TASK, IDX["TASK_GATTC"])
 
     def _deliver(self):
         """The messages sent so far reach their tasks (connection index 0), first in, first
@@ -314,7 +304,7 @@ class Bench:
     def _gapc(self, msg: str, state: int, param: int):
         """A message of the connection (index 0) for the SDK's application task."""
         table = "app_gap_process_handlers"
-        func = self._handler(self.e.elf.addr(table), self.e.elf.size(table), msg)
+        func = msg_handler(self.e, self.msg, self.e.elf.addr(table), self.e.elf.size(table), IDX[msg])
         self.e.rom_impl("ke_state_get", lambda _em: state)
         self.e.rom_impl("ke_state_set", lambda _em: None)
         self.r.call(func, 0, param, 0, IDX["TASK_ID_GAPC"])

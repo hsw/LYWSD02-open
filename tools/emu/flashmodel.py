@@ -17,6 +17,8 @@ Commands: 9F JEDEC ID, 90 REMS, AB release from deep power-down (+ RES ID), B9 d
 power-down, 05 RDSR, 06 WREN, 04 WRDI, 01 WRSR (logged, value stored), 02 page program,
 20/52/D8 erase 4K/32K/64K, 60/C7 chip erase, 03 read, 0B fast read. In deep power-down
 every command except AB is ignored (and logged) and MISO is not driven (reads 0xFF).
+While a program or an erase runs (counted in status reads) every command except 05 is ignored
+in the same way, deep power-down included.
 Programs and erases take effect when CS goes high, like a real part.
 
 Run this file to self-test the model: `uv run --script tools/emu/flashmodel.py`.
@@ -61,6 +63,7 @@ class SpiNorFlash:
     rems: int | None = None
     res_id: int | None = None
     busy_polls: int = 1          # status reads that still report BUSY after a write op
+    erase_polls: int | None = None  # the same after an erase, if it is to take longer
     uid: int = 0x0102A1B2C3D4E5F6  # 0x4B unique ID, synthetic, wire byte 0 = bits 63..56
     data: bytearray = field(default=None)
     log: list[FlashOp] = field(default_factory=list)
@@ -82,6 +85,8 @@ class SpiNorFlash:
         self._resp_pos = 0
         self.cs_transactions = 0
         self.opcodes: list[int] = []      # first byte of every CS transaction, in order
+        self.on_erase_poll = None         # called at every status read during an erase
+        self.erasing = False           # what it is busy with, if it is
 
     # ---- pin level interface ------------------------------------------------------------
     def set_cs(self, level: int):
@@ -104,6 +109,8 @@ class SpiNorFlash:
     # ---- protocol ------------------------------------------------------------------------
     def _status(self) -> int:
         busy = 1 if self.busy_left > 0 else 0
+        if busy and self.erasing and self.on_erase_poll:
+            self.on_erase_poll()
         if self.busy_left > 0:
             self.busy_left -= 1
         return busy | (0x02 if self.wel else 0) | (self.status_extra & 0xFC)
@@ -119,7 +126,7 @@ class SpiNorFlash:
             if op == 0xAB and i >= 4:
                 return self.res_id
             return UNDRIVEN
-        if i == 0:
+        if i == 0 or (self.busy_left > 0 and op != 0x05):
             return UNDRIVEN
         if op == 0x9F:
             j = (self.jedec >> 16, (self.jedec >> 8) & 0xFF, self.jedec & 0xFF)
@@ -161,6 +168,9 @@ class SpiNorFlash:
             else:
                 self.log.append(FlashOp("ignored", detail=f"cmd {op:02X} ({len(c)} B) ignored in deep power-down"))
             return
+        if self.busy_left > 0 and op != 0x05:
+            self.log.append(FlashOp("ignored", detail=f"cmd {op:02X} ({len(c)} B) ignored while busy"))
+            return
         if op == 0xB9:
             self.dpd = True
             self.log.append(FlashOp("power", detail="B9: deep power-down"))
@@ -174,7 +184,7 @@ class SpiNorFlash:
             if self.wel and len(c) >= 2:
                 self.status_extra = c[1] & 0xFC
                 self.log.append(FlashOp("wrsr", detail=f"WRSR ({len(c) - 1} B)"))
-                self.busy_left = self.busy_polls
+                self.busy_left, self.erasing = self.busy_polls, False
             else:
                 self.log.append(FlashOp("refused", detail="WRSR without WEL"))
             self.wel = False
@@ -211,7 +221,7 @@ class SpiNorFlash:
                                 "(WRAPPED in page)" if wrap else "",
                                 bytes(before), bytes(after), payload))
         self.wel = False
-        self.busy_left = self.busy_polls
+        self.busy_left, self.erasing = self.busy_polls, False
 
     def _erase(self, c: bytearray):
         op = c[0]
@@ -229,7 +239,8 @@ class SpiNorFlash:
         self.data[start:start + n] = b"\xff" * n
         self.log.append(FlashOp("erase", start, n, f"cmd {op:02X}"))
         self.wel = False
-        self.busy_left = self.busy_polls
+        self.busy_left = self.busy_polls if self.erase_polls is None else self.erase_polls
+        self.erasing = True
 
     # ---- host-side helpers (drive the SPI protocol, as a ROM/bootloader would) ----------
     def transaction(self, out: bytes, n_in: int = 0) -> bytes:
@@ -330,14 +341,21 @@ def wire_cs(emu, flash: SpiNorFlash, port: int = 0, pin: int = 3):
 # ------------------------------------------------------------------------------------
 
 def _selftest():
+    def wait(polls=1):
+        for busy in [1] * polls + [0]:
+            assert f.transaction(b"\x05", 1)[0] & 1 == busy
+
     f = SpiNorFlash(size=0x80000)
     assert f.transaction(b"\x9f", 3) == bytes.fromhex("856013")
     assert f.transaction(b"\x90\x00\x00\x00", 2) == bytes.fromhex("8512")
     f.transaction(b"\x06")
     f.transaction(b"\x02\x00\x01\x00" + bytes([0x0F, 0xF0]))
+    assert f.spi_read(0x100, 1) == b"\xff" and f.log[-1].kind == "ignored"      # still busy
+    wait()
     assert f.data[0x100:0x102] == bytes([0x0F, 0xF0])
     f.transaction(b"\x06")
     f.transaction(b"\x02\x00\x01\x00" + bytes([0xF3, 0x3F]))          # AND semantics
+    wait()
     assert f.data[0x100:0x102] == bytes([0x03, 0x30])
     f.transaction(b"\x02\x00\x01\x00\x00")                           # no WEL: refused
     assert f.data[0x100] == 0x03 and f.log[-1].kind == "refused"
@@ -351,7 +369,11 @@ def _selftest():
     f.release_dpd()
     assert not f.dpd and f.spi_read(0x100, 1) == b"\x03"
     f.transaction(b"\x06")
+    f.erase_polls = 3
     f.transaction(b"\x20\x00\x01\x23")
+    f.transaction(b"\xb9")
+    assert not f.dpd                                                  # ignored while busy
+    wait(3)
     assert f.data[0:0x1000] == b"\xff" * 0x1000
     assert [op.kind for op in f.writes()] == ["program", "program", "erase"]
 

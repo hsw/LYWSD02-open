@@ -1,5 +1,10 @@
-# An error completion of a GAPC command is not fatal: warn instead of asserting. The SDK
-# itself tolerates one case only, a disconnect with the status "command disallowed".
+# An error completion of a GAPC command is not fatal: warn instead of asserting (an assert is
+# a watchdog reset in a production image). It is the vendor's own workaround for
+# LPCBARESDK-1159, which is open in SDK 6.0.24.
+# The SDK tolerates one case only, a disconnect with the status 0x43. That does not make this
+# edit unnecessary: when the disconnect that REBOOT asks for races the one of the peer, the
+# ROM of this chip answers with 0x9C (LL_ERR_COMMAND_DISALLOWED). The link goes down anyway,
+# and the planned reboot follows the disconnect indication.
 target: sdk/app_modules/src/app_common/app_task.c
 sha256: b80b7848f1db541dde5ee739e80e36c76e66e90c979ffa97d77aaaffb317df6c
 @replace 310

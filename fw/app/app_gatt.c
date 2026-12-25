@@ -484,7 +484,10 @@ void app_gatt_handle_msg(uint16_t msgid, void const *param, uint16_t dest_id,
 #endif
 
     case CUSTS1_ATT_INFO_REQ: {
-        /* prepared (long) writes are not supported */
+        /* Prepared (long) writes are not supported, and this answer has to stay an error:
+         * the stack asks here for each of them, and success would let any peer send a write
+         * with an offset, which the SDK's custs1_task.c answers with a fatal assert, a
+         * watchdog reset. */
         struct custs1_att_info_req const *req = (struct custs1_att_info_req const *)param;
         struct custs1_att_info_rsp *rsp = KE_MSG_ALLOC(CUSTS1_ATT_INFO_RSP, src_id, TASK_APP,
                                                        custs1_att_info_rsp);

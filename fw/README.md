@@ -66,10 +66,10 @@ than 90112 B (`MAX_CODE_SIZE` in `mk/sdk.mk`): the bootloader loads the code to 
 applies each script to a copy of the SDK file in `<OUT_DIR>/gen/sdk/`, and the build uses the
 copy (it prints `EDIT <file>`). A script holds line numbers, the SHA-256 of the file it was
 written for and our replacement lines, never SDK text; a different SDK file stops the build. The
-SDK tree is never modified. 01 `custs1_task.c` (peer write offset → ATT error instead of a
-watchdog reset), 02 `app_task.c` (GAPC command error → warning, LPCBARESDK-1159), 03
+SDK tree is never modified. 02 `app_task.c` (GAPC command error → warning, LPCBARESDK-1159), 03
 `ldscript_common.lds.S` (the uninit retention area is not zeroed, and moves below the stack, out
-of the bootloader's RAM), 04 `suotar_task.c` (exact SUOTA value lengths). Details:
+of the bootloader's RAM), 04 `suotar_task.c` (exact SUOTA value lengths), 05 `app_suotar.c` (reserved
+bytes of an uploaded image header stored as 0xFF). Details:
 `../docs/behaviour.md` "SDK fixes".
 
 Outputs in `fw/out/` (`fw/out-min/lywsd02-rec.*` for MINIMAL):
@@ -149,7 +149,7 @@ docker run --rm -v "$PWD":/work lywsd02-build make -C /work/fw/app/test gatt-min
 bootloader: headers ≥ 0x2000, ≤ 0x40000, Xiaomi data 0x36000–0x7FFFF; SUOTA target
 choice; a way back on every accepted layout), `flash_fw_logic.c` (firewall
 windows and verdicts, no write ever into 0x36000–0x7FFFF), `suota_guard_logic.c` (MEM_DEV/IMG_END/block
-decisions, IMG_END base address, secure lock), `recovery_logic.c` (window, HOLD,
+decisions, IMG_END base address and GPIO map), `recovery_logic.c` (window, HOLD,
 debounce, survive/clean timing on a simulated clock, crash record and counter rules,
 advert AD, guard step), DIAG format 4, hardware record and dump bounds. `gatt`/`gatt-min` check the linked attribute table (both variants; `OUT=`/`OUT_MIN=`
 select another build): the default FULL image must have no DUMP characteristics, MINIMAL

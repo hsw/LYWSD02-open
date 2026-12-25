@@ -1,8 +1,0 @@
-# A write with a non-zero offset (prepared / long write) from a peer must not reach an
-# assert, which is a watchdog reset in a production image. Answer "invalid offset".
-target: sdk/ble_stack/profiles/custom/custs/src/custs1_task.c
-sha256: 91c770622389e9445369711e04d65ddcd956d971a91d554bc0413595d76f841e
-@replace 597
-    // [fw] peer-supplied offset: refuse it instead of asserting (Core spec: Invalid Offset)
-    if (status == ATT_ERR_NO_ERROR && param->offset != 0)
-        status = ATT_ERR_INVALID_OFFSET;

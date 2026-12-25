@@ -18,7 +18,7 @@
 #define APP_DIS_MODEL_NB_STR            "DA14585"
 #define APP_DIS_MODEL_NB_STR_LEN        DIS_STRLEN(APP_DIS_MODEL_NB_STR)
 
-/* SDK version; ours is in the image header and in the DIAG characteristic */
+/* SDK version; ours is only in the image header (no characteristic reports it) */
 #define APP_DIS_SW_REV_STR              SDK_VERSION
 #define APP_DIS_SW_REV_STR_LEN          DIS_STRLEN(APP_DIS_SW_REV_STR)
 #define APP_DIS_FIRM_REV_STR            SDK_VERSION

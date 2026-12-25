@@ -193,12 +193,13 @@ ifneq ($(words $(sort $(SDK_EDITED))),$(words $(SDK_EDITS)))
   $(error SDK_EDITS: every edit script needs its own "target: sdk/..." file ($(SDK_EDITED)))
 endif
 
+# (-Wno-extra: the copies lie below fw/, but -Wextra there is for our own code)
 define SDK_EDIT_RULE
 $(SDK_EDIT_DIR)/$(2): $(SDK_ROOT)/$(2) $(1) $(SDK_EDIT_TOOL)
 	@mkdir -p $$(dir $$@)
 	@echo "  EDIT $$(notdir $$@) ($$(notdir $(1)))"
 	@python3 -I $(SDK_EDIT_TOOL) $(1) $(SDK_ROOT)/$(2) $$@
-$(OBJ_DIR)$(SDK_EDIT_DIR)/$(basename $(2)).o: CFLAGS += $$(SDK_WARN_QUIET) -I$(SDK_ROOT)/$(patsubst %/,%,$(dir $(2)))
+$(OBJ_DIR)$(SDK_EDIT_DIR)/$(basename $(2)).o: CFLAGS += $$(SDK_WARN_QUIET) -Wno-extra -I$(SDK_ROOT)/$(patsubst %/,%,$(dir $(2)))
 endef
 $(foreach e,$(SDK_EDITS),$(eval $(call SDK_EDIT_RULE,$(e),$(call sdk_edit_target,$(e)))))
 

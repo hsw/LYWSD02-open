@@ -8,7 +8,10 @@
  *   bootable and our own bank passes its CRC check); refused with status NOT_READY 0x20
  *   while this boot's background CRC check has no result for a bank that decides (it is
  *   then restarted; the host retries).
- * - IMG_END (0xFE): refused (0x09) unless a session is open and the whole image arrived.
+ * - IMG_END (0xFE): refused (0x09) unless a session is open and the whole image arrived;
+ *   refused (0x08) if GPIO_MAP is not the board's flash pins.
+ * - After a completed image the receiver itself refuses everything but REBOOT with status
+ *   0x19 until the reboot (SUOTAR_SECURE_LOCK_FEATURE): that does not reach these wrappers.
  * - REBOOT (0xFD), SERVICE_EXIT (0xFF): passed; every other MEM_DEV value: refused (0x08).
  * - PATCH_DATA block: refused when no session of ours is open or GPIO_MAP is not the
  *   board's flash pins; the first block (image header) is refused (status INVAL_IMG_SIZE
@@ -29,12 +32,5 @@ void suota_guard_disconnected(void);
 
 /* A receiver session is open (MEM_DEV accepted, not yet ended). */
 bool suota_guard_session_open(void);
-
-/* MEM_DEV command byte of the last refused request (0 = none), for logs/diagnostics. */
-uint8_t suota_guard_last_refusal(void);
-
-/* SUOTA is locked until reboot: an IMG_END completed an image in this boot, so every
- * further MEM_DEV except REBOOT is refused with status 0x19 (SDK 6.0.24 secure lock). */
-bool suota_guard_locked(void);
 
 #endif

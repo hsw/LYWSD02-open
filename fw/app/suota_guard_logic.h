@@ -24,7 +24,6 @@
 #define SG_ST_APP_ERROR        0x09u
 #define SG_ST_INVAL_IMG_BANK   0x11u
 #define SG_ST_INVAL_IMG_SIZE   0x13u
-#define SG_ST_LOCKED           0x19u    /* SDK 6.0.24 SUOTAR_LOCKED_ERR */
 /* ours, outside the SDK range: the CRC check of the banks has not finished in this boot
  * (SG_PRE_NOT_READY); nothing was touched, retry in a few seconds */
 #define SG_ST_NOT_READY        0x20u
@@ -73,20 +72,13 @@ enum {
 sg_verdict_t sg_mem_dev(uint32_t mem_dev, bool session_active, uint32_t img_idx,
                         uint32_t image_len, uint8_t precond);
 
-/* IMG_END, second condition (checked by the glue after sg_mem_dev() passed): the
- * receiver's mem_base_add must be the start of our SUOTA window, i.e. the first block
- * (image header) was processed into our bank. Returns SG_PASS or SG_REFUSE with SG_ST_APP_ERROR. */
-sg_verdict_t sg_img_end_base(uint32_t mem_base_add, uint32_t win_lo, uint32_t win_hi);
-
-/* Secure lock (SDK 6.0.24 SUOTAR_SECURE_LOCK_FEATURE, missing in 6.0.12): after an
- * IMG_END that completed an image, every further MEM_DEV command except REBOOT is
- * refused with SG_ST_LOCKED until the device reboots, so a second session in the same
- * boot cannot erase the bank that was just validated. Checked before sg_mem_dev(). */
-sg_verdict_t sg_lock_check(bool locked, uint32_t mem_dev);
-
-/* Whether an IMG_END that sg_mem_dev()/sg_img_end_base() passed locks SUOTA: the SDK then
- * marks the image valid unless the running XOR checksum is non-zero (CRC error). */
-bool sg_img_end_locks(uint32_t crc_calc);
+/* IMG_END, further conditions (checked by the glue after sg_mem_dev() passed). The SDK sets
+ * up the pins of the GPIO map once more before it writes the valid flag, and the peer may
+ * have changed the map after the last block: it must be the board's (SG_ST_INVAL_MEM_TYPE,
+ * as for a block). The receiver's mem_base_add must be the start of our SUOTA window, i.e.
+ * the first block (image header) was processed into our bank (SG_ST_APP_ERROR). */
+sg_verdict_t sg_img_end(uint32_t gpio_map, uint32_t mem_base_add, uint32_t win_lo,
+                        uint32_t win_hi);
 
 /* Largest code_size the bootloader can load (BG_MAX_CODE_SIZE, boot_guard_logic.h:
  * the Xiaomi bootloader runs from SysRAM 0x07FD6000 and loads the code to 0x07FC0000). */

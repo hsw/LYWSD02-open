@@ -37,7 +37,8 @@ from pathlib import Path
 from typing import Callable
 
 from bootloader_model import CODE_OFFSET
-from emu_core import REPO, SYSRAM_BASE, POR_TIMER_REG, Emu, ElfImage
+from emu_core import (POR_TIMER_REG, REPO, RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu, ElfImage,
+                      dwarf_lookup)
 from flashmodel import Da14585Spi, SpiNorFlash, wire_cs
 
 # LYWSD02_ELF / LYWSD02_IMG override the build under test (e.g. a frozen copy)
@@ -189,6 +190,22 @@ def fcall(e: Emu, name: str, *args: int) -> int:
     return e.call(e.elf.addr(name), *args)
 
 
+def msg_handler(e: Emu, structs: dict, table: int, size: int, msg_id: int) -> int:
+    """The function for a message in a handler table of `size` bytes. structs: from the DWARF,
+    with ke_msg_handler."""
+    m = structs["ke_msg_handler"]
+    entry, = (a for a in range(table, table + size, m["__size__"][0])
+              if e.u16(a + m["id"][0]) == msg_id)
+    return e.u32(entry + m["func"][0])
+
+
+def default_handler(e: Emu, structs: dict, name: str, msg_id: int) -> int:
+    """The same in the default handler `name` of a profile task (ke_state_handler)."""
+    m, at = structs["ke_state_handler"], e.elf.addr(name)
+    size = e.u16(at + m["msg_cnt"][0]) * structs["ke_msg_handler"]["__size__"][0]
+    return msg_handler(e, structs, e.u32(at + m["msg_table"][0]), size, msg_id)
+
+
 def count_insns(e: Emu, fn: Callable[[], int]) -> tuple[int, int]:
     """Run fn() (one or more Emu.call()s) and count the instructions it executes, ROM
     included; returns (fn's result, count). The code hook is removed afterwards (it slows
@@ -288,3 +305,123 @@ class MainLoop:
                 self.isr_calls += 1
                 e.call(self.isr)
             self.steps += 1
+
+
+class Host:
+    """ROM mode: the kernel's messages at the BLE host of the running firmware."""
+    IDS: tuple[str, ...] = ()               # enumerators of the system library: self.ids
+    KE_MSG_HDR = 12                         # next, id, destination, source, length
+
+    def __init__(self, e: Emu, loop: MainLoop):
+        self.e, self.loop = e, loop
+        _, self.ids = dwarf_lookup(e.elf.path, ("system_library_585_586.c",), enumerators=self.IDS)
+        self.rom = e.rom.names
+
+    def run(self, ms: int = 50):
+        self.loop.run_until(self.e.now_us + 1000 * ms)
+
+    def message(self, mid: str, dst: int, src: int, param: bytes) -> int:
+        """A new message with these parameters; the address of its parameters."""
+        p = self.e.call(self.rom["ke_msg_alloc"] | 1, self.ids[mid], dst, src, len(param))
+        self.e.write(p, param)
+        return p
+
+    def header(self, param: int) -> tuple[int, int, int, int]:
+        """Id, destination, source and length of the message with its parameters at `param`."""
+        return struct.unpack("<4H", self.e.read(param - self.KE_MSG_HDR + 4, 8))
+
+    def sent_pdu(self, param: int, n: int) -> tuple[int, bytes]:
+        """Channel and PDU (the ROM's unpacked form) of an L2CC_PDU_SEND_REQ."""
+        return self.e.u16(param + 4), self.e.read(param + 6, n - 6)     # after: offset, length, channel
+
+    def disconnect_message(self) -> int:
+        """Disconnection Complete, the peer ended the connection: the argument for the ROM's
+        hci_send_2_host()."""
+        return self.message("HCI_EVENT", 0, 0x05, struct.pack("<BxHBx", 0, 0, 0x13))
+
+    def disconnected(self):
+        """The peer ended the connection: the event is queued, not yet handled."""
+        self.e.call(self.rom["hci_send_2_host"] | 1, self.disconnect_message())
+
+
+class Client(Host):
+    """ROM mode: a central connected to the running firmware (conidx 0), after
+    system_init_native() and a MainLoop run that got to advertising. The ROM's ATT server, the
+    SDK's profile tasks and the application run natively. What is below ATT does not: the
+    connection and its end are HCI events put in where the controller hands them to the host,
+    a request is the message the L2CAP task sends to GATTC when a PDU has arrived, and a PDU
+    that ATT hands to L2CAP is taken here and confirmed at once as sent.
+
+    PDUs that go in are in the ROM's unpacked form (l2cc_pdu.h): the fields are aligned and a
+    value has its length in front. Those that come out are kept in the same form."""
+
+    IDS = ("HCI_LE_EVENT", "HCI_EVENT", "L2CC_PDU_RECV_IND", "L2CC_PDU_SEND_REQ",
+           "L2CC_PDU_SEND_RSP", "TASK_GATTC", "TASK_L2CC")
+    ATT_CHANNEL = 0x0004
+    ERROR_RSP, NOTIFICATION = 0x01, 0x1B
+
+    def __init__(self, e: Emu, loop: MainLoop):
+        super().__init__(e, loop)
+        self.out: list[bytes] = []          # PDUs sent, without the notifications
+        self.notified: list[tuple[int, bytes]] = []             # (handle, value)
+        e.probe(self.rom["ke_msg_send"], self._l2cap)
+
+    def _l2cap(self, e: Emu):
+        param = e.arg(0)
+        mid, dst, src, n = self.header(param)
+        if mid != self.ids["L2CC_PDU_SEND_REQ"]:
+            return
+        channel, pdu = self.sent_pdu(param, n)
+        if channel != self.ATT_CHANNEL:
+            pass                            # the clock's request for other connection parameters
+        elif pdu[0] == self.NOTIFICATION:
+            handle, size = struct.unpack_from("<HH", pdu, 2)
+            self.notified.append((handle, pdu[6:6 + size]))
+        else:
+            self.out.append(pdu)
+        # the same message goes back as the confirmation: status, code of the PDU
+        e.write(param - self.KE_MSG_HDR + 4,
+                struct.pack("<4H", self.ids["L2CC_PDU_SEND_RSP"], src, dst, n))
+        e.write(param, struct.pack("<BB", 0, pdu[0]))
+
+    def connect(self):
+        """LE Enhanced Connection Complete: we are the slave, interval 30 ms, timeout 5 s."""
+        event = struct.pack("<BBHBB6s6s6sHHHBx", 0x0A, 0, 0, 1, 0, bytes(range(1, 7)), bytes(6),
+                            bytes(6), 24, 0, 500, 0)
+        self.e.call(self.rom["hci_send_2_host"] | 1, self.message("HCI_LE_EVENT", 0, 0x3E, event))
+        self.run()
+
+    def post(self, pdu: bytes):
+        """A PDU has arrived: queued, not yet handled."""
+        self.e.call(self.rom["ke_msg_send"] | 1, self.message(
+            "L2CC_PDU_RECV_IND", self.ids["TASK_GATTC"], self.ids["TASK_L2CC"],
+            struct.pack("<5H", 0, 0, 0, len(pdu), 4) + pdu))
+
+    def request(self, pdu: bytes, ms: int = 50) -> bytes | None:
+        """The answer to a request, None if there is none."""
+        self.out.clear()
+        self.post(pdu)
+        self.run(ms)
+        assert len(self.out) <= 1, self.out
+        return self.out[0] if self.out else None
+
+    def attributes(self) -> dict[int, bytes]:
+        """handle -> UUID (2 or 16 bytes, LSB first) of the whole database."""
+        found, h = {}, 1
+        while (r := self.request(struct.pack("<BxHH", 0x04, h, h)))[0] != self.ERROR_RSP:
+            size, = struct.unpack_from("<H", r, 2)      # handle and UUID
+            found[h], h = r[6:4 + size], h + 1
+        return found
+
+    @staticmethod
+    def write_req(handle: int, value: bytes, command: bool = False) -> bytes:
+        return struct.pack("<BxHH", 0x52 if command else 0x12, handle, len(value)) + value
+
+    @staticmethod
+    def error(answer: bytes | None) -> int | None:
+        """The ATT status of an answer: 0 for a good one, None for no answer."""
+        return None if answer is None else answer[4] if answer[0] == Client.ERROR_RSP else 0
+
+    def write(self, handle: int, value: bytes) -> int | None:
+        """A write request; its ATT status, None without an answer."""
+        return self.error(self.request(self.write_req(handle, value)))

@@ -1403,33 +1403,23 @@ static void test_suota_guard(void)
     CHECK(v.action == SG_REFUSE);
     v = sg_mem_dev(0xFE000000u, true, 70620, 70620, SG_PRE_OK);
     CHECK(v.action == SG_PASS);
-    /* IMG_END also needs mem_base_add = our window start (checked below) */
-    /* secure lock after a completed IMG_END: only REBOOT passes */
-    v = sg_lock_check(false, 0x13000000u);
+    /* IMG_END also needs mem_base_add = our window start and the board's pins */
+    v = sg_img_end(SG_GPIO_MAP_BOARD, 0x20000, 0x20000, 0x36000);
     CHECK(v.action == SG_PASS);
-    v = sg_lock_check(true, 0x13000000u);
-    CHECK(v.action == SG_REFUSE && v.status == SG_ST_LOCKED);
-    v = sg_lock_check(true, 0x13000002u);
-    CHECK(v.action == SG_REFUSE && v.status == SG_ST_LOCKED);
-    v = sg_lock_check(true, 0xFE000000u);
-    CHECK(v.action == SG_REFUSE);
-    v = sg_lock_check(true, 0xFF000000u);
-    CHECK(v.action == SG_REFUSE);
-    v = sg_lock_check(true, 0xFD000000u);
-    CHECK(v.action == SG_PASS);
-    CHECK(sg_img_end_locks(0) && !sg_img_end_locks(1) && !sg_img_end_locks(0x80));
-    v = sg_img_end_base(0x20000, 0x20000, 0x36000);
-    CHECK(v.action == SG_PASS);
-    v = sg_img_end_base(1, 0x20000, 0x36000);
+    v = sg_img_end(SG_GPIO_MAP_BOARD, 1, 0x20000, 0x36000);
     CHECK(v.action == SG_REFUSE && v.status == SG_ST_APP_ERROR);
-    v = sg_img_end_base(2, 0x20000, 0x36000);
+    v = sg_img_end(SG_GPIO_MAP_BOARD, 2, 0x20000, 0x36000);
     CHECK(v.action == SG_REFUSE);
-    v = sg_img_end_base(0x1F000, 0x20000, 0x36000);
+    v = sg_img_end(SG_GPIO_MAP_BOARD, 0x1F000, 0x20000, 0x36000);
     CHECK(v.action == SG_REFUSE);
-    v = sg_img_end_base(0x8000, 0x20000, 0x36000);              /* the stock bank */
+    v = sg_img_end(SG_GPIO_MAP_BOARD, 0x8000, 0x20000, 0x36000); /* the stock bank */
     CHECK(v.action == SG_REFUSE);
-    v = sg_img_end_base(0, 0, 0);                                /* window closed */
+    v = sg_img_end(SG_GPIO_MAP_BOARD, 0, 0, 0);                  /* window closed */
     CHECK(v.action == SG_REFUSE);
+    v = sg_img_end(0x20212223u, 0x20000, 0x20000, 0x36000);      /* map changed at the end */
+    CHECK(v.action == SG_REFUSE && v.status == SG_ST_INVAL_MEM_TYPE);
+    v = sg_img_end(0, 0x20000, 0x20000, 0x36000);
+    CHECK(v.action == SG_REFUSE && v.status == SG_ST_INVAL_MEM_TYPE);
     v = sg_mem_dev(0x13000000u, false, 0, 0, SG_PRE_OWN_CRC);
     CHECK(v.action == SG_REFUSE && v.status == SG_ST_APP_ERROR);
     v = sg_mem_dev(0x13000000u, false, 0, 0, SG_PRE_NO_WINDOW);

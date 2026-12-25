@@ -54,15 +54,17 @@
 #define CFG_BLE_DUPLICATE_FILTER_MAX    (10)
 
 /* ---- SUOTA receiver ---- */
-/* 1: the receiver writes to the bank in suota_image_bank, where user_app.c puts our own one.
- * At 0, the default, it would choose the older image, which is the fallback. */
+/* app/suota_guard.c stops the build if one of these has another value. */
+/* 1: the receiver writes to the bank in suota_image_bank, where user_app.c puts our own one
+ * whatever the peer asked for. At 0, the default, it would choose the older image, which is
+ * the fallback. (Written out although a development build has 1 by default.) */
 #define SUOTAR_ALLOW_BANK_SELECTION             (1)
-/* 1 (default): no upload over an image with the same version string */
+/* 1 (default): no upload of the image that the target bank holds already (same version string
+ * and same time stamp) */
 #define SUOTAR_DO_NOT_ALLOW_SAME_IMAGE          (1)
-/* 0: app/suota_guard.c already refuses a second session after a finished one (0x19) */
-#define SUOTAR_SECURE_LOCK_FEATURE              (0)
-/* 0 (default): the reboot after an upload waits for the REBOOT command */
-#define SUOTAR_SECURE_AUTO_REBOOT_TIMEOUT_MS    (0)
+/* 1 (default): after a completed image everything but REBOOT gets status 0x19 until the
+ * reboot, so that a second session cannot erase the bank that was just validated */
+#define SUOTAR_SECURE_LOCK_FEATURE              (1)
 
 /* ---- NVDS defaults ---- */
 /* Fallback address, LSB first; the one programmed in OTP at the factory wins. */

@@ -18,12 +18,19 @@
 #include "boot_guard.h"
 #include "flash_fw.h"
 
+/* What this module and user_app.c rely on in the receiver (da1458x_config_advanced.h) */
+#if SUOTAR_ALLOW_BANK_SELECTION != 1
+#error "SUOTAR_ALLOW_BANK_SELECTION must be 1: the receiver would not write to the bank we choose"
+#endif
+#if SUOTAR_SECURE_LOCK_FEATURE != 1
+#error "SUOTAR_SECURE_LOCK_FEATURE must be 1: we have no lock of our own"
+#endif
+#if SUOTAR_DO_NOT_ALLOW_SAME_IMAGE != 1
+#error "SUOTAR_DO_NOT_ALLOW_SAME_IMAGE must be 1"
+#endif
+
 void __real_app_suotar_read_mem(uint32_t mem_dev, uint32_t *mem_info);
 void __real_app_suotar_img_hdlr(void);
-
-static uint8_t sg_last_refusal __SECTION_ZERO("retention_mem_area0");
-/* set by a completed IMG_END, cleared only by a reset (retention_mem_area0 is zeroed) */
-static uint8_t sg_locked __SECTION_ZERO("retention_mem_area0");
 
 /* Drop the receiver state: no session, nothing half-done that a later IMG_END could
  * finish. app_suotar_stop() also calls our SUOTAR_END hook (closes the firewall window). */
@@ -46,14 +53,6 @@ void __wrap_app_suotar_read_mem(uint32_t mem_dev, uint32_t *mem_info)
     uint8_t pre = SG_PRE_OK;
     sg_verdict_t v;
 
-    v = sg_lock_check(sg_locked != 0u, mem_dev);
-    if (v.action != SG_PASS) {
-        /* no session is open after IMG_END: only the status goes out */
-        sg_last_refusal = cmd;
-        *mem_info = 0;
-        suotar_send_status_update_req(v.status);
-        return;
-    }
     /* the preconditions (headers + this boot's CRC results) only for a request that
      * would start a session */
     if (cmd == SG_MEM_IMG_SPI_FLASH && (mem_dev & 0xFFFFu) <= 2u) {
@@ -64,18 +63,16 @@ void __wrap_app_suotar_read_mem(uint32_t mem_dev, uint32_t *mem_info)
     v = sg_mem_dev(mem_dev, flash_fw_suota_active(), suota_state.suota_img_idx,
                    suota_state.suota_image_len, pre);
     if (v.action == SG_PASS && cmd == SG_CMD_IMG_END) {
-        /* and the image header went into our bank (not just a bank number) */
+        /* and the image header went into our bank (not just a bank number), and the pins
+         * that the receiver sets up once more are still the board's */
         uint32_t lo = 0, hi = 0;
         flash_fw_suota_window(&lo, &hi);
-        v = sg_img_end_base(suota_state.mem_base_add, lo, hi);
+        v = sg_img_end(suota_state.gpio_map, suota_state.mem_base_add, lo, hi);
     }
     if (v.action == SG_PASS) {
-        if (cmd == SG_CMD_IMG_END && sg_img_end_locks(suota_state.crc_calc))
-            sg_locked = 1u;     /* the SDK now marks the image valid: lock until reboot */
         __real_app_suotar_read_mem(mem_dev, mem_info);
         return;
     }
-    sg_last_refusal = cmd;
     arch_printf("suota: MEM_DEV 0x%08lx refused (status 0x%02x, precondition %d)\r\n",
                 (unsigned long)mem_dev, v.status, pre);
     session_kill();
@@ -132,21 +129,9 @@ bool suota_guard_session_open(void)
     return suota_state.mem_dev != SUOTAR_MEM_INVAL_DEV || flash_fw_suota_active();
 }
 
-uint8_t suota_guard_last_refusal(void)
-{
-    return sg_last_refusal;
-}
-
-bool suota_guard_locked(void)
-{
-    return sg_locked != 0u;
-}
-
 #else
 
 void suota_guard_disconnected(void) {}
 bool suota_guard_session_open(void) { return false; }
-uint8_t suota_guard_last_refusal(void) { return 0; }
-bool suota_guard_locked(void) { return false; }
 
 #endif

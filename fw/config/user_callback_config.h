@@ -40,6 +40,11 @@ static const struct default_app_operations user_default_app_operations = {
 
 static const struct app_suotar_cb user_app_suotar_cb = {
     .on_suotar_status_change = user_on_suotar_status_change,
+    /* No version check, on purpose. default_suotar_on_version_check() accepts only versions
+     * of the form x.y.z.k: it would refuse every image of ours and the stock one, and with
+     * them the way back. It also copies the version of the uploaded header without a length
+     * limit. And a version that nobody signed protects from nobody. */
+    .on_suotar_version_check = NULL,
 };
 
 /* no profile needs a database hook of ours: only the end marker */

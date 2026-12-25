@@ -38,20 +38,11 @@ sg_verdict_t sg_mem_dev(uint32_t mem_dev, bool session_active, uint32_t img_idx,
     }
 }
 
-sg_verdict_t sg_lock_check(bool locked, uint32_t mem_dev)
+sg_verdict_t sg_img_end(uint32_t gpio_map, uint32_t mem_base_add, uint32_t win_lo,
+                        uint32_t win_hi)
 {
-    if (locked && (uint8_t)(mem_dev >> 24) != SG_CMD_REBOOT)
-        return verdict(SG_REFUSE, SG_ST_LOCKED);
-    return verdict(SG_PASS, 0);
-}
-
-bool sg_img_end_locks(uint32_t crc_calc)
-{
-    return crc_calc == 0u;
-}
-
-sg_verdict_t sg_img_end_base(uint32_t mem_base_add, uint32_t win_lo, uint32_t win_hi)
-{
+    if (gpio_map != SG_GPIO_MAP_BOARD)
+        return verdict(SG_REFUSE, SG_ST_INVAL_MEM_TYPE);
     if (win_lo >= win_hi || mem_base_add != win_lo)
         return verdict(SG_REFUSE, SG_ST_APP_ERROR);
     return verdict(SG_PASS, 0);

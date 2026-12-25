@@ -1,0 +1,10 @@
+# 1. No warning that the peer may choose the bank: it may not. The receiver takes the bank
+#    from suota_image_bank, and user_app.c puts our choice there at every start.
+# 2. The reserved bytes of an uploaded image header are stored as 0xFF, whatever the peer
+#    sent. The boot guard counts its boot attempts and survived boots there and reads a zero
+#    bit as used: a header with zeros would look like failed boots and be rolled back.
+target: sdk/app_modules/src/app_suotar/app_suotar.c
+sha256: d199cd00a2f36bf6a300d4aad28ce53cd4db3ebf3d9ad6cb9f62571442940d58
+@delete 74 76
+@insert 785
+    memset(pImageHeader->reserved, 0xFF, sizeof(pImageHeader->reserved));   // [fw] boot guard marks
