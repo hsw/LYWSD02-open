@@ -169,6 +169,10 @@ void app_adv_refresh(void);
 /* recovery.c: the peripherals ran BOOT_GUARD_SURVIVE_MS; the survived mark may follow. */
 void app_guard_survive_due(void);
 
+/* An upload runs (its flash window is open), or it has ended and the client, whose REBOOT may
+ * follow, is still connected: the flash must not go into deep power-down. */
+bool app_suota_holds_flash(void);
+
 /* Connection index of the current central (valid while connected). */
 uint8_t app_conn_idx(void);
 bool    app_is_connected(void);

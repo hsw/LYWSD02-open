@@ -478,6 +478,11 @@ void user_app_adv_undirect_complete(uint8_t status)
         app_easy_gap_advertise_stop();
 }
 
+bool app_suota_holds_flash(void)
+{
+    return flash_fw_suota_active() || suota_flash_idle;
+}
+
 void user_app_disconnect(struct gapc_disconnect_ind const *param)
 {
     (void)param;                        /* only in the log line */

@@ -97,6 +97,8 @@ void app_flash_close(void)
 #if APP_FLASH_USE_DEEP_PD
     if (flash_down)
         return;      /* a status read of a sleeping flash would see a floating MISO */
+    if (app_suota_holds_flash())
+        return;      /* closed at the disconnect */
     if (spi_flash_power_down() == SPI_FLASH_ERR_OK)
         flash_down = 1;
 #endif

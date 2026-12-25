@@ -40,7 +40,8 @@
 uint32_t app_flash_open(void);
 
 /* End of an access: deep power-down if APP_FLASH_USE_DEEP_PD (idempotent: nothing is
- * sent if the flash is already down), else nothing. */
+ * sent if the flash is already down), else nothing. Nothing either while SUOTA needs the
+ * flash awake (app_suota_holds_flash()), so an access in between needs no check of its own. */
 void app_flash_close(void);
 
 /* Release the flash from deep power-down right before a reset (no size setup, no

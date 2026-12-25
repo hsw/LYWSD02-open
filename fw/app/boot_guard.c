@@ -72,8 +72,8 @@ static void flash_begin(void)
 
 static void flash_end(void)
 {
-    /* SUOTA owns the flash once it has started; after a rollback the reset follows */
-    if (!bg_suota && !bg_rolled_back)
+    /* after a rollback the reset follows; SUOTA's needs: app_flash_close() */
+    if (!bg_rolled_back)
         app_flash_close();
 }
 

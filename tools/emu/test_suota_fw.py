@@ -998,6 +998,26 @@ def scenario_client_upload():
     check("nothing written outside our bank's window", ops and not outside, f"{len(ops)} operations")
 
 
+def scenario_client_abort():
+    print("\n== a client aborts an upload before the boot is marked survived ==")
+    lv = Live()
+    e, c = lv.e, lv.client
+    blocks = []
+    lv.upload(make_image(3000, seed="client"), stop=lambda: len(blocks) == 3 or blocks.append(0))
+    awake = not lv.flash.dpd
+    ended = e.now_us
+    c.disconnected()
+    c.run(500)
+    down = lv.flash.dpd
+    checks = []
+    e.probe(e.elf.addr("boot_guard_check_step"), lambda em: checks.append(em.now_us))
+    c.loop.run_until(30_000_000)        # the guard timer, 15 s or 25 s after the reset
+    check("awake during the upload, deep power-down after the disconnect and after the check that the"
+          " guard timer starts", awake and down and ended < 15_000_000 and checks
+          and lv.flash.dpd and not e.resets,
+          f"dpd {not awake}, {down}, {lv.flash.dpd}; checks at {[t // 1000 for t in checks[:3]]} ms")
+
+
 def scenario_img_end_base():
     print("\n== IMG_END requires mem_base_add = our window start ==")
     rx = Rx("img-end-base")
@@ -1113,6 +1133,82 @@ def scenario_interrupted():
     check("our bank's header still not valid (bootloader keeps stock)",
           select_boot_bank(rx.flash).bank == 1)
     rx.finish()
+
+
+def scenario_flash_idle():
+    print("\n== flash power: awake while SUOTA needs it, in deep power-down after that ==")
+    img = make_image(6000, seed="idle")
+
+    def power_downs(rx, since):
+        return [op for op in rx.flash.log[since:] if op.kind == "power" and "B9" in op.detail]
+
+    def disconnect(rx):
+        fcall(rx.e, "user_app_disconnect", rx.e.alloc(8))
+
+    def check_banks(rx):                # as the guard timer and a NOT_READY answer do
+        fcall(rx.e, "app_guard_check_start")
+        rx.run_timers()
+
+    rx = Rx("idle-own")
+    sts = rx.mem_dev(0x13000000)
+    n = len(rx.flash.log)               # confirming the boot, before the window opens, may end in one
+    awake = [not rx.flash.dpd]
+    rx.gpio_map(GPIO_MAP_BOARD)
+    for i in range(4):
+        sts += rx.block(img[512 * i:512 * (i + 1)])
+        check_banks(rx)                 # a pending background step between two blocks
+        awake.append(not rx.flash.dpd)
+    check("upload into our bank, a background step after every block: never in deep power-down",
+          sts == [0x10] + [0x02] * 4 and all(awake) and not power_downs(rx, n),
+          f"{st_names(sts)}, awake {awake}")
+    rx.mem_dev(0x13000000)
+    rx.gpio_map(GPIO_MAP_BOARD)
+    sts = rx.block(img[:512])
+    check("... a MEM_DEV that starts it again: the same", sts == [0x02] and not rx.flash.dpd
+          and not power_downs(rx, n), st_names(sts))
+    disconnect(rx)
+    down = rx.flash.dpd
+    check_banks(rx)
+    check("link lost: deep power-down, also after the next background check", down and rx.flash.dpd,
+          f"dpd {down}, then {rx.flash.dpd}")
+    rx.finish()
+
+    # the other bank's CRC is broken: it is free. The link is lost before the first block, so its
+    # header is still there and its CRC result is the one that is missing
+    rx = Rx("idle-free", build_flash(other_crc_ok=False), win=STOCK_WIN,
+            kept=(BANK_B, BANK_B + 0x10000))
+    sts = rx.upload(img, stop_after=0)
+    disconnect(rx)
+    down = [rx.flash.dpd]
+    s = rx.mem_dev(0x13000000)
+    down.append(rx.flash.dpd)
+    disconnect(rx)
+    down.append(rx.flash.dpd)
+    rx.run_timers()
+    down.append(rx.flash.dpd)
+    check("upload into the free bank aborted, the next MEM_DEV gets NOT_READY and that client leaves:"
+          " deep power-down after each step", sts == [0x10] and s == [ST_NOT_READY] and all(down),
+          f"{st_names(s)}, dpd {down}")
+    rx.finish()
+
+    for name, end in (("idle-end", 0xFE000000), ("idle-exit", 0xFF000000)):
+        rx = Rx(name)
+        rx.upload(img, img_end=False)
+        n = len(rx.flash.log)
+        s = rx.mem_dev(end)
+        check_banks(rx)
+        if rx.e.elf.has("app_dump_request"):
+            req, out = rx.e.alloc(8), rx.e.alloc(64)
+            rx.e.write(req, struct.pack("<BIH", 0, PRODUCT_HDR, 16))
+            fcall(rx.e, "app_dump_request", req, 7)
+            while fcall(rx.e, "app_dump_next", out, 64) & 0xFFFF:
+                pass
+        awake = not rx.flash.dpd and not power_downs(rx, n)
+        disconnect(rx)
+        check(f"MEM_DEV {end:#x}, then background check and DUMP: awake until the disconnect, then deep"
+              " power-down", s == [0x02 if end == 0xFE000000 else 0x03] and awake and rx.flash.dpd,
+              f"{st_names(s)}, awake {awake}, dpd {rx.flash.dpd}")
+        rx.finish()
 
 
 def scenario_premature_end():
@@ -1527,6 +1623,7 @@ def main():
     scenario_aligned_end()
     scenario_oversize()
     scenario_interrupted()
+    scenario_flash_idle()
     scenario_premature_end()
     scenario_gpio_map()
     scenario_not_ready()
@@ -1543,6 +1640,7 @@ def main():
             check("prepared writes: no reset", False, str(ex))
         scenario_short_prepared_writes()
         scenario_client_disconnect()
+        scenario_client_abort()
         scenario_client_upload()
     scenario_real_dump()
     failed = [r for r in RESULTS if not r[1]]

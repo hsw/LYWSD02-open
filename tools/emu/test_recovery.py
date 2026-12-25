@@ -823,6 +823,31 @@ def scenario_adv_return():
     finish(u)
 
 
+def scenario_upload_aborted():
+    print("\n== an upload that ends before the boot is marked survived: flash back in deep power-down ==")
+    u = Unit("upload-aborted")
+    r = u.boot()
+    e, param, info = r.e, r.e.alloc(8), r.e.alloc(4)
+    flash, status, checks = u.dev.flash, [], []
+    e.stub(e.elf.addr("suotar_send_status_update_req"), "status", lambda em: status.append(em.arg(0) & 0xFF))
+    e.probe(e.elf.addr("boot_guard_check_step"), lambda _em: checks.append(r.now))
+    r.call("app_suotar_init")
+    r.run_until(5000)                   # the attempt bit and the check of the other bank are done
+    r.connect()
+    r.call("__wrap_app_suotar_read_mem", 0x13000000, info)
+    awake = not flash.dpd
+    r.run_until(7000)
+    awake = awake and not flash.dpd
+    r.call("user_app_disconnect", param)
+    down, n = flash.dpd, len(checks)
+    check("session open: flash awake; link lost: deep power-down", status == [0x10] and awake and down,
+          f"statuses {status}, awake {awake}, dpd {down}")
+    r.run_until(60_000)
+    check("... and also after the check that the guard timer starts later", len(checks) > n and flash.dpd,
+          f"checks at {checks[n:]} ms, dpd {flash.dpd}")
+    finish(u)
+
+
 def scenario_minimal():
     print("\n== MINIMAL: no window/HOLD/safe mode; crash counter and DIAG fields ==")
     u = Unit("minimal")
@@ -899,6 +924,7 @@ def main():
         scenario_crash_loop()
         scenario_por_and_clean()
     scenario_adv_return()
+    scenario_upload_aborted()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     print(f"build under test: {build_id()}")

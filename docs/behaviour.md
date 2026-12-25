@@ -709,8 +709,9 @@ clears VL.
   chip active until sent) only in `make UART_LOG=1` debug builds.
 * I2C and flash are only active during transfers; the SPI flash is put into deep
   power-down (0xB9) after boot-guard and diagnostic accesses (`APP_FLASH_USE_DEEP_PD`,
-  `fw/app/app_diag.h`; `make FLASH_DEEP_PD=0` leaves it in standby instead). After a
-  SUOTA session it stays awake until the disconnect, because a SUOTA reboot may follow.
+  `fw/app/app_diag.h`; `make FLASH_DEEP_PD=0` leaves it in standby instead). From the
+  start of a SUOTA session it stays awake until the disconnect, because a SUOTA reboot may
+  follow; an access of ours in between (bank check, `DUMP`) does not put it down.
 * While a central is connected the 1 s tick and the 10–20 ms connection interval cost
   far more than advertising; tools should disconnect when done.
 * Also on the power budget, not yet tuned (the full comparison with stock is in

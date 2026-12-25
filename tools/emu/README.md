@@ -403,6 +403,7 @@ handlers (`Gatt`), with the kernel's message functions stubbed.
 | image ending exactly at the end of our window | nothing from that address on changes | the upload completes and boots |
 | image ending on a sector boundary inside our bank | an erase inside our bank is allowed | — |
 | link lost mid-upload | stale SDK state + real handler: firewall refuses | `user_app_disconnect`: receiver reset, window closed, flash in deep power-down; later block/`IMG_END` refused |
+| flash power around a session, background check steps and a `DUMP` in between | — | awake from the start of the session until the disconnect, in deep power-down after it: after an aborted upload also when the background check runs later, and when a later `MEM_DEV` gets NOT_READY |
 | premature `IMG_END` | CRC error (or a partial image marked valid inside our window: the bootloader's CRC check rejects it) | refused (`0x09`) |
 | foreign GPIO map (P2_x) | the SDK reconfigures P2_0..P2_3 as SPI | refused (`0x08`) before any pin change, at a block and at `IMG_END` |
 | background CRC check, instruction budgets | — | `MEM_DEV` before the check finished → `0x20` NOT_READY, receiver reset, no flash op, the check (re)started; each check step < 400 000 instructions (≈ 110 000 for 2 KB); the whole `MEM_DEV` wrapper call < 50 000 instructions (≈ 9 600; the synchronous CRC took 8.4 M, ≈ 0.9 s, and dropped the link); a changed other-bank header voids the cached result (NOT_READY, re-check); same budgets on the real dump layout |
@@ -410,8 +411,9 @@ handlers (`Gatt`), with the kernel's message functions stubbed.
 
 In ROM mode the whole firmware also runs with a connected client (`fwboard.Client`): short
 writes, prepared writes to every attribute (refused with `0x06`, no memory kept, the next request
-is served), a disconnect that arrives in the middle of an erase, an upload up to the reboot. Prepared
-writes of every length also go in as packets of the link layer (`fwboard.Stack`).
+is served), a disconnect that arrives in the middle of an erase, an upload aborted before the
+guard timer runs out, an upload up to the reboot. Prepared writes of every length also go in as
+packets of the link layer (`fwboard.Stack`).
 
 Plus the firewall wrappers called directly (writes outside a session, stock validflag, memory
 protection: "none" is OK, anything else refused and counted,
@@ -458,7 +460,8 @@ else but the stack must be as it was, the reset mark and the crash record includ
 Scenarios (both images): advertising that ends without a connection starts again for each of the
 256 statuses, the interval of the tries when all of them fail, one timer at most, a connection
 before and after the end, the stack reset during the wait; FULL also in the recovery window and
-after a HOLD session.
+after a HOLD session. An upload whose link is lost before the survived mark: the flash is in deep
+power-down, also after the bank check that the guard timer starts later.
 
 Scenarios (FULL): layout; no peripheral access in the first 10 s, fast advert with the
 recovery AD, peripherals at 10.01 s, normal advert, survived at 25.01 s and not before;
