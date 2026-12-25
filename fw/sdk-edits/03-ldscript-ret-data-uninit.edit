@@ -10,6 +10,10 @@
 # 3. Checks: areas do not overlap, sizes stay within their limits, the stack is aligned, .data
 #    is loaded where it runs. tools/check_ram_layout.py checks the linked image once more, and
 #    that the stack has its size.
+# 4. An image file (64-byte header, then the code and .data, linked at a sector boundary) must
+#    not have a length that is a multiple of 4096: a SUOTA receiver then erases the sector after
+#    the image too, and tools/ble refuses to upload it. One word more at the end of .data
+#    avoids that. tools/fix_image_header.py checks the file.
 target: sdk/common_project_files/ldscripts/ldscript_DA14585_586.lds.S
 sha256: dec432f66c6c319e0b0f1df15294735aa16650eaae2aec602ab64c3f0d136447
 @insert 45
@@ -26,6 +30,9 @@ sha256: dec432f66c6c319e0b0f1df15294735aa16650eaae2aec602ab64c3f0d136447
         LONG ((__bss_end__ - __bss_start__) / 4)        /* [fw] words */
 @replace 121
         LONG ((__ret_data_end__ - __ret_data_start__) / 4)      /* [fw] words */
+@insert 163
+        /* [fw] the image file must not end at a flash sector boundary */
+        . = . + (((ABSOLUTE(.) + 64) % 4096 == 0) ? 4 : 0);
 @replace 216 217
     /* [fw] below RET_DATA_UNINIT, not directly above the heap */
     .stack_dummy (FW_UNINIT_BASE - STACK_SIZE) (NOLOAD) :

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the header of a freshly built .img fit the boot guard (run by `make` after mkimage).
+"""Make a freshly built .img fit the boot guard and SUOTA (run by `make` after mkimage).
 
     fix_image_header.py IMG
 
@@ -10,6 +10,11 @@ as 0x00. That reads as eight failed starts, and the image would be rolled back a
 boot. This tool sets byte 33 to 0xFF, then refuses the file if any of the bytes 33..63 is
 not 0xFF. Nothing else would notice: the CRC in the header covers the code only.
 
+It also refuses an image file whose length is a multiple of 4096. The linker script adds a
+word to such an image (sdk-edits/03), so this means that it no longer does. The SUOTA receiver
+erases each sector just before it writes into it, and at such an end it erases the sector after
+the image too; tools/ble does not upload such a file.
+
 Exit status 0 = OK, 1 = refused. Tests: test_fix_image_header.py
 """
 import sys
@@ -17,14 +22,19 @@ import sys
 HEADER_LEN = 64
 PAD_BYTE = 33           # mkimage: encryption_pad
 MARKS = range(33, 64)   # bytes the boot guard owns
+SECTOR = 4096
 
 
 def check(img):
     """What is wrong with the header, as text; empty = OK."""
     if len(img) <= HEADER_LEN or img[:2] != b"pQ":
         return ["not an image: no 64-byte header with the signature 'pQ' and code after it"]
-    return [f"header byte {i} is 0x{img[i]:02X}, not 0xFF: the boot guard would read it as used marks"
-            for i in MARKS if img[i] != 0xFF]
+    bad = [f"header byte {i} is 0x{img[i]:02X}, not 0xFF: the boot guard would read it as used marks"
+           for i in MARKS if img[i] != 0xFF]
+    if len(img) % SECTOR == 0:
+        bad.append(f"the file has {len(img)} bytes, a multiple of {SECTOR}: a SUOTA receiver would "
+                   "erase the sector after it too")
+    return bad
 
 
 def fix(img):

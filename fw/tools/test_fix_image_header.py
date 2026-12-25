@@ -63,6 +63,15 @@ class HeaderTest(unittest.TestCase):
     def test_bytes_before_the_marks_are_free(self):
         self.assertEqual(self.run_main(image(b32=0x12))[0], 0)
 
+    def test_multiple_of_a_sector(self):
+        for n in (1, 2, 14):
+            for delta, rc in ((-1, 0), (0, 1), (1, 0), (4, 0)):
+                img = image().ljust(n * 4096 + delta, b"\0")
+                with self.subTest(length=len(img)):
+                    got, err, after = self.run_main(img)
+                    self.assertEqual((got, after), (rc, img))
+                    self.assertEqual("a multiple of 4096" in err, rc == 1)
+
     def test_not_an_image(self):
         for content in (b"", image()[:64], b"xx" + image()[2:]):
             with self.subTest(length=len(content)):
