@@ -134,6 +134,8 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
   * `cbmc/bg_proofs.c`: the boot-guard properties P1 to P7 (P6 SUOTA target, P7 CRC
     result cache).
   * `cbmc/ffw_proofs.c`: the firewall properties F1 to F5.
+  * `cbmc/eink_proofs.c`: the display renderer, E1 (any state bytes, every panel map) and E2
+    (any display state). They cover the call chain that `analyzer` gives up on.
 * **coverage:** builds the host tests and every harness with gcc `--coverage` and replays
   each corpus file in its own process. It writes `reports/coverage.txt` and an HTML report,
   including the uncovered branches of `boot_guard_logic.c`.

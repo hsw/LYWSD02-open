@@ -326,12 +326,13 @@ CBMC_BG_PROOFS := proof_write_allowed proof_bit_program proof_counter proof_plan
                   proof_layout proof_boot_sequence proof_status_encode proof_suota_target \
                   proof_crc_cache
 CBMC_FFW_PROOFS := proof_ffw_check proof_ffw_window
+CBMC_EINK_PROOFS := proof_eink_map proof_eink_render
 CBMC_UNWIND ?= 130
-# $(1)=proofs $(2)=proof file and sources
+# $(1)=proofs $(2)=proof file and sources $(3)=more options
 define cbmc_run
 	@for p in $(1); do \
 	  printf '%-24s ' $$p; \
-	  $(CBMC) $(2) -I$(FW)/app --function $$p $(CBMC_CHECKS) --unsigned-overflow-check \
+	  $(CBMC) $(2) -I$(FW)/app --function $$p $(CBMC_CHECKS) --unsigned-overflow-check $(3) \
 	    --unwind $(CBMC_UNWIND) --unwinding-assertions --trace --compact-trace \
 	    > $(REPORTS)/cbmc-$$p.log 2>&1; rc=$$?; \
 	  r=$$(grep -E "^VERIFICATION (SUCCESSFUL|FAILED)" $(REPORTS)/cbmc-$$p.log || echo "NO VERDICT"); \
@@ -346,6 +347,8 @@ cbmc: fresh-cbmc
 	@echo "== $$($(CBMC) --version | head -1)"
 	$(call cbmc_run,$(CBMC_BG_PROOFS),$(QA)/cbmc/bg_proofs.c $(FW)/app/boot_guard_logic.c)
 	$(call cbmc_run,$(CBMC_FFW_PROOFS),$(QA)/cbmc/ffw_proofs.c $(FW)/app/flash_fw_logic.c $(FW)/app/boot_guard_logic.c)
+	$(call cbmc_run,$(CBMC_EINK_PROOFS),$(QA)/cbmc/eink_proofs.c $(FW)/drivers/eink/eink.c \
+	  $(FW)/drivers/eink/eink_font.c,-I$(FW)/drivers/eink -I$(FW)/hal -I$(FW)/include --conversion-check)
 	@$(QAPY) findings cbmc $(REPORTS)/cbmc.flist $(REPORTS)/cbmc.findings
 
 # One AFL++ run (H=): persistent mode via the libFuzzer entry point, fresh output dir.

@@ -13,7 +13,7 @@ flawfinder|app/user_app.c|buffer/memcpy|L2
 flawfinder|drivers/eink/eink.c|buffer/memcpy|L2
 flawfinder|lib/bthome/bthome.c|buffer/memcpy|L2
 
-# ---- gcc -fanalyzer: eink_render() has too many paths; the analyzer gives up on some of them at
-# any limit that ends in reasonable time. cppcheck, clang-tidy, the renderer tests and the fuzzer
-# `eink` cover this file.
+# ---- gcc -fanalyzer: eink_render() -> eink_map_render() has too many paths (every segment of every
+# digit doubles them); no limit helps. The proofs in cbmc/eink_proofs.c cover this call chain for
+# all inputs, and the analyzer completes the rest of the file.
 analyzer|drivers/eink/eink.c|-Wanalyzer-too-complex|not analysed completely
