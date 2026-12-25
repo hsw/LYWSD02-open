@@ -685,11 +685,14 @@ def scenario_write_often():
     # tick, which aligns the minute tick each time.
     # "time zone refused": each write puts the RTC back to second 30, so a tick aligns the
     # next one to come 30 s later.
+    # Each write asks for a display update, so one follows the other for minutes. A partial one
+    # that takes 2.4 s, just within the longest wait, halves their number and the run time.
+    slow = {**Wave().rise, "partial": 2_400}
     for name, fault, want, gap in (("refused", (SEC, 1), ATT_ERR_APP_ERROR, 60_000),
                                    ("time zone refused", (SET_REG, 1), ATT_ERR_APP_ERROR, 30_000),
                                    ("read-back refused", None, ATT_ERR_APP_ERROR, 60_000),
                                    ("accepted", None, 0, 60_000)):
-        b = Bench(f"often-{name.replace(' ', '-')}", record(2, True))
+        b = Bench(f"often-{name.replace(' ', '-')}", record(2, True), wave=Wave(slow))
         r, sht = b.r, b.e.devices.sensor
         r.run_until(WRITE_T)
         if fault:

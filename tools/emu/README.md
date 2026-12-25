@@ -30,6 +30,10 @@ uv run --script tools/emu/test_eink_panels.py    # boot, updates, sleep and lost
 uv run --script tools/emu/test_meas.py           # SHTC3 read in the e-ink job's step 1 (no busy wait), timer path
 uv run --script tools/emu/test_rtc.py            # RTC time and settings: boot, clock and units writes with bus faults, a new connection
 LYWSD02_ELF=fw/out-einktest/lywsd02-open.elf uv run --script tools/emu/test_eink_job.py   # EINK_TEST jobs (make EINK_TEST=1)
+uv run --script tools/emu/test_devices.py        # the models of the devices, seen through our firmware
+uv run --script tools/emu/test_faults.py         # a broken RTC, sensor, I2C bus or BUSY line: the rest goes on, update and rollback work
+uv run --script tools/emu/test_battery.py        # a weak battery: readings, sign, percentage, boot guard
+uv run --script tools/emu/test_day.py            # 4 h 30 min over midnight, a client, missed readings
 uv run --script tools/emu/test_rom.py            # ROM fixes in the image; native mask ROM: load, guard, kernel timer on the real path
 uv run --script tools/emu/test_sdk_fixes.py      # what those fixes do: each input with the fix and with the ROM's own code
 uv run --script tools/emu/bootloader_model.py <flash.bin>   # which bank would boot
@@ -55,7 +59,8 @@ compiler helpers (`memcmp`, `__aeabi_uidiv`, `__aeabi_idiv`, `__ARM_common_switc
 the BLE stack, `test_suota_fw.py` too with a connected client (`fwboard.Client`),
 `test_sdk_fixes.py` with packets from the link layer up, and `test_bootloader.py` its start-up. `tools/verify.sh` runs every suite in
 the default mode, and with a dump also `test_recovery.py`, `test_boot_guard.py`, `test_suota_fw.py`,
-`test_eink_diff.py`, `test_rom.py` and `test_bootloader.py` with `LYWSD02_ROM=off`.
+`test_eink_diff.py`, `test_rom.py`, `test_bootloader.py`, `test_devices.py`, `test_faults.py`,
+`test_battery.py` and `test_day.py` with `LYWSD02_ROM=off`.
 
 `LYWSD02_ROM_TRACE=1` (stderr) or `=<file>` logs every entry into a ROM function: native
 entries (`entry`), jump-table dispatches (`jt`), stubs (`stub`), and off-mode traps
@@ -78,7 +83,9 @@ LYWSD02_ELF=fw/out/lywsd02-open.elf    uv run --script tools/emu/test_bootloader
 LYWSD02_ELF=fw/out-min/lywsd02-rec.elf uv run --script tools/emu/test_bootloader.py
 ```
 
-`test_eink_diff.py` needs the FULL build (the MINIMAL build has no display code).
+`test_eink_diff.py` needs the FULL build (the MINIMAL build has no display code). The other suites
+that need a device pass with 0 checks on MINIMAL; `test_faults.py` has one check there: no device
+is touched. The percentage on the panel, in `test_battery.py`, needs a `BATT_PCT=1` build.
 
 The tests exit with status 0 only if every check passes.
 
@@ -88,7 +95,9 @@ The tests exit with status 0 only if every check passes.
 |---|---|
 | `emu_core.py` | Unicorn harness: memory map, ROM trap (off) or native ROM with BKPT stubs (ROM mode), `call()`, `probe()`, MMIO (GPIO model, register file), polling/budget guard, printf capture, ELF/DWARF symbol lookup |
 | `rommodel.py` | ROM mode: dump selection and verification, ROM symbols, trampoline decoding, patch hooks, stub tables with reasons, BLE core and patch unit register models (`uv run --script tools/emu/rommodel.py` lists trampolines and hooks) |
-| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_rtc.py`, `test_meas.py` and `test_eink_panels.py`, and without slaves by `test_recovery.py` |
+| `devices.py` | the devices of the clock, all working, on every emulated clock (`Emu.devices`): RTC, sensor, battery; the faults; `PanelBusy` + `Wave`, the BUSY line of the panel with the wake-up controller. See "The devices" |
+| `i2cmodel.py` | the chips behind `devices.py`: the DesignWare I2C master at `0x50001300` (`DwI2c`), the BM8563 RTC (`Bm8563`, `0x51`, a log of register writes) and the SHTC3 sensor (`Shtc3`, `0x70`, measurement with CRC), each with finer faults |
+| `panel.py` | the panel's side of the wire: the decoder (`decode()`: words, resets, driven pins) and `Screen`, the picture on a WF, W2 or W3 panel as text |
 | `overlay_windows.py` | puts the real words of the patch windows over the ROM dump (see "ROM mode in detail") |
 | `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
 | `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
@@ -104,8 +113,12 @@ The tests exit with status 0 only if every check passes.
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | the ROM fixes the image installs (both modes); ROM mode: dump checks, trampolines, patch unit, replaced message handlers, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
 | `test_sdk_fixes.py` | ROM mode only: the ROM fixes a client reaches before pairing (connection request, channel map update, data packet while an encryption starts, L2CAP packet in fragments), each input with the fix and with the ROM's own code; and that our application always advertises again |
-| `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins); no I2C slave answers, in one scenario the controller does not either |
+| `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins). Its harness (`Unit`, `Run`) is the one of all suites below and of the e-ink and measurement suites, but for `test_eink_diff.py` |
 | `test_rtc.py` | the RTC (`i2cmodel.Bm8563`) and the values a client writes and reads: settings record at boot, answers to clock and units writes when transfers fail, writes that repeat, an RTC that answers again (panel types WF, LN and A1; `--type N` runs every scenario on one type), the clock and units values at a new connection. Connections and writes go through the SDK's handlers (application task, CUSTS1); the ATT layer and its database in the ROM are not run, a table of stored values stands in |
+| `test_devices.py` | FULL: the models themselves: what a test sets there reaches the firmware through its real drivers, a fault looks to it as it says, `Screen` reads what the driver was told to show and finds a damaged word |
+| `test_faults.py` | FULL: a clock with a broken device, see below; MINIMAL: no device is touched |
+| `test_battery.py` | FULL: a weak battery, see below |
+| `test_day.py` | FULL: an ordinary day of the clock, see below |
 
 ## What is emulated, modelled, stubbed
 
@@ -115,14 +128,56 @@ The tests exit with status 0 only if every check passes.
 | Mask ROM `0x07F00000–0x07FBFFFF`, off mode | **not available.** A code hook traps every fetch in this range and looks up the name in the SDK `da14585_symbols.lds`. Emulated in Python: `__aeabi_(u)idiv(mod)`, `memcpy`/`memset`/`memclr`/`memcmp`, `__aeabi_uread4/uwrite4/llsl/lmul`, and Keil's `__ARM_common_switch8` (the stock jump tables). `platform_reset` acts as a reset. Every other ROM call is logged and returns 0. The window is filled with `BKPT` so that an untrapped fetch cannot run silently |
 | Mask ROM, ROM mode | the verified dump runs natively at `0x07F00000–0x07F1FFFF` (`0x07F20000–0x07FBFFFF`, the OTP window and the return magic stay trapped as in off mode). See "ROM mode in detail" |
 | SysRAM at address 0 | opt-in `Emu.map_remap0()`: SysRAM is shown at `0x00000000` as well (the chip remaps address 0 to SysRAM after boot), so a NULL-pointer access lands in `0x07FC0000 + addr`; writes through it are recorded in `Emu.remap0_writes`. Without it address 0 is unmapped and such an access stops the run |
-| Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write ends the run as a reset (see "Chip resets"). **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value; `Emu.status_bits` (opt-in) names bits that always read as set, e.g. a clock-ready flag. **GP_ADC_CTRL_REG**: a conversion is over at once, with the result 0 |
+| Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write ends the run as a reset (see "Chip resets"). **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value; `Emu.status_bits` (opt-in) names bits that always read as set, e.g. a clock-ready flag. **GP_ADC_CTRL_REG**: a conversion is over at once; the battery input gives `Emu.devices.battery_mv`, a muted input the middle of the range, any other input 0 |
+| RTC, sensor, battery, BUSY | `devices.py`, working on every clock that `fwboard.new_emu()` makes; see "The devices" |
 | SPI flash | `SpiNorFlash` (every transaction's opcode is also kept in `opcodes`): `9F`, `90`, `05`, `06`/`04`, `01` (logged), `02` page program (AND semantics, wraps within the 256-byte page), `20/52/D8/60/C7` erase, `03`/`0B` read, `B9` deep power-down, `AB` release (+ RES ID). In deep power-down every command except `AB` is ignored and logged, and MISO reads `0xFF`. Programs and erases take effect when CS goes high and are logged with their address ranges. After a write operation the status register reports BUSY for one read (`busy_polls`; `erase_polls` for longer erases), which exercises the driver's polling; until then every other command is ignored and logged. JEDEC: `856013` (an unknown 4-Mbit ID, P25Q40H) or `EF3012` (W25X20CL) |
 | BLE core `0x40000000` | off mode: plain RAM. ROM mode: `rommodel.BleCore` (see below) |
-| Not modelled | interrupts/NVIC (the ROM-mode main loop calls `rwble_isr` itself), SysTick, timers, sleep, clocks, radio, I2C, ADC, UART output (I2C is plain registers: I2C enable never reads back, so the HAL's bounded handshake fails and the drivers report "no answer"; `i2cmodel.py` is an opt-in model. ADC: no input values, see GP_ADC_CTRL_REG above) |
+| Not modelled | interrupts/NVIC (the ROM-mode main loop calls `rwble_isr` itself, `PanelBusy` the wake-up callback), SysTick, timers, sleep, clocks, radio, UART output; the timing of the I2C bus and of the ADC; the physics of the panel (ghosts, temperature); RTC contents that survive a reset: each emulated boot has new chips with a valid time |
 | Guard (both modes) | a peripheral or BLE register (the SPI flash controller excepted: it is a modelled device) read 200 000 times with the same value and no MMIO write in between stops the run with `PollingLoop`; a call that uses up its instruction budget (`max_insns`, 20 M) raises `EmuError`. Both messages name the PC and its symbol (ROM symbol in ROM mode, else the ELF function), e.g. `MMIO polling loop: pc=0x7f0c8be (ROM ea_time_get_slot_rounded+0x6) read 0x400000fc = 0x1 200000 times`. `Emu.call(timeout_s=…)` adds a wall-clock limit |
 | Stack | the image's own `__StackTop` (from the ELF), so emulated calls do not overwrite the retained sections |
 | Peripheral access trace | `Emu.mmio_log` (optional): every register access outside the SPI controller and the GPIO model |
 | Stubbed SysRAM functions | ours: `arch_printf` (captured; absent in MINIMAL / NO_PRINTF builds), `patch_func` (ROM patch unit; off mode only, it runs natively in ROM mode), `hal_delay_us/ms` (recorded, the fake clock advances; absent in MINIMAL), `platform_reset_func` (reset); in `test_suota_fw.py` also `suotar_send_status_update_req` / `suotar_send_mem_info_update_req` (they allocate kernel messages; recorded), `user_app_adv_start` and `app_easy_timer` (recorded; `Rx.run_timers()` calls the callbacks: the background CRC check); in the gating scenario `app_easy_timer` (recorded, returns a handle). Stock: `arch_printf`, `arch_printf_process`, `app_easy_timer` (records the delay and callback; the harness calls the callback after advancing the fake clock), `disp_t0_delay`/`disp_t0_long_delay` (recorded; see below) |
+
+### The devices
+
+Every clock made by `fwboard.new_emu()` has all its devices, and they work: a test breaks only what
+it is about. The RTC has a valid time (2026-12-24 12:00 UTC at the reset), the sensor gives
+readings, the battery has 2950 mV. They are plain attributes of `Emu.devices`:
+
+| | |
+|---|---|
+| `rtc` | `Bm8563`: `now()`, `vl`, `held` (registers that hold no valid time), `writes` |
+| `sensor` | `Shtc3`: `temp_c` and `rh` of the next measurement, `log` |
+| `battery_mv` | what the ADC measures |
+| `clock` | the time the chips see, in ms: the fake clock of the emulator, in a `test_recovery.Run` the clock of its kernel timers |
+
+The BUSY line needs kernel timers, so it is there in a `Run` only (`Run.panel`, a `PanelBusy`). The
+line goes low with each refresh and high after the times measured on a WF clock (`Wave.rise`; W2 and
+W3 get the same times, which nobody has measured). On LN and A1 it stays high until a test moves it:
+their BUSY during a refresh is not modelled.
+
+How to break a part:
+
+| Fault | How |
+|---|---|
+| the RTC, the sensor or both do not answer | `Emu.devices.no_rtc()`, `no_sensor()`, `absent()` |
+| the I2C controller does not finish a transfer | `dead_bus()`: the I2C registers are a plain register file, so our HAL waits for room in the transmit FIFO until its time-out, in each transfer (slow to emulate) |
+| these faults are over | `repair()`; the chips kept their state, and the RTC ran on |
+| from the reset on | `Unit(name, fault="no_rtc")`, the name of one of these methods; it holds for every boot of this unit |
+| one kind of transfer fails | `refuse` of a chip; `nack`, `refuse_readback` of the RTC (`i2cmodel.py`) |
+| BUSY stuck, late or with a glitch | `Unit(name, wave=Wave(stuck="low"))`; `stuck="high"`, `rise`, `glitch`, `race`; in a run `Run.panel.wave` |
+| the test drives BUSY itself | `Unit(name, wave=None)`, or `Run.panel.set_busy()` with a stuck line |
+
+A bare `Emu()` has none of these devices. It is for code that needs none: the stock side of
+`test_eink_diff.py`, the clock's own bootloader, the start-up code alone.
+
+What the panel shows: make a `panel.Screen(run)` right after `Unit.boot()`. `Screen.read()` gives a
+`Picture`, such as `Picture("12:00", "20.1 C", "58 %", "(^_^)", hint="3")`; `Screen.updates` lists the
+finished updates with their time and kind. A refresh counts when its waveform is over; one that is cut
+off leaves the old picture. `Screen` reads the words on the wire by `docs/eink-segment-map.md`, not
+through our driver's tables, so an error in those shows. A damaged word, or segments that form no digit
+or sign, raise `PanelError`; so does a `read()` in the middle of a full refresh. It takes what it has
+read out of `Emu.events` (450,000 events an hour), so other checks of the same run cannot use them.
 
 ### Chip resets
 
@@ -560,7 +615,7 @@ Instruction time between delays is not counted.
 does with the driver on each panel type (0 WF, 1 LN, 2 W2, 3 W3, 6 A1). It uses
 `test_meas.py`'s boot harness (kernel-timer model, real `app_main_periph_init`, SHTC3 with
 new values every minute), an RTC without a valid time, a hardware record that names the type,
-and P0_7 (BUSY) high unless a scenario pulls it low. Before every timer callback the chip "wakes
+and P0_7 (BUSY) stuck high unless a scenario pulls it low. Before every timer callback the chip "wakes
 up": the GPIO model goes back to its reset state and the real `set_pad_functions()` runs. The pad
 latch hides this from the panel, so it is not in the trace, but every panel pin must come back
 with the mode and level it had.
@@ -589,6 +644,55 @@ loop, a full refresh once BUSY is back); types 4 and 15 and a blank record (no p
 measurements go on). On a `make EINK_TEST=1` image: test jobs are refused with `0x83` on LN and A1
 (`--einktest` runs only this part; `verify.sh` does so). A MINIMAL image passes with 0 checks. No
 stock image is needed.
+
+## test_faults.py
+
+Six faults: RTC silent, sensor silent, both, a dead I2C bus, BUSY stuck low, BUSY stuck high. Each is
+there from the boot on; a silent RTC and a silent sensor also come in the middle of a run. Every
+scenario first proves that the broken part was in use.
+
+| Scenario | Checked |
+|---|---|
+| life | the boot survives at the usual time; panel and advertisement show what is left (`--:--` without the RTC, no temperature, humidity and face without the sensor); a client connects, reads and leaves; no timer stays behind; after the repair all is back with the next minute tick |
+| upload | an SUOTA upload across a minute tick with its refresh: the image is valid and the bootloader takes it |
+| rollback | `ROLLBACK` after the peripherals started brings the other firmware back |
+| cycles | so do three power cycles, each cut in the 15 s after the peripherals started |
+
+The harness has no watchdog. In its place the minute tick, each step of its display job and the
+connection tick have a time budget (20, 70 and 10 ms), counted from the instructions and the busy waits.
+
+Present behaviour, stated by a check: without the sensor a client reads 0.00 °C and 0 %.
+
+## test_battery.py
+
+The expected values are computed in the test from the voltage, by the rules in `docs/behaviour.md`.
+
+- The voltage falls from 3.0 V to 2.0 V and rises again: DIAG, the advertisement and the GATT value
+  follow at each measurement, the percentage follows its curve.
+- The battery sign is on when the average of the last six samples is 2570 mV or less, and never before
+  the sixth one.
+- The percentage on the panel has a hysteresis of 2 (`BATT_PCT=1` image; `verify.sh` uses the
+  `UART_LOG` one, which has it. In other images the field stays blank).
+
+Present behaviour, stated by checks: the sign has no hysteresis, so noise around the limit makes it
+come and go; the 2.4 V limit of the boot guard does nothing after an ordinary power-on, because the
+attempt is written after 1 s and the first measurement comes after 10 s.
+
+## test_day.py
+
+Temperature, humidity and battery change after every measurement, so an old value shows. The RTC is
+a little slower than the kernel timers, so the minute tick must be aligned to it again and again.
+
+- **day**: 4 h 30 min over midnight without a client. Every minute has one update with the right time and
+  values, full at :00 and :30, else partial; one more full comes when the boot guard's window ends. The
+  advertisement has the same values and the next packet id, which wraps after 256. Nothing piles up:
+  timers, messages, crashes.
+- **client**: reads the values, sets time, time zone and unit, stays for some minutes and leaves. The
+  panel follows at once; new values are advertised after the disconnect.
+- **missed**: the sensor or the RTC misses a minute, and the next one is right again. Present
+  behaviour, stated by a check: an RTC that misses the tick at :00 or :30 loses this full refresh.
+
+It is meant for images without `BATT_PCT=1`.
 
 ## test_eink_job.py
 

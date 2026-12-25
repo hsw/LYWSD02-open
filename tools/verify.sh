@@ -26,7 +26,10 @@
 # and runs on FULL, RECOVERY_TEST and MINIMAL. test_bootloader starts the MINIMAL, FULL,
 # RECOVERY_TEST and UART_LOG images with the clock's own bootloader (LYWSD02_BOOTLOADER, or the
 # start of the flash dump LYWSD02_DUMP). test_eink_diff needs the stock image (STOCK_IMG). Checks
-# whose private input is missing are listed as skipped.
+# whose private input is missing are listed as skipped. test_devices (the models of the
+# devices), test_faults (broken ones), test_battery (a weak one) and test_day (an ordinary day) run
+# on FULL; test_faults also on MINIMAL, which must not touch a device, and test_battery on the
+# UART_LOG image, which shows the percentage on the panel.
 #
 # The SDK: sdk/dialog-6.0.24, or SDK_ROOT=<path>. The toolchain: the Docker image lywsd02-build,
 # or BUILD_IMAGE=<name>.
@@ -217,7 +220,13 @@ if [ $EMU = 1 ] && [ $ONLY_BL = 0 ]; then
         [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom:sdk:off")
         [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:sdk_fixes")
     done
+    for t in devices faults battery day; do   # not on rt: it only adds the FAULT command
+        jobs+=("emu:full:$t")
+        [ -f "$ROM_DUMP" ] && jobs+=("emu:full:$t:sdk:off")
+    done
+    jobs+=("emu:min:faults")                                   # MINIMAL touches no device
     jobs+=("emu:log:recovery:sdk" "emu:log:boot_guard:sdk")   # the UART_LOG=1 debug build
+    jobs+=("emu:log:battery")                                  # BATT_PCT=1: the percentage
     jobs+=("emu:etest:eink_job" "emu:etest:eink_panels")       # the EINK_TEST=1 test jobs
 fi
 if [ $EMU$BL = 11 ] && { [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ]; }; then
