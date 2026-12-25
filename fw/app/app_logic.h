@@ -156,6 +156,17 @@ typedef struct {
 size_t app_build_bthome_svc_data(const app_readings_t *r, uint8_t packet_id,
                                  uint8_t *out, size_t cap);
 
+/* ---- advertising that ended with an error ------------------------------------------- */
+
+/* Delay before the next try. *fails counts the tries that failed in a row (the caller sets it
+ * to 0 when advertising works again): the first APP_ADV_RETRY_FAST delays are short, then
+ * once a minute without an end. A try that fails is a wake-up and about 7000 instructions, and
+ * the radio stays off: less than the advertising event every 5 s that is missing meanwhile. */
+#define APP_ADV_RETRY_MS      1000u
+#define APP_ADV_RETRY_SLOW_MS 60000u
+#define APP_ADV_RETRY_FAST    5u
+uint32_t app_adv_retry_ms(uint8_t *fails);
+
 /* ---- DIAG characteristic (6e440004) ------------------------------------------------ */
 
 /* Flash size in bytes from a JEDEC ID (manufacturer << 16 | type << 8 | capacity): the

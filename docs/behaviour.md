@@ -105,6 +105,7 @@ All periodic work hangs off a few kernel timers (`app_easy_timer`, 10 ms ticks):
 | recovery | 10 s window after every reset (FULL); 10 s debounce after a `HOLD` client disconnects; 15 s after the peripheral start (survive due); 35 min after the peripheral start (crash counter cleared), timed in 5 steps of 7 min | see "Recovery window, HOLD and safe mode" |
 | peripherals | once, at the end of the recovery window + 10 ms (FULL) | RTC, sensor, first measurement, display (panel type check), minute tick |
 | connection | 1 s while a central is connected (the clock and units characteristics also at the connection itself) | refresh the clock characteristic, and units if they changed; notify T/RH (if enabled by the central) |
+| advertising | only after it ended with an error and no client is connected: 1 s, after five failures in a row 60 s | starts it again, see "Advertising" |
 | reset | 500 ms after a `REBOOT`/`ROLLBACK` write | reset (lets the write response go out first) |
 
 Display requests are coalesced: a request while a job runs is remembered (a full
@@ -155,6 +156,33 @@ carries the complete local name. Before the first measurement the advert carries
 SUOTA service list (`03 03 F5 FE`); in the recovery window, held, debounce and safe
 mode it carries the recovery Service Data instead of BTHome (see "Recovery window,
 HOLD and safe mode").
+
+**Advertising always comes back** while no client is connected. The SDK reports every end of
+advertising to `user_app_adv_undirect_complete()`:
+
+- cancelled (`0x44`, our own stop for another interval): starts again at once;
+- any other status, also a start that the stack refuses: starts again from a timer, 1 s later
+  after the first five failures in a row, then every 60 s without an end
+  (`app_adv_retry_ms()`). The count starts anew when a client connects or when the payload of
+  running advertising is updated. There is no reset: each one would stop the clock for the
+  recovery window and, before the survived mark, count as a failed boot (after three of them the
+  boot guard goes back to stock), while a clock without radio still shows the time;
+- refused because advertising runs already (`0x43`): the running one has an old payload, so it is
+  stopped, and starts again with the current one;
+- a client is connected: nothing. The disconnect starts advertising. A client can connect in the
+  moment in which the firmware stops advertising for the new interval at the end of the recovery
+  window. v0.1.0 starts advertising during that connection, and its disconnect can then stop the
+  CPU in an SDK assertion (watchdog reset).
+
+A connection cancels the timer, and there is never more than one. If all ten timers of the SDK are
+in use at the failure, FULL tries again at the next measurement, within a minute; MINIMAL has only
+six timers. A failed try costs about 7000 instructions and no radio time.
+
+If the client connects just after advertising was started for the new interval, it goes on during the
+connection. The link layer has room for one connection and ignores the request of a second client.
+
+v0.1.0 does not have this: it starts advertising again only after a cancel, so after any other end
+it can stay silent until the next reset.
 
 Service data, rebuilt after every measurement (unencrypted BTHome v2, objects in
 ascending ID order):

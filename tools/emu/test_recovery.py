@@ -58,6 +58,7 @@ ATT_ERR_WINDOW_CLOSED = 0x81
 WINDOW_MS, DEBOUNCE_MS, SURVIVE_MS = 10_000, 10_000, 15_000
 CLEAN_MS = 35 * 60_000
 STEP_MS = 7 * 60_000        # one step of the clean run, and the longest timer allowed
+MEAS_MS = 60_000            # FULL measures every minute
 DEFER_MS = 10       # recovery.c starts the peripherals from a 1-tick kernel timer
 PERIPH_T = WINDOW_MS + DEFER_MS
 FAST_SLOTS, NORMAL_SLOTS = 160, 8000          # 100 ms / 5000 ms in 0.625 ms slots
@@ -680,6 +681,148 @@ def scenario_por_and_clean():
     finish(u)
 
 
+def scenario_adv_return():
+    """Advertising that ends without a connection starts again, whatever the status."""
+    print("\n== advertising always comes back ==")
+    refused = 0x43                      # GAP_ERR_COMMAND_DISALLOWED: it runs already
+    u = Unit("adv-return")
+    r = u.boot()
+    e, elf = r.e, our_elf()
+    for f in ("default_app_on_connection", "default_app_on_set_dev_config_complete",
+              "app_easy_gap_param_update_start"):
+        e.stub(elf.addr(f), f, lambda _e: None)
+    param = e.alloc(32)
+    e.write(param, bytes(32))
+    normal = MINIMAL_SLOTS if is_minimal() else NORMAL_SLOTS
+
+    def timers() -> list[int]:
+        """Delays left of the timers that start advertising again."""
+        cb = elf.addr("adv_timer_cb") & ~1
+        return [due - r.now for due, _, c in r.timers.values() if c & ~1 == cb]
+
+    def ends(status: int):
+        r.call("user_app_adv_undirect_complete", status)
+
+    def works():
+        """Advertising has run for a while: the next measurement updates its payload."""
+        r.call("app_adv_refresh")
+
+    def connect():                      # app_env is all zero: a valid connection index
+        r.call("user_app_connection", 0, param)
+
+    def new_starts(since: int) -> list[int]:
+        return [t for t, _, _ in r.adv_starts[since:]]
+
+    r.run_until(PERIPH_T + SURVIVE_MS)
+    bad = []
+    for status in range(256):
+        works()
+        n, t = len(r.adv_starts), r.now
+        ends(status)
+        at_once = new_starts(n) == [t]
+        left = timers()
+        r.run_until(t + 1000)
+        want = (True, []) if status in (GAP_ERR_CANCELED, refused) else (False, [1000])
+        if (at_once, left) != want or len(r.adv_starts) != n + 1 or timers():
+            bad.append(status)
+    check("every status without a connection: one start, at once after a cancel (also the one of a"
+          " refused start), else after 1 s", not bad, str(bad))
+    check("... at the normal interval", {i for _, i, _ in r.adv_starts[-256:]} == {normal})
+
+    works()
+    n, t, most = len(r.adv_starts), r.now, 0
+    ends(0x0C)
+    while r.now < t + 2 * 3_600_000:
+        most = max(most, len(timers()))
+        k = len(r.adv_starts)
+        r.run_until(r.now + 1000)
+        if len(r.adv_starts) > k:
+            ends(0x0C)
+    gaps = [b - a for a, b in zip([t] + new_starts(n), new_starts(n))]
+    check("every try fails for 2 h: 1 s five times, then every 60 s, never more than one timer",
+          gaps[:5] == [1000] * 5 and set(gaps[5:]) == {60_000} and len(gaps) >= 123 and most == 1,
+          f"{len(gaps)} tries, at most {most} timer")
+    check("... no reset", not e.reset_requested)
+    r.run_until(r.now + 60_000)
+    works()
+    ends(0x0C)
+    check("... once it has worked again, the next failure waits 1 s", timers() == [1000], f"{timers()}")
+
+    # a second end while the timer runs (a refused start and the running one both end)
+    ends(0x0C)
+    check("a second end: still one timer", len(timers()) == 1, f"{timers()}")
+
+    n = len(r.adv_starts)
+    connect()
+    check("end, then the connection: the timer is cancelled", not timers())
+    for status in (0x00, GAP_ERR_CANCELED, refused, 0x9C):
+        ends(status)
+    r.run_until(r.now + 600_000)
+    check("the connection, then the end (0, cancelled, refused, disallowed): no start and no timer"
+          " while connected", len(r.adv_starts) == n and not timers() and not r.stop_pending)
+    r.call("user_app_disconnect", param)
+    check("... one start at the disconnect", new_starts(n) == [r.now], str(new_starts(n)))
+    ends(0x0C)
+    check("... a failure after it waits 1 s", timers() == [1000])
+    works()
+    check("... a new payload does not start it earlier", len(r.adv_starts) == n + 1 and timers() == [1000])
+    r.run_until(r.now + 1000)
+    works()
+
+    # every timer slot of the SDK is taken at the moment of the failure
+    r.no_timer = lambda _cb: True
+    n = len(r.adv_starts)
+    ends(0x0C)
+    none = len(r.adv_starts) == n and not timers()
+    r.no_timer = lambda _cb: False
+    if is_minimal():                    # no measurements
+        works()
+    else:
+        r.run_until(r.now + MEAS_MS + 1000)
+    check("no free timer for the next try: the next measurement starts advertising", none
+          and len(r.adv_starts) == n + 1 and not timers(), str(new_starts(n)))
+    works()
+    check("... once: then its payload is updated as usual", len(r.adv_starts) == n + 1)
+    r.no_timer = lambda _cb: True
+    ends(0x0C)
+    connect()
+    works()
+    check("... not while a client is connected", len(r.adv_starts) == n + 1)
+    r.no_timer = lambda _cb: False
+    r.call("user_app_disconnect", param)
+    check("... one start at the disconnect", new_starts(n + 1) == [r.now], str(new_starts(n + 1)))
+    finish(u)
+
+    if is_minimal():
+        return
+    u = Unit("adv-window")
+    r = u.boot()
+    r.run_until(1000)
+    r.call("user_app_adv_undirect_complete", 0x0C)
+    r.run_until(2000)
+    st = r.adv_starts[-1]
+    check("recovery window: back after 1 s, fast and with the recovery AD", st[:2] == (2000, FAST_SLOTS)
+          and rc_ad(st[2]) == (MODE["window"], 0), f"{st}")
+    r.connect()
+    r.command(b"HOLD")
+    r.run_until(60_000)
+    r.disconnect()
+    r.run_until(61_000)
+    r.call("user_app_adv_undirect_complete", 0x0C)
+    r.run_until(62_000)
+    st = r.adv_starts[-1]
+    check("after a HOLD session: back after 1 s, fast, mode debounce", st[:2] == (62_000, FAST_SLOTS)
+          and rc_ad(st[2]) == (MODE["debounce"], 0), f"{st}")
+    r.run_until(60_000 + DEBOUNCE_MS - 500)
+    r.call("user_app_adv_undirect_complete", 0x0C)
+    r.run_until(60_000 + DEBOUNCE_MS + 500)
+    st = r.adv_starts[-1]
+    check("the debounce ends while it waits: back at the normal interval, peripherals on time",
+          st[:2] == (r.now, NORMAL_SLOTS) and rc_ad(st[2]) is None
+          and r.periph_at == 60_000 + DEBOUNCE_MS + DEFER_MS, f"{st}, peripherals at {r.periph_at}")
+    finish(u)
+
+
 def scenario_minimal():
     print("\n== MINIMAL: no window/HOLD/safe mode; crash counter and DIAG fields ==")
     u = Unit("minimal")
@@ -755,6 +898,7 @@ def main():
         scenario_hold()
         scenario_crash_loop()
         scenario_por_and_clean()
+    scenario_adv_return()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     print(f"build under test: {build_id()}")

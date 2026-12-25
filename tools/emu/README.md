@@ -103,7 +103,7 @@ The tests exit with status 0 only if every check passes.
 | `test_meas.py` | FULL: the SHTC3 is read in the first wait of the display job, never too early; a timer reads it when no job runs; a sensor that does not answer |
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | the ROM fixes the image installs (both modes); ROM mode: dump checks, trampolines, patch unit, replaced message handlers, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
-| `test_sdk_fixes.py` | ROM mode only: the ROM fixes a client reaches before pairing (connection request, channel map update, data packet while an encryption starts, L2CAP packet in fragments), each input with the fix and with the ROM's own code |
+| `test_sdk_fixes.py` | ROM mode only: the ROM fixes a client reaches before pairing (connection request, channel map update, data packet while an encryption starts, L2CAP packet in fragments), each input with the fix and with the ROM's own code; and that our application always advertises again |
 | `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins) |
 | `test_rtc.py` | the RTC (`i2cmodel.Bm8563`) and the values a client writes and reads: settings record at boot, answers to clock and units writes when transfers fail, writes that repeat, an RTC that answers again (panel types WF, LN and A1; `--type N` runs every scenario on one type), the clock and units values at a new connection. Connections and writes go through the SDK's handlers (application task, CUSTS1); the ATT layer and its database in the ROM are not run, a table of stored values stands in; flash reads skip the SPI bus (`Unit(fast_flash=True)`) to keep it short |
 
@@ -256,6 +256,12 @@ with SDK 6.0.12. The fix for fragments is in SDK 6.0.12 too, and so in v0.1.0.
 
 Not covered: what the radio does (no event ends, so an instant never arrives and a closing
 connection stays in its last state), and packets of an encrypted link (no AES engine).
+
+The last part is about our own application on the same native stack: advertising always comes
+back. The controller refuses every start for a while (the command gets an interval of 0), and a
+connection request arrives while the stack cancels advertising for a new interval, before each
+message that the kernel takes from its queue (`Stack.schedule_until()`). No advertising event ends
+here, so the suite does not show whether the chip can still receive a connection request that late.
 
 ### SDK init (how a function is called without running `main`)
 
@@ -445,6 +451,11 @@ A crash = the run stops; the next boot is a watchdog reset with the RAM mark "ru
 The start-up code runs once as well, from `Reset_Handler` to `main()`, with noise in all SysRAM
 that the image does not fill: `.bss` and `RET_DATA` must be zero to the last byte, and everything
 else but the stack must be as it was, the reset mark and the crash record included.
+
+Scenarios (both images): advertising that ends without a connection starts again for each of the
+256 statuses, the interval of the tries when all of them fail, one timer at most, a connection
+before and after the end, the stack reset during the wait; FULL also in the recovery window and
+after a HOLD session.
 
 Scenarios (FULL): layout; no peripheral access in the first 10 s, fast advert with the
 recovery AD, peripherals at 10.01 s, normal advert, survived at 25.01 s and not before;

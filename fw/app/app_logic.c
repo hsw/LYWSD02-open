@@ -575,6 +575,14 @@ void app_eink_status_encode(const app_eink_status_t *s, uint8_t out[APP_EINK_STA
 }
 #endif
 
+uint32_t app_adv_retry_ms(uint8_t *fails)
+{
+    if (*fails >= APP_ADV_RETRY_FAST)
+        return APP_ADV_RETRY_SLOW_MS;
+    (*fails)++;
+    return APP_ADV_RETRY_MS;
+}
+
 bool app_bdaddr_from_flash_uid(uint64_t uid, uint8_t addr[6])
 {
     uint8_t b[6], i, ones = 0, zeros = 0;

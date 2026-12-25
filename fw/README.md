@@ -144,7 +144,7 @@ fw/
 | File | Role |
 |---|---|
 | `user_periph_setup.c` | pads (SPI flash; FULL also the HAL's pins), `periph_init()`; its first call of a boot runs `app_diag_early()` + `boot_guard_boot()` (earliest point with a working flash driver) |
-| `user_app.c` | SDK callbacks: boot banner, advertising (BTHome service data via `app_adv_set_payload`, or the recovery Service Data; interval 5000 ms (MINIMAL 1500 ms) / 100 ms set on every start, `app_adv_compose`), connection state, CUSTS1 message routing, SUOTA status (bank forcing, firewall window), boot-guard timers (arm 1 s, survived when BLE is up and, FULL, the peripherals ran 15 s; 60 s deadline) |
+| `user_app.c` | SDK callbacks: boot banner, advertising (BTHome service data via `app_adv_set_payload`, or the recovery Service Data; interval 5000 ms (MINIMAL 1500 ms) / 100 ms set on every start, `app_adv_compose`; a timer starts it again when it ended with an error), connection state, CUSTS1 message routing, SUOTA status (bank forcing, firewall window), boot-guard timers (arm 1 s, survived when BLE is up and, FULL, the peripherals ran 15 s; 60 s deadline) |
 | `recovery.c` / `recovery_logic.c` | recovery window (10 s, no peripherals), CONTROL `HOLD` / `RESUME`, debounce, survive-due timing, crash counter in uninit retained RAM and safe mode (`docs/behaviour.md` "Recovery window, HOLD and safe mode"); starts the FULL peripherals |
 | `app_main.c` | FULL only, application core: peripheral init (from `recovery.c`, when the window closes), minute tick aligned to the RTC, measurement (SHTC3, GPADC VBAT), BTHome payload, non-blocking e-ink jobs (panel types 0, 1, 2, 3 and 6; only type 0 was seen on a real clock), settings in RTC registers |
 | `app_gatt.c`, `user_custs1_def.[ch]`, `config/user_custs_config.h` | GATT database (Xiaomi `ebe0ccb0` subset in FULL + control service `6e440001`) and write handling, DUMP streaming |
@@ -153,7 +153,7 @@ fw/
 | `suota_guard.c` / `suota_guard_logic.c` | wrappers of the SDK SUOTA receiver entry points (`app_suotar_read_mem`, `app_suotar_img_hdlr`): bank/precondition/sequence checks, disconnect clean-up |
 | `app_diag.c` | reset cause, SPI flash JEDEC ID/size, hardware record 0x38400 (DIAG + UART banner), shared flash open/close helpers (deep power-down switch `APP_FLASH_USE_DEEP_PD`), flash wake-up before our resets |
 | `app_dump.c` | read-only DUMP of flash, ROM, OTP and chip registers |
-| `app_logic.c` | pure logic, no SDK: battery %/average/low, comfort rule, time/tz math, GATT value formats, RTC settings record, BTHome payload, DIAG format, hardware-record decision, dump bounds |
+| `app_logic.c` | pure logic, no SDK: battery %/average/low, comfort rule, time/tz math, GATT value formats, RTC settings record, BTHome payload, delay before advertising is tried again, DIAG format, hardware-record decision, dump bounds |
 | `lywsd02_app.h` | tunables (`APP_MEAS_INTERVAL_S` 60, `APP_CONN_TICK_MS` 1000, `APP_SHOW_BLE_ICON`, `APP_SHOW_BATT_PCT`, `APP_EINK_RELEASE_PINS`) and module interfaces; `APP_ADV_INTERVAL_MS` (5000, MINIMAL 1500) is in `config/user_config.h` |
 
 Host tests (pure logic incl. the boot-guard rules; no SDK needed) and the static GATT

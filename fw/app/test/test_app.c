@@ -1856,6 +1856,20 @@ static void test_rc_crash(void)
     CHECK_EQ(rc_crash_boot(&r, APP_RESET_WDOG, salt, NULL), 255);
 }
 
+static void test_adv_retry(void)
+{
+    uint8_t f = 0;
+
+    for (unsigned i = 0; i < APP_ADV_RETRY_FAST; i++)
+        CHECK_EQ(app_adv_retry_ms(&f), APP_ADV_RETRY_MS);
+    for (unsigned i = 0; i < 300; i++)                      /* no wrap back to the short one */
+        CHECK_EQ(app_adv_retry_ms(&f), APP_ADV_RETRY_SLOW_MS);
+    f = 0;
+    CHECK_EQ(app_adv_retry_ms(&f), APP_ADV_RETRY_MS);
+    CHECK(APP_ADV_RETRY_MS >= 1000u && APP_ADV_RETRY_SLOW_MS >= 60000u);    /* battery */
+    CHECK(APP_ADV_RETRY_SLOW_MS <= RECOVERY_TIMER_MAX_MS);                  /* LPCBARESDK-787 */
+}
+
 static void test_rc_guard(void)
 {
     /* survived only with BLE up AND (FULL) the peripherals' survive time elapsed */
@@ -2263,6 +2277,7 @@ int main(void)
     test_rc_safe();
     test_rc_crash();
     test_rc_guard();
+    test_adv_retry();
     test_eink_req();
     printf("%d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;

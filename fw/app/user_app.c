@@ -8,6 +8,7 @@
  *  - custom GATT services (CUSTS1, app_gatt.c) and the application core (app_main.c),
  *  - the boot-guard timers (arm at 1 s; survived once BLE is up and, in FULL, the
  *    peripherals have run BOOT_GUARD_SURVIVE_MS),
+ *  - a timer that starts advertising again when it ended with an error (adv_timer),
  *  - the recovery window / HOLD / safe mode hooks (recovery.c): advert content and
  *    interval, connection events.
  *
@@ -82,8 +83,16 @@ static timer_hnd check_timer                           __SECTION_ZERO("retention
 static uint8_t   stack_reset_done                      __SECTION_ZERO("retention_mem_area0");
 static uint16_t  adv_intv_cur                          __SECTION_ZERO("retention_mem_area0"); /* slots */
 static uint8_t   adv_stopping                          __SECTION_ZERO("retention_mem_area0");
+/* the next try after advertising ended with an error; never set while it runs or a client is
+ * connected */
+static timer_hnd adv_timer                             __SECTION_ZERO("retention_mem_area0");
+static uint8_t   adv_fails                             __SECTION_ZERO("retention_mem_area0"); /* in a row */
 
 #define MS_TO_TICKS(ms)  (((ms) + 9u) / 10u)   /* app_easy_timer: 10 ms units */
+
+#if APP_ADV_RETRY_SLOW_MS > RECOVERY_TIMER_MAX_MS
+#error "APP_ADV_RETRY_SLOW_MS is longer than RECOVERY_TIMER_MAX_MS"
+#endif
 
 /* ---- connection state ------------------------------------------------------- */
 
@@ -137,8 +146,17 @@ void app_adv_refresh(void)
     uint16_t intv;
     uint8_t n;
 
-    if (!adv_active || adv_stopping)
-        return;     /* applied by the next user_app_adv_start() */
+    if (!adv_active) {
+        /* the payload is applied by the next user_app_adv_start(). If advertising failed and
+         * there was no free timer for the next try, that is now: in FULL every measurement
+         * comes here (MINIMAL has fewer timers than the SDK has slots) */
+        if (adv_fails != 0 && adv_timer == EASY_TIMER_INVALID_TIMER)
+            user_app_adv_start();
+        return;
+    }
+    if (adv_stopping)
+        return;     /* applied by the start that follows */
+    adv_fails = 0;  /* it runs: a start that fails says so within milliseconds */
     n = app_adv_compose(adv, &intv);
     if (intv != adv_intv_cur) {
         /* the interval needs a restart: user_app_adv_undirect_complete(CANCELED) */
@@ -278,6 +296,8 @@ void user_app_init(void)
     adv_active = 0;
     adv_stopping = 0;
     adv_intv_cur = 0;
+    adv_timer = EASY_TIMER_INVALID_TIMER;
+    adv_fails = 0;
     conn_active = 0;
     db_ok = 0;
     adv_started = 0;
@@ -358,11 +378,26 @@ void user_app_on_db_init_complete(void)
     default_app_on_db_init_complete();   /* starts advertising */
 }
 
+static void adv_timer_cancel(void)
+{
+    if (adv_timer != EASY_TIMER_INVALID_TIMER) {
+        app_easy_timer_cancel(adv_timer);
+        adv_timer = EASY_TIMER_INVALID_TIMER;
+    }
+}
+
+static void adv_timer_cb(void)
+{
+    adv_timer = EASY_TIMER_INVALID_TIMER;
+    user_app_adv_start();
+}
+
 void user_app_adv_start(void)
 {
     struct gapm_start_advertise_cmd *cmd = app_easy_gap_undirected_advertise_get_active();
     uint16_t intv;
 
+    adv_timer_cancel();
     /* overwrite the static USER_ADVERTISE_DATA and interval: current payload (BTHome, or
      * the recovery AD in window/held/safe mode), APP_ADV_INTERVAL_MS or the fast
      * recovery interval (user_adv_conf in user_config.h only mirrors the macro) */
@@ -380,6 +415,15 @@ void user_app_adv_start(void)
     app_diag_progress(APP_PROG_ADVERTISING);
 }
 
+/* One connection at a time, here and in the SDK's handler: a second one ends there in a fatal
+ * assertion, a watchdog reset. */
+#if CFG_MAX_CONNECTIONS != 1
+#error "CFG_MAX_CONNECTIONS must be 1"
+#endif
+
+/* Advertising that was started again just before the client connected goes on during the
+ * connection. It is left alone: the link layer has no room for a second client and ignores its
+ * request, and user_app_adv_undirect_complete() renews the payload after the disconnect. */
 void user_app_connection(uint8_t connection_idx, struct gapc_connection_req_ind const *param)
 {
     adv_active = 0;
@@ -387,6 +431,8 @@ void user_app_connection(uint8_t connection_idx, struct gapc_connection_req_ind 
     if (app_env[connection_idx].conidx != GAP_INVALID_CONIDX) {
         app_connection_idx = connection_idx;
         conn_active = 1;
+        adv_timer_cancel();
+        adv_fails = 0;
         arch_printf("conn idx %d\r\n", connection_idx);
         recovery_on_connect();     /* a plain connection never delays anything */
 #if !APP_MINIMAL
@@ -411,9 +457,25 @@ void user_app_adv_undirect_complete(uint8_t status)
 {
     adv_active = 0;
     adv_stopping = 0;
+    /* A client is connected: the disconnect starts advertising. A cancel that a connection
+     * overtook ends here too. A start now would tell the SDK that no client is connected, and
+     * its assertion at the disconnect would stop the CPU. */
+    if (conn_active)
+        return;
     if (status == GAP_ERR_CANCELED) {
         user_app_adv_start();
+        return;
     }
+    /* Any other end: try again, for ever. No reset: each one would stop the clock for the
+     * recovery window and, before the survived mark, count as a failed boot (after three the
+     * boot guard goes back to stock), while a clock without radio still shows the time. */
+    arch_printf("adv: ended, status 0x%02x\r\n", status);
+    adv_timer_cancel();
+    adv_timer = app_easy_timer(MS_TO_TICKS(app_adv_retry_ms(&adv_fails)), adv_timer_cb);
+    /* Refused because advertising runs already, started just before a connection that is over
+     * now: its content is old. End it; the completion (cancelled) starts it with the new one. */
+    if (status == GAP_ERR_COMMAND_DISALLOWED)
+        app_easy_gap_advertise_stop();
 }
 
 void user_app_disconnect(struct gapc_disconnect_ind const *param)

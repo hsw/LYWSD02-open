@@ -25,6 +25,10 @@ fails means that the test no longer shows what the fix is for.
    headers the ROM alone does not serve the request, or memory behind the message would be
    overwritten: the bench stops that and reports it. The fix puts the packet together first.
 
+A fifth part is not about these fixes. It drives our own application against the same native stack:
+advertising always comes back. The stack refuses the start command, or a connection request
+arrives while the stack cancels advertising, at each point between two of its messages.
+
 Needs the mask ROM; without it the suite prints SKIP and runs no check. Failure lines hold field
 values, state names and lengths, never ROM bytes or addresses (-v shows the text of an emulator
 error, which has them).
@@ -35,8 +39,9 @@ import struct
 import sys
 
 import rommodel
-from emu_core import EmuError
-from fwboard import ALL_CHANNELS, LLID_CONTINUE, LLID_CONTROL, LLID_START, Stack, build_id
+from emu_core import EmuError, dwarf_lookup
+from fwboard import (ALL_CHANNELS, ELF_PATH, LLID_CONTINUE, LLID_CONTROL, LLID_START, Stack,
+                     build_id)
 from test_rom import PATCHES, booted_emu
 
 VERBOSE = "-v" in sys.argv
@@ -252,6 +257,132 @@ def section_fragments(s: Stack):
 
 
 # ------------------------------------------------------------------------------------
+def section_advertising(s: Stack):
+    print("\n== our application: advertising always comes back ==")
+    e, addr = s.e, s.e.elf.addr
+    # the ROM looks at a finished command through a NULL pointer: SysRAM on the chip
+    e.map_remap0()
+    layout, _ = dwarf_lookup(ELF_PATH, ("user_app.c",), structs=("gapm_start_advertise_cmd",))
+    _, ops = dwarf_lookup(ELF_PATH, ("app.c",), enumerators=("GAPM_UPDATE_ADVERTISE_DATA",))
+    interval = layout["gapm_start_advertise_cmd"]["intv_min"][0]
+    ms = lambda: round((e.now_us - s.advertising[3]) / 1000)
+    seen: list[tuple[int, str]] = []        # (ms, what), from the application's callbacks
+    refuse = [False]
+
+    def start(em):
+        seen.append((ms(), "start"))
+        if refuse[0]:                       # an interval the controller refuses
+            em.write(em.u32(addr("adv_cmd")) + interval, bytes(2))
+    e.probe(addr("app_easy_gap_undirected_advertise_start"), start)
+    e.probe(addr("user_app_adv_undirect_complete"), lambda em: seen.append((ms(), f"end {em.arg(0):#x}")))
+    e.probe(addr("user_app_connection"), lambda _em: seen.append((ms(), "connection")))
+    e.probe(addr("user_app_disconnect"), lambda _em: seen.append((ms(), "disconnect")))
+    others: list[bytes] = []                # completions no SDK module handles: operation, status
+    e.probe(addr("user_catch_rest_hndl"), lambda em: others.append(em.read(em.arg(1), 2)))
+    updated = bytes([ops["GAPM_UPDATE_ADVERTISE_DATA"], 0])
+
+    def new_interval():
+        """What the end of the recovery window does: another interval, so a cancel."""
+        e.write(addr("adv_intv_cur"), struct.pack("<H", 0x1234))
+        e.call(addr("app_adv_refresh"))
+
+    def follows() -> bool:
+        """Advertising runs and the application knows it: an update of the payload is sent, and
+        the stack takes it."""
+        others.clear()
+        e.call(addr("app_adv_refresh"))
+        s.run(20)
+        return others == [updated] and e.u8(addr("adv_active")) == 1
+
+    def whats() -> list[str]:
+        return [w for _, w in seen]
+
+    s.case(s.advertising)
+    seen.clear()
+    new_interval()
+    s.run(3000)
+    check("cancelled for a new interval: starts again at once, once",
+          whats() == ["end 0x44", "start"] and seen[-1][0] <= 1 and follows(), str(seen))
+
+    s.case(s.advertising)
+    seen.clear()
+    refuse[0] = True
+    new_interval()
+    s.run(130_000)
+    refuse[0] = False
+    starts = [t for t, w in seen if w == "start"]
+    gaps = [round((b - a) / 1000) for a, b in zip(starts, starts[1:])]
+    ends = {w for w in whats()[2:] if w != "start"}
+    check("the controller refuses every start: tried again after 1 s five times, then every 60 s",
+          gaps == [1] * 5 + [60, 60] and len(ends) == 1 and not ends & {"end 0x0", "end 0x44"},
+          f"{gaps} s, {ends}")
+    seen.clear()
+    s.run(60_000)
+    check("... and advertising is back with the first start that is not refused",
+          whats() == ["start"] and follows(), str(seen))
+
+    for n in range(1, 10):
+        s.case(s.advertising)
+        seen.clear()
+        new_interval()
+        name = f"a connection overtakes the cancel (before message {n})"
+        if not s.schedule_until(n, lambda: s.connection_request(interval=800, timeout=3200)):
+            break
+        s.run(200)
+        order, linked = whats(), s.app_connected()
+        after = order[order.index("connection"):] if "connection" in order else ["no connection"]
+        check(f"{name}: no start while connected", linked and "start" not in after, str(order))
+        seen.clear()
+        s.disconnected()
+        try:
+            s.run(3000)
+        except EmuError:
+            check("... the disconnect is handled", False, "the CPU stops in an assertion")
+            continue
+        check("... after the disconnect it advertises, and the payload can change again",
+              whats()[0] == "disconnect" and whats()[-1] == "start" and follows(), str(seen))
+    check("... every point between two messages was tried", n == 4, f"{n - 1} points")
+
+    # Started again just before the connection, advertising goes on beside it. The SDK would stop
+    # the CPU if it heard of a second connection, so the link layer must not take one.
+    def second_client():
+        """CONNECT_IND from another central."""
+        pdu = (b"\x66\x55\x44\x33\x22\x11" + bytes(6) + b"\x9a\xbc\xde\xf1" + b"xyz"
+               + struct.pack("<BHHHH", 2, 4, 800, 0, 3200) + ALL_CHANNELS + bytes([9 | 1 << 5]))
+        e.call(s.rom["llm_con_req_ind"] | 1, s.receive(1, 0x05, pdu))
+
+    s.case(s.advertising)
+    seen.clear()
+    second_client()
+    s.run(200)
+    check("the second client's request is good: alone it connects",
+          whats() == ["connection", "end 0x0"] and s.app_connected(), str(seen))
+    beside = 0
+    for n in range(4):                      # 0: a plain connection, no cancel
+        s.case(s.advertising)
+        if n:
+            new_interval()
+            s.schedule_until(n, lambda: s.connection_request(interval=800, timeout=3200))
+        else:
+            s.connection_request(interval=800, timeout=3200)
+        s.run(200)
+        on_air = s.state("TASK_LLM") == s.ids["LLM_ADVERTISING"]
+        beside += on_air
+        seen.clear()
+        second_client()
+        try:
+            s.run(3000)
+            stopped = False
+        except EmuError:
+            stopped = True
+        check(f"... while a client is connected and advertising {'runs' if on_air else 'is over'}"
+              f" ({f'request before message {n} of a cancel' if n else 'no cancel'}): ignored",
+              not stopped and not seen and s.app_connected(),
+              "the CPU stops in an assertion" if stopped else str(seen))
+    check("... advertising beside a connection was among them", beside == 2, f"{beside} of 4")
+
+
+# ------------------------------------------------------------------------------------
 def main() -> int:
     _, img, line = rommodel.rom_config()
     rommodel.announce()
@@ -263,7 +394,7 @@ def main() -> int:
     check("advertising, then connected through the image's own fixes", s.state_name() == "LLC_CONNECTED"
           and s.app_connected(), s.state_name())
     for section in (section_connection_request, section_channel_map, section_encryption,
-                    section_fragments):
+                    section_fragments, section_advertising):
         try:
             section(s)
         except (EmuError, AssertionError) as ex:
