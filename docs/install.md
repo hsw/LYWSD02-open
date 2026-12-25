@@ -10,7 +10,8 @@ Before you start:
   ([README](../README.md#is-this-your-clock)). The install was tested with a `WF` display only. `LN`,
   `W2`, `W3` and `A1` are experimental: read [If your display is not WF](#if-your-display-is-not-wf)
   first. On any other type the clock firmware leaves the screen as it is.
-- Put in fresh CR2032 cells. The boot guard ignores boots below 2.4 V.
+- Put in fresh CR2032 cells. A boot that weak cells cut short counts as failed, and three in a
+  row bring the other firmware back.
 - Close other Bluetooth sessions to the clock: it accepts one connection.
 - Decide what you would do if the clock stops answering. The last resort is SWD
   ([`debug-access.md`](debug-access.md)): two wires on pads inside the case.

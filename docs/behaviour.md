@@ -98,7 +98,7 @@ All periodic work hangs off a few kernel timers (`app_easy_timer`, 10 ms ticks):
 
 | Timer | Period | Work |
 |---|---|---|
-| minute | aligned to the RTC: fires 50 ms after the next full minute (computed from the RTC seconds, re-read and re-aligned every minute, after an accepted clock write, and when the time comes back after `--:--`; 60 s after the last tick if the RTC does not answer or holds no valid date. A date with the VL flag set is not shown, but its seconds still align the timer) | read RTC, measure (every 60 s), request a display update |
+| minute | aligned to the RTC: fires up to about 1.05 s after the full minute. It is set to 50 ms after the minute, but the RTC gives whole seconds only, so it comes a little later each time, until it finds second 1 and is set back (computed from the RTC seconds, re-read and re-aligned every minute, after an accepted clock write, and when the time comes back after `--:--`; 60 s after the last tick if the RTC does not answer or holds no valid date. A date with the VL flag set is not shown, but its seconds still align the timer) | read RTC, measure (every 60 s), request a display update |
 | e-ink | per driver step (`eink_job_step` returns the delay to the next step); on WF the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job, the CPU sleeps between steps. WF: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s). Other types: see the table in "Display" |
 | boot guard | 1 s, then 15 s (re-checked every 1 s while BLE is not up) after boot | arm (power-on boots only; other resets arm at boot) / survived mark, once BLE is up and (FULL) the peripherals ran 15 s, ≈ 25 s after reset; 60 s without BLE before the mark → reset (counted as a failed boot). See "Rollback & recovery" |
 | bank CRC check | every 10 ms from 1 s after boot until done (≈ 36 steps for the 70 KB stock bank, ≈ 0.1 M instructions each); again after a `MEM_DEV` refused with 0x20 | CRC32 of the other bank's code, and of our own bank's when the other one is free; results kept for SUOTA (BOOT_STATUS byte 30 bit6/bit7). See "Self-OTA preconditions" |
@@ -115,7 +115,9 @@ request wins over a partial one) and started when the job ends.
 
 * **SHTC3** (I2C 0x70 on the sensor bus, power on P2_1): normal-mode measurement,
   temperature in 0.01 °C and RH in 0.01 %. On a read error the reading is marked
-  invalid: blanks on the display, omitted from the advert, last good value kept in GATT.
+  invalid: blanks on the display, omitted from the advert. A client then reads 0.00 °C and
+  0 % (the stock format has no "invalid") and gets no T/RH notifications until a measurement
+  succeeds again. The same holds before the first measurement.
 * **Order, no busy wait.** The minute tick (and the peripheral start) reads the battery
   first, while the panel is still off, then sends the SHTC3 measure command (`0x7866`,
   no clock stretching) and starts the display job (WF, W2, W3: panel reset, PON; LN: PON;
@@ -136,7 +138,8 @@ request wins over a partial one) and started when the job ends.
     measures, behind the diodes D8/D9 of the two CR2032 cells (B1/B2), so the thresholds
     are deliberately the chip-side ones the stock firmware uses, not cell voltages.
   * **Low-battery icon**: average of the last 6 samples (6-slot ring, like stock) ≤ 2570 mV,
-    shown only once 6 samples exist (≈ 6 minutes after boot).
+    shown only once 6 samples exist (4 to 5 minutes after the first measurement). There is no
+    hysteresis: with an average close to the limit the icon can come and go.
 
 ## Advertising (BTHome v2)
 
@@ -232,9 +235,9 @@ Assistant `lywsd02` time flow and `tools/ble/*.py` keep working.
 | Char | Props | Format |
 |---|---|---|
 | `ebe0ccb7` clock | read, write, write-without-response | 5 B: uint32 LE Unix time (UTC) + int8 timezone hours. A write sets the BM8563 (UTC; clears its VL flag) and stores the timezone; 4-byte writes keep the timezone. Answered after the RTC took it: the time is read back first, the settings are acknowledged by the RTC. ATT error `0x80` for a time outside 2000–2099, a tz outside −12…+14, or if the RTC did not take the time or the timezone; `0x0D` for other lengths. After `0x80` from the RTC the time may have changed, fully or in part: write it again |
-| `ebe0ccc1` T/RH | read, notify | 3 B: int16 LE 0.01 °C + uint8 %RH. Notified every 1 s while enabled and the reading is valid |
+| `ebe0ccc1` T/RH | read, notify | 3 B: int16 LE 0.01 °C + uint8 %RH. Notified every 1 s while enabled and the reading is valid; a read without a valid reading gives 0.00 °C and 0 % |
 | `ebe0ccbe` units | read, write, write-without-response | 1 B: `0xFF` = °C, `0x01` = °F (`0x00` accepted as °C). Answered after the RTC took it; ATT error `0x80` if it did not (then the new unit can come into effect at the next reset: write it again), and for other values; `0x0D` for other lengths. Display only; adverts and GATT stay °C |
-| `ebe0ccc4` battery | read | 1 B: percent |
+| `ebe0ccc4` battery | read | 1 B: percent; 0 until the first measurement |
 
 The clock value is a stored value refreshed when a client connects and every second while
 connected (the CUSTS1 profile cannot combine "read on request" with writes); a read returns
@@ -289,7 +292,7 @@ BOOT_STATUS (format 2; the 22-byte format 1 is its prefix, only byte 0 differs):
 | 21 | flags: bit0 = power-cycle gesture armed (other bank valid, counters not exhausted); bit1 = this image passed the 15 s survived mark at least once |
 | 22..25 | product header offset1 (bank 1), uint32 LE; 0 = unknown |
 | 26..29 | product header offset2 (bank 2), uint32 LE; 0 = unknown |
-| 30 | guard flags: bit0 = guard active (byte 31 = 0); bit1 = this boot's attempt bit is programmed; bit2 = this boot's survived bit is programmed; bit3 = this boot was a power-on reset; bit4 = attempt not counted (VBAT < 2.4 V); bit5 = a rollback was due at boot but failed; bit6 = the other bank was re-read and passed its CRC32 check in this boot; bit7 = it failed that check (neither: not checked yet; the background check runs from 1 s after boot and takes about a second; a rollback checks again) |
+| 30 | guard flags: bit0 = guard active (byte 31 = 0); bit1 = this boot's attempt bit is programmed; bit2 = this boot's survived bit is programmed; bit3 = this boot was a power-on reset; bit4 = attempt not counted, because the battery was measured below 2.4 V before the attempt was due (only possible after a `RESUME` in the first second, see "Rollback & recovery"); bit5 = a rollback was due at boot but failed; bit6 = the other bank was re-read and passed its CRC32 check in this boot; bit7 = it failed that check (neither: not checked yet; the background check runs from 1 s after boot and takes about a second; a rollback checks again) |
 | 31 | why the guard is not active: 0 active, 1 no flash layout (product header unreadable or offsets outside [0x2000, 0x36000) / overlapping), 2 own bank unknown (RAM load), 3 other bank not bootable (header, size or encryption), 4 counters full, 5 counters in an unknown state, 6 SUOTA started in this boot, 7 rolled back (reset pending) |
 | 32 | attempt bits used at boot (0..120) |
 | 33 | failed boots in a row before this boot |
@@ -773,11 +776,13 @@ an upload). The guard uses two 120-bit arrays in them: `attempts[]` (header byte
   three hangs in a row roll back too. Only a hang in the first second after a
   *power-on* reset is not counted; its watchdog reset then counts from the next boot
   on. In `DEV_DEBUG=1` builds the SDK NMI handler halts instead of resetting.
-* The attempt bit is not programmed if the last battery measurement is below 2.4 V
-  (BOOT_STATUS byte 30 bit4): brown-out resets of an empty battery must not look like
-  the gesture. The boot-time arm after a non-power-on reset runs before the first
-  measurement and is not gated. The survived bit is never gated (skipping it would
-  turn a good boot into a failed one).
+* **An empty battery is not told from the gesture.** The attempt bit is not programmed if the
+  battery was already measured in this boot and is below 2.4 V (BOOT_STATUS byte 30 bit4). But the
+  first measurement comes when the peripherals start, normally at 10 s, and the attempt is
+  programmed at 1 s, or at boot after any other reset. So these boots count at any voltage, and
+  three in a row that end before the survived mark roll back. The limit takes effect only if
+  `RESUME` starts the peripherals in the first second after a power-on; that boot then gets no
+  survived bit either, because the bit belongs to an attempt. MINIMAL never measures the battery.
 * Counting is active only when the other bank holds a valid image. When the 120 bits
   are used up (after ~120 boots of one image) counting stops (fail safe: no rollback);
   a new upload starts with fresh 0xFF bytes. Once a SUOTA upload starts, the guard

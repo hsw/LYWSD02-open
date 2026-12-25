@@ -157,8 +157,8 @@ def scenario_curve():
     b.start()
     b.minutes(*down[1:], *down[-2::-1], 3_300)
     rows = b.rows
-    check("curve: before the first measurement DIAG says 0 mV, the advertisement nothing",
-          before[:2] == (0, {}), str(before))
+    check("curve: before the first measurement DIAG says 0 mV, a client reads 0 %, the "
+          "advertisement says nothing", before == (0, {}, b"\0"), str(before))
     off = [f"{r.mv}: {r.diag}, {r.advert[0]}" for r in rows if not r.mv == r.diag == r.advert[0]]
     check(f"curve: DIAG and the advertisement follow at each of {len(rows)} measurements",
           not off, "; ".join(off[:4]) or f"{rows[0].diag} .. {min(r.diag for r in rows)} mV")

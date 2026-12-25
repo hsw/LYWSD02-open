@@ -4,7 +4,7 @@
 # ///
 """Board setup shared by the tests: our firmware (fw/out/lywsd02-open.elf, or the MINIMAL
 recovery build lywsd02-rec.elf via LYWSD02_ELF) on an emulated DA14585 with the SPI
-flash model on the SDK flash pins (CS = P0_3).
+flash model on the SDK flash pins (CS = P0_3) and the other devices of the clock (devices.py).
 
 How the SDK init problem is handled: instead of running main() (which needs the BLE
 ROM), each emulated boot
