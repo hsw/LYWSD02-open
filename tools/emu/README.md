@@ -10,7 +10,7 @@ table, and a firmware build. Four more inputs are private to you, optional, and 
 
 | Input | Default path | Without it |
 |---|---|---|
-| dump of the mask ROM of your own chip | `dumps/rom_00000000_00020000.bin` (`LYWSD02_ROM`) | the suites run with Python stand-ins for the ROM; `test_rom.py` checks only which ROM fixes the image installs |
+| dump of the mask ROM of your own chip | `dumps/rom_00000000_00020000.bin` (`LYWSD02_ROM`) | the suites run with Python stand-ins for the ROM; `test_rom.py` checks only which ROM fixes the image installs; `test_sdk_fixes.py` is skipped |
 | stock firmware image 1.1.2_0097 | `stock/chameleon_plus_wf.img` (`STOCK_IMG`) | the other bank holds a stand-in image with a valid header; `test_eink_diff.py` is skipped |
 | the clock's own bootloader | `dumps/bootloader_00000000_000018b0.bin` (`LYWSD02_BOOTLOADER`), else the start of the flash dump | `test_bootloader.py` is skipped |
 | flash dump of your own clock | `dumps/flash_00000000_00040000.bin` (`LYWSD02_DUMP`) | the "real dump" scenarios print `SKIP` |
@@ -31,6 +31,7 @@ uv run --script tools/emu/test_meas.py           # SHTC3 read in the e-ink job's
 uv run --script tools/emu/test_rtc.py            # RTC time and settings: boot, clock and units writes with bus faults, a new connection
 LYWSD02_ELF=fw/out-einktest/lywsd02-open.elf uv run --script tools/emu/test_eink_job.py   # EINK_TEST jobs (make EINK_TEST=1)
 uv run --script tools/emu/test_rom.py            # ROM fixes in the image; native mask ROM: load, guard, kernel timer on the real path
+uv run --script tools/emu/test_sdk_fixes.py      # what those fixes do: each input with the fix and with the ROM's own code
 uv run --script tools/emu/bootloader_model.py <flash.bin>   # which bank would boot
 ```
 
@@ -50,10 +51,11 @@ else off. Each test prints one line naming the mode, e.g.
 
 All suites pass in both modes on FULL and MINIMAL. Their ROM use is limited to the
 compiler helpers (`memcmp`, `__aeabi_uidiv`, `__aeabi_idiv`, `__ARM_common_switch8`,
-`__aeabi_memset`), which run natively in ROM mode. Three suites go further: `test_rom.py` runs
-the BLE stack, `test_suota_fw.py` too with a connected client (`fwboard.Client`), and
-`test_bootloader.py` its start-up. `tools/verify.sh` runs every suite in
-the default mode and again with `LYWSD02_ROM=off`.
+`__aeabi_memset`), which run natively in ROM mode. Four suites go further: `test_rom.py` runs
+the BLE stack, `test_suota_fw.py` too with a connected client (`fwboard.Client`),
+`test_sdk_fixes.py` with packets from the link layer up, and `test_bootloader.py` its start-up. `tools/verify.sh` runs every suite in
+the default mode, and with a dump also `test_recovery.py`, `test_boot_guard.py`, `test_suota_fw.py`,
+`test_eink_diff.py`, `test_rom.py` and `test_bootloader.py` with `LYWSD02_ROM=off`.
 
 `LYWSD02_ROM_TRACE=1` (stderr) or `=<file>` logs every entry into a ROM function: native
 entries (`entry`), jump-table dispatches (`jt`), stubs (`stub`), and off-mode traps
@@ -87,17 +89,21 @@ The tests exit with status 0 only if every check passes.
 | `emu_core.py` | Unicorn harness: memory map, ROM trap (off) or native ROM with BKPT stubs (ROM mode), `call()`, `probe()`, MMIO (GPIO model, register file), polling/budget guard, printf capture, ELF/DWARF symbol lookup |
 | `rommodel.py` | ROM mode: dump selection and verification, ROM symbols, trampoline decoding, patch hooks, stub tables with reasons, BLE core and patch unit register models (`uv run --script tools/emu/rommodel.py` lists trampolines and hooks) |
 | `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_rtc.py`, `test_meas.py` and `test_eink_panels.py` |
+| `overlay_windows.py` | puts the real words of the patch windows over the ROM dump (see "ROM mode in detail") |
 | `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
 | `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
-| `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop`, and `Client`, a connected central: ATT requests to the ROM's server, no radio and no L2CAP |
+| `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop`, `Client`, a connected central: ATT requests to the ROM's server, no radio and no L2CAP, and `Stack`: packets from the link layer up |
 | `fwstatus.py` | decoders for BOOT_STATUS (format 1/2) and DIAG (format 1/2/3/4) |
 | `test_boot_guard.py` | boot-guard scenarios over persistent flash, fault injection, survived gating |
 | `test_bootloader.py` | the clock's own bootloader against `bootloader_model.py`, then our image from its reset vector: power-on, watchdog resets, rollback |
 | `test_suota_fw.py` | the real SDK SUOTA receiver against the flash firewall and the SUOTA layer; DUMP handlers |
 | `test_eink_diff.py` | differential e-ink bus test, one comparison per panel type stock drives, and a render sweep |
 | `test_eink_panels.py` | the whole FULL firmware on a clock of each panel type (hardware record, first refresh, wake-ups, minute updates, lost jobs, BUSY of A1) |
+| `test_eink_busy.py` | FULL: the refresh waits of a WF panel end on BUSY, through a model of the wake-up controller and the SDK's real message path; the fixed wait as the fallback; the DIAG counters |
+| `test_meas.py` | FULL: the SHTC3 is read in the first wait of the display job, never too early; a timer reads it when no job runs; a sensor that does not answer |
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | the ROM fixes the image installs (both modes); ROM mode: dump checks, trampolines, patch unit, replaced message handlers, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
+| `test_sdk_fixes.py` | ROM mode only: the ROM fixes a client reaches before pairing (connection request, channel map update, data packet while an encryption starts, L2CAP packet in fragments), each input with the fix and with the ROM's own code |
 | `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins) |
 | `test_rtc.py` | the RTC (`i2cmodel.Bm8563`) and the values a client writes and reads: settings record at boot, answers to clock and units writes when transfers fail, writes that repeat, an RTC that answers again (panel types WF, LN and A1; `--type N` runs every scenario on one type), the clock and units values at a new connection. Connections and writes go through the SDK's handlers (application task, CUSTS1); the ATT layer and its database in the ROM are not run, a table of stored values stands in; flash reads skip the SPI bus (`Unit(fast_flash=True)`) to keep it short |
 
@@ -220,6 +226,36 @@ In off mode only the first part runs.
   25 s (FULL, after the peripherals start at 10 s). An early build without the re-arm
   failed here the way the device did: the guard timer never fired and DIAG progress stayed
   `0x07`.
+
+## test_sdk_fixes.py
+
+`test_rom.py` shows that the fixes are installed; this suite shows what they do. It needs the mask
+ROM and prints `SKIP` with 0 checks without it. The same suite runs on every build (about 3 s).
+
+The firmware boots natively up to advertising. A PDU is put into a receive buffer of the exchange
+memory, and the ROM function that the receive interrupt calls gets that buffer (`llm_con_req_ind`,
+`llc_cntl_rcv`, `llc_data_rcv`). From there the link layer, HCI, L2CAP, the ATT server and the
+application run. Each input runs twice: with the image's fixes, and with that one entry of the
+patch unit switched off, so that the ROM's own code handles it. RAM, the BLE registers and the clock
+go back to a saved state before every input.
+
+| Input | With the fix | The ROM's own code |
+|---|---|---|
+| connection request with a field outside the specification that the ROM accepts | ignored, still advertising | connects, advertising ends, the application is told |
+| the same with a field that the ROM checks too | ignored | ignored |
+| channel map update that comes too late | new map in use at once, the next request is answered | disconnects |
+| channel map update in time | waits for its instant | the same |
+| data packet while an encryption starts | closed at once, nothing sent | answers in the clear, reports an encryption change to the host, still connected until the peer acknowledges |
+| request in fragments, one of which ends inside the headers | put together first: one whole request, wherever it is cut | not served, or memory behind the message would be overwritten |
+| request in fragments, the first holds the headers | served | served |
+
+The bench reports a write behind the message and does not carry it out. "The ROM's own code" for the
+last three rows means without data patch 20, so all seven message handlers are the ROM's; the
+function that unpacks the L2CAP header is the SDK library's in both cases (jump table), as it was
+with SDK 6.0.12. The fix for fragments is in SDK 6.0.12 too, and so in v0.1.0.
+
+Not covered: what the radio does (no event ends, so an instant never arrives and a closing
+connection stays in its last state), and packets of an encrypted link (no AES engine).
 
 ### SDK init (how a function is called without running `main`)
 
@@ -577,4 +613,5 @@ present.
   (see "ROM mode in detail").
   The BLE core model has no AES engine, no event scheduler and no radio, so anything
   that needs a cipher result, an advertising/connection event to complete or RX data is
-  out of reach; `test_rom.py` stops at what the kernel timer path needs.
+  out of reach; `test_rom.py` stops at what the kernel timer path needs, and
+  `test_sdk_fixes.py` puts received packets into the buffers itself.

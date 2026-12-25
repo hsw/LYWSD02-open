@@ -36,6 +36,9 @@ import zlib
 from pathlib import Path
 from typing import Callable
 
+from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R2, UC_ARM_REG_SP
+
+import rommodel
 from bootloader_model import CODE_OFFSET
 from emu_core import (POR_TIMER_REG, REPO, RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu, ElfImage,
                       dwarf_lookup)
@@ -425,3 +428,157 @@ class Client(Host):
     def write(self, handle: int, value: bytes) -> int | None:
         """A write request; its ATT status, None without an answer."""
         return self.error(self.request(self.write_req(handle, value)))
+
+
+# Link layer
+LLID_CONTINUE, LLID_START, LLID_CONTROL = 1, 2, 3
+ALL_CHANNELS = b"\xff\xff\xff\xff\x1f"
+
+
+class Stack(Host):
+    """ROM mode: the firmware in `e` (booted, system_init not yet run) up to advertising, driven from
+    the link layer up. There is no radio: what the receiver would leave behind is put in its place.
+    case() goes back to a saved state (advertising, connected) and can switch ROM fixes off."""
+
+    STATES = ("LLC_FREE", "LLC_CONNECTED", "LLC_MAP_UPD_WAIT_INSTANT", "LLC_STOPPING", "LLCP_WAIT_ACK")
+    IDS = (*STATES, "LLM_ADVERTISING", "TASK_LLM", "TASK_LLC", "LLC_LLCP_TX_CFM", "TASK_GATTC",
+           "L2CC_PDU_RECV_IND", "L2CC_PDU_SEND_REQ", "HCI_EVENT")
+    # Members of structs that the image's DWARF does not describe (llc.h, l2cc.h, co_buf.h)
+    LLC_DISC_REASON, L2CC_RECV, CO_BUF_RX_DESC, RX_DESC_SIZE = 0x4F, 0x04, 0x130, 10
+
+    def __init__(self, e: Emu):
+        system_init_native(e)
+        super().__init__(e, MainLoop(e))
+        self.loop.run_until(5_000_000)          # the background CRC check of the banks is over
+        layout, _ = dwarf_lookup(e.elf.path, ("jump_table.c",), structs=("ea_elt_tag", "lld_evt_tag"))
+        self.counter = layout["ea_elt_tag"]["env"][0] + layout["lld_evt_tag"]["counter"][0]
+        self.all_fixes = e.patch_valid
+        self.answers: list[bytes] = []          # what the ATT server hands to L2CAP
+        self.requests: list[bytes] = []         # what L2CAP hands to the ATT server
+        self.beyond: list[int] = []             # copies past the end of the packet's message
+        self.calls: list[str] = []              # the watched functions that ran
+        self.room = 0
+        e.probe(self.rom["ke_msg_alloc"], self._alloc)
+        e.probe(self.rom["ke_msg_send"], self._send)
+        e.probe(self.rom["__aeabi_memcpy8"], self._copy)
+        watched = {n: self.rom[n] for n in ("llc_terminate_ind_pdu_send", "llc_common_enc_change_evt_send")}
+        watched |= {n: e.elf.addr(n) for n in ("PATCHED_llm_con_req_ind", "PATCHED_llc_ch_map_req_ind",
+                                               "PATCHED_llc_data_ind_handler",
+                                               "PATCHED_hci_acl_data_rx_handler")}
+        for name, addr in watched.items():
+            e.probe(addr, lambda _em, n=name: self.calls.append(n))
+        self.advertising = self.save()
+        # interval 1 s: the link is given up after six events without a packet, and none comes here
+        self.connection_request(interval=800, timeout=3200)
+        self.run(50)
+        self.connected = self.save()
+
+    # what the probes see -------------------------------------------------------------
+    def _alloc(self, e):
+        if e.arg(0) == self.ids["L2CC_PDU_RECV_IND"]:
+            self.room = e.arg(3)
+
+    def _send(self, e):
+        mid, dst, _, n = self.header(e.arg(0))
+        if mid == self.ids["L2CC_PDU_SEND_REQ"]:
+            self.answers.append(self.sent_pdu(e.arg(0), n)[1][:5])
+        elif mid == self.ids["L2CC_PDU_RECV_IND"] and dst & 0xFF == self.ids["TASK_GATTC"] & 0xFF:
+            status, op, handle, size = struct.unpack("<B9xBxHH", e.read(e.arg(0), 16))
+            self.requests.append(b"error" if status else
+                                 struct.pack("<BH", op, handle) + e.read(e.arg(0) + 16, min(size, 32)))
+
+    def _copy(self, e):
+        """A copy that starts in the message of the packet and ends behind it is reported, not made."""
+        at, n = e.arg(0), e.arg(2)
+        l2cc = e.u32(e.elf.addr("l2cc_env"))
+        msg = e.u32(l2cc + self.L2CC_RECV) if l2cc else 0
+        if msg and self.room and msg <= at <= msg + self.room < at + n:
+            self.beyond.append(at + n - msg - self.room)
+            e.uc.reg_write(UC_ARM_REG_R2, 0)
+
+    # states ------------------------------------------------------------------------------
+    def save(self):
+        e = self.e
+        ble = {k: dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v
+               for k, v in vars(e.ble).items() if k != "emu"}
+        return e.read(SYSRAM_BASE, SYSRAM_SIZE), ble, dict(e.regs), e.now_us
+
+    def case(self, state, off: int = 0):
+        """Go on from a saved state, without the fixes in `off` (bits of PATCH_VALID)."""
+        e = self.e
+        ram, ble, regs, now = state
+        e.write(SYSRAM_BASE, ram)
+        for k, v in ble.items():
+            setattr(e.ble, k, dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+        e.regs.clear()
+        e.regs.update(regs)
+        e.now_us = now
+        e.patch_unit.write(rommodel.PATCH_VALID_OFF, 4, self.all_fixes & ~off)
+        for seen in (self.answers, self.requests, self.beyond, self.calls):
+            seen.clear()
+        self.room = 0
+
+    def state(self, task: str = "TASK_LLC") -> int:
+        return self.e.call(self.rom["ke_state_get"] | 1, self.ids[task])
+
+    def state_name(self) -> str:
+        n = self.state()
+        return next((s for s in self.STATES if self.ids[s] == n), str(n))
+
+    @property
+    def llc(self) -> int:
+        return self.e.u32(self.e.elf.addr("llc_env"))
+
+    def reason(self) -> int:
+        return self.e.u8(self.llc + self.LLC_DISC_REASON)
+
+    def app_connected(self) -> bool:
+        return self.e.u8(self.e.elf.addr("conn_active")) != 0
+
+    # what the receiver does -----------------------------------------------------------
+    def receive(self, buf: int, header: int, pdu: bytes) -> int:
+        """A PDU in receive buffer `buf`, old bytes (0xFF) behind it. Returns the descriptor."""
+        e = self.e
+        desc = e.u32(e.elf.addr("co_buf_env") + self.CO_BUF_RX_DESC) + self.RX_DESC_SIZE * buf
+        e.write(desc + 4, struct.pack("<H", header | len(pdu) << 8))
+        e.write(e.call(self.rom["co_buf_rx_buffer_get"] | 1, desc), pdu.ljust(40, b"\xff"))
+        return desc
+
+    def packet(self, llid: int, pdu: bytes, buf: int = 0):
+        """A packet of the connection: queued for the link layer, not yet handled."""
+        self.receive(buf, llid, pdu)
+        self.e.call(self.rom["llc_cntl_rcv" if llid == LLID_CONTROL else "llc_data_rcv"] | 1, 0, buf)
+
+    def connection_request(self, window=2, offset=4, interval=24, latency=0, timeout=500,
+                           channels=ALL_CHANNELS, hop=7):
+        """CONNECT_IND from a public address: addresses, access address, CRC start, the fields."""
+        pdu = (bytes(range(1, 7)) + bytes(6) + b"\x12\x34\x56\x78" + b"abc"
+               + struct.pack("<BHHHH", window, offset, interval, latency, timeout)
+               + channels + bytes([hop | 1 << 5]))
+        self.e.call(self.rom["llm_con_req_ind"] | 1, self.receive(0, 0x05, pdu))
+
+    def schedule_until(self, n: int, act) -> bool:
+        """One pass of the kernel, with act() just before it takes its n-th message, as an
+        interrupt there would. False: there were not that many, act() did not run."""
+        e, uc = self.e, self.e.uc
+        uc.reg_write(UC_ARM_REG_SP, e.stack_top)
+        uc.reg_write(UC_ARM_REG_LR, RET_MAGIC | 1)
+        pc, take = self.loop.rwip_schedule, self.rom["ke_queue_extract"]
+        for k in range(1, n + 1):
+            e.run(pc, take)
+            if uc.reg_read(UC_ARM_REG_PC) == RET_MAGIC:
+                return False
+            if k == n:
+                before, top = uc.context_save(), e.stack_top
+                e.stack_top = uc.reg_read(UC_ARM_REG_SP) - 8
+                act()
+                e.stack_top = top
+                uc.context_restore(before)
+            e.run(take | 1, RET_MAGIC, max_insns=1)         # past the stop address
+            pc = uc.reg_read(UC_ARM_REG_PC) | 1
+        return e.run(pc, RET_MAGIC) == "reached"
+
+    def acknowledged(self):
+        """The peer has acknowledged our link layer PDU."""
+        self.e.call(self.rom["ke_msg_send"] | 1, self.message(
+            "LLC_LLCP_TX_CFM", self.ids["TASK_LLC"], self.ids["TASK_LLC"], b""))
