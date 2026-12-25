@@ -11,9 +11,13 @@ For every function wrapped with `ld --wrap=<fn>`:
 It also prints, from the linker map / cross-reference table, which objects reference
 each wrapper (the evidence that callers were redirected).
 
-usage: check_flash_wrap.py --objdump OBJDUMP --nm NM --map MAP ELF FN... [-- FN...]
+usage: check_flash_wrap.py --objdump OBJDUMP --nm NM --map MAP ELF FN... [-- FN:USER[:ENTRY]...]
 Functions after `--` are checked the same way (the SUOTA receiver entry points, and the
-ROM's ATT handler: its address must not be in the SDK's jump table).
+ROM's ATT handler: its address must not be in the SDK's jump table), and every image must
+have them and use their wrapper: a missing <fn> or __wrap_<fn> is a violation, and so is a
+USER, a function or a table, that neither calls __wrap_<fn> nor holds its address. With ENTRY,
+the enumerator of --entries (a C header) for an entry of the table USER, that very entry must
+hold it. An SDK that renames or bypasses one would otherwise pass with nothing in front of it.
 Exit status 0 = OK, 1 = violation.
 """
 import argparse
@@ -28,14 +32,15 @@ def run(cmd):
 
 
 def symbols(nm, elf):
-    """name -> address for function symbols (Thumb bit cleared). ROM functions are absolute
-    symbols (A)."""
-    out = {}
-    for line in run([nm, "-n", elf]).splitlines():
-        parts = line.split()
-        if len(parts) == 3 and parts[1] in "TtWwA":
-            out.setdefault(parts[2], int(parts[0], 16) & ~1)
-    return out
+    """name -> address (Thumb bit cleared), name -> size of the symbols in code sections, which
+    are functions and constant tables. ROM functions are absolute symbols (A), without a size."""
+    out, sizes = {}, {}
+    for line in run([nm, "-n", "-S", elf]).splitlines():
+        parts = line.split()        # address, size if known, type, name
+        if len(parts) >= 3 and parts[-2] in "TtWwA" and parts[-1] not in out:
+            out[parts[-1]] = int(parts[0], 16) & ~1
+            sizes[parts[-1]] = int(parts[1], 16) if len(parts) == 4 else 0
+    return out, sizes
 
 
 def section_objects(map_text):
@@ -109,18 +114,39 @@ def loaded_words(elf):
             yield name(sh_name), sh_addr + o, struct.unpack_from("<I", blob, o)[0]
 
 
-def main():
+def entry_index(header, name):
+    """The value of an enumerator that is counted from 0. Refused if that is not plain to see:
+    it has a value of its own, or another value or a preprocessor line is in front of it."""
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.S)
+    m = re.search(r"\{([^{}]*?)\b" + name + r"\b\s*(=?)", text)
+    before = re.sub(r"^\s*\w+\s*=\s*0\s*,", ",", m.group(1)) if m else "#"
+    if "#" in before or "=" in before or m.group(2):
+        raise SystemExit(f"--entries: cannot tell the number of {name}")
+    return before.count(",")
+
+
+def main(argv):
+    # by hand: argparse drops the "--"
+    argv, needed = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, None)
     ap = argparse.ArgumentParser()
     ap.add_argument("--objdump", default="arm-none-eabi-objdump")
     ap.add_argument("--nm", default="arm-none-eabi-nm")
     ap.add_argument("--map", required=True)
     ap.add_argument("--sdk-source", help="spi_flash.c, to list mutating entry points not wrapped")
+    ap.add_argument("--entries", help="header with the enumerators ENTRY")
     ap.add_argument("elf")
     ap.add_argument("funcs", nargs="+")
-    a = ap.parse_args()
-    funcs = [f for f in a.funcs if f != "--"]
+    a = ap.parse_args(argv)
+    if needed == []:
+        ap.error("no functions after --")
+    if not all(re.fullmatch(r"\w+:\w+(:\w+)?", n) for n in needed or []):
+        ap.error("after --: FN:USER[:ENTRY]")
+    needed = {fn: rest for fn, *rest in (n.split(":") for n in needed or [])}
+    if any(len(rest) > 1 for rest in needed.values()) and not a.entries:
+        ap.error("an ENTRY needs --entries")
+    funcs = a.funcs + list(needed)
 
-    syms = symbols(a.nm, a.elf)
+    syms, sizes = symbols(a.nm, a.elf)
     map_text = open(a.map).read()
     objs = section_objects(map_text)
     xref = cref(map_text)
@@ -133,6 +159,18 @@ def main():
     for f in real:
         if "__wrap_" + f not in syms:
             bad.append(f"{f}: real function linked but __wrap_{f} missing")
+    for f, (user, *entry) in needed.items():
+        if f not in real:
+            bad.append(f"{f}: not linked, but every image needs it behind its wrapper")
+        elif "__wrap_" + f in syms:
+            wrap, lo = syms["__wrap_" + f], syms.get(user, 0)
+            if entry:
+                at = lo + 4 * entry_index(open(a.entries, errors="replace").read(), entry[0])
+                if (at, wrap | 1) not in [(x, w) for _, x, w in words] or at >= lo + sizes.get(user, 0):
+                    bad.append(f"{f}: entry {entry[0]} of {user} does not hold __wrap_{f}")
+            elif not any(caller == user and target == wrap for caller, _, target in branches) and not any(
+                    w == wrap | 1 and lo <= at < lo + sizes.get(user, 0) for _, at, w in words):
+                bad.append(f"{f}: {user} does not use __wrap_{f}")
 
     for caller, at, target in branches:
         f = by_addr.get(target)
@@ -186,4 +224,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

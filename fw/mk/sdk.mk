@@ -277,12 +277,14 @@ $(LST): $(ELF)
 	@$(OBJDUMP) -d -h -t $< > $@
 
 # mkimage reads "#define SDK_VERSION" / "#define SDK_VERSION_DATE" from a
-# header; generate one from VERSION (max 15 chars in the image header).
-$(VER): $(MAKEFILE_LIST) | $(OUT_DIR)
-	@printf '#define SDK_VERSION "%s"\n#define SDK_VERSION_DATE "%s"\n' \
-	  '$(VERSION)' "$$(date -u '+%Y-%m-%d %H:%M')" > $@
+# header; generate one from VERSION (max 15 chars in the image header). The date is a
+# placeholder that mkimage insists on: the header tool below writes the time stamp.
+$(VER): $(MAKEFILE_LIST) $(FLAGS_STAMP) | $(OUT_DIR)
+	@printf '#define SDK_VERSION "%s"\n#define SDK_VERSION_DATE "2000-01-01 00:00"\n' '$(VERSION)' > $@
 
-# mkimage leaves a 0x00 among the header bytes that the boot guard counts in: repaired and
+# The header tool writes the time stamp whenever the image is made: a SUOTA receiver refuses an
+# image with the version and time stamp of the one in the target bank, whatever its code.
+# mkimage also leaves a 0x00 among the header bytes that the boot guard counts in: repaired and
 # checked before the file gets its final name.
 IMG_HDR_TOOL := $(FW_ROOT)/tools/fix_image_header.py
 IMG_HDR_TEST := $(FW_ROOT)/tools/test_fix_image_header.py

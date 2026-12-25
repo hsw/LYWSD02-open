@@ -137,7 +137,7 @@ endif
 # length clamp underflows above chip_size) are wrapped as well. The SDK
 # SUOTA receiver entry points called by its task are wrapped too (app/suota_guard.c).
 # tools/check_flash_wrap.py verifies the linked ELF: no call or address reference to
-# the real functions from outside spi_flash.c and the wrappers.
+# the real functions from outside spi_flash.c and the wrappers, and WRAP_USERS use theirs.
 FLASH_WRAP := spi_flash_page_erase spi_flash_block_erase spi_flash_block_erase_no_wait \
   spi_flash_chip_erase spi_flash_chip_erase_forced \
   spi_flash_page_program spi_flash_page_program_buffer spi_flash_page_program_dma \
@@ -153,6 +153,11 @@ SUOTA_WRAP := app_suotar_read_mem app_suotar_img_hdlr
 # The ROM's handler of received ATT PDUs, which the ROM calls through the SDK's jump table:
 # app/att_filter.c refuses prepared writes in front of it.
 ATT_WRAP := atts_l2cc_pdu_recv_handler_func
+# who must reach the wrappers of the last two lists: the SUOTAR task's handlers of MEM_DEV and
+# PATCH_DATA, and one entry of the jump table, given by its name in the SDK's list of them
+WRAP_USERS := app_suotar_read_mem:suotar_patch_mem_dev_ind_handler \
+  app_suotar_img_hdlr:suotar_patch_data_ind_handler \
+  atts_l2cc_pdu_recv_handler_func:rom_func_addr_table_var:atts_l2cc_pdu_recv_handler_func_pos
 EXTRA_LDFLAGS += $(foreach f,$(FLASH_WRAP) $(SUOTA_WRAP) $(ATT_WRAP),-Wl,--wrap=$(f))
 
 # --- SDK fixes applied at build time to copies in $(OUT_DIR)/gen/sdk (mk/sdk.mk) ----
@@ -175,17 +180,21 @@ RAM_CHECK  := $(FW_ROOT)/tools/check_ram_layout.py
 RAM_CHECK_TEST := $(FW_ROOT)/tools/test_check_ram_layout.py
 # the one definition, which the start-up file and the linker script read too
 STACK_SIZE := $(shell sed -n 's/^\#define STACK_SIZE  *(\(.*\))$$/\1/p' $(FW_ROOT)/config/da1458x_config_advanced.h)
-.PHONY: wrapcheck ramcheck
-all: wrapcheck ramcheck
-# stack, start-up tables, uninit retention area, fault handlers; first the tests of the
-# check itself
-ramcheck: $(ELF) $(RAM_CHECK) $(RAM_CHECK_TEST)
+# Both checks come before every file that can be flashed, also when only that file is asked for;
+# one that fails leaves none, not even of an earlier build.
+CHECKED := $(OUT_DIR)/checked
+$(BIN) $(HEX) $(IMG): $(CHECKED)
+# RAM check: stack, start-up tables, uninit retention area, fault handlers; first the tests of
+# the check itself
+$(CHECKED): $(ELF) $(WRAP_CHECK) $(RAM_CHECK) $(RAM_CHECK_TEST)
+	@rm -f $@ $(BIN) $(HEX) $(IMG)
 	@python3 -I $(RAM_CHECK_TEST)
 	@python3 -I $(RAM_CHECK) --stack-size $(STACK_SIZE) $(ELF)
-wrapcheck: $(ELF) $(WRAP_CHECK)
 	@python3 -I $(WRAP_CHECK) --objdump $(OBJDUMP) --nm $(CROSS)nm --map $(OUT_DIR)/$(NAME).map \
 	  --sdk-source $(SDK_ROOT)/sdk/platform/driver/spi_flash/spi_flash.c \
-	  $(ELF) $(FLASH_WRAP) -- $(SUOTA_WRAP) $(ATT_WRAP)
+	  --entries $(SDK_ROOT)/sdk/platform/arch/user_config_defs.h \
+	  $(ELF) $(FLASH_WRAP) -- $(WRAP_USERS)
+	@touch $@
 
 # E-ink waveform sets: the vendored copy if present, else generated from STOCK_IMG.
 # The font / wiring / icon tables are hand-authored (drivers/eink/eink_font.c);

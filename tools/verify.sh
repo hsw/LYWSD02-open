@@ -7,10 +7,10 @@
 # (Docker, make -j), plus FULL with UART_LOG=1 (the debug variant, so the log path keeps
 # building without warnings and booting in the emulator) and with EINK_TEST=1 (only for the
 # checks of its test jobs). Phase 2 runs every check against exactly those files: host tests
-# (application, drivers, display), GATT checks, tools/ble pytest, the fw/qa tooling, the
-# uploader dry run, every emulator suite, fw/qa (static analysis, sanitizers, fuzzing) and
-# CBMC. Phase 3 compares fw/qa findings with the baseline and prints a timing table and the
-# image md5s.
+# (application, drivers, display), GATT checks, tools/ble pytest, the fw/qa tooling, the tests of
+# the link check, the uploader dry run, every emulator suite, fw/qa (static analysis, sanitizers,
+# fuzzing) and CBMC. Phase 3 compares fw/qa findings with the baseline and prints a timing table
+# and the image md5s.
 #
 # clang-tidy, gcc -fanalyzer and CBMC run in Docker: without --no-qa and --no-cbmc the image
 # lywsd02-qa must exist (fw/qa/README.md). --no-qa leaves out all of the static analysis.
@@ -108,6 +108,9 @@ run_job() {
     qa-tools)                   # a tool of fw/qa that is missing or breaks off must fail
         python3 -I fw/qa/tools/test_qa.py >"$log" 2>&1 || rc=$?
         msg=$(grep -E "^Ran " "$log") ;;
+    wrap-check)                 # the tests of fw/tools/check_flash_wrap.py; `make` runs the check itself
+        python3 -I fw/tools/test_check_flash_wrap.py >"$log" 2>&1 || rc=$?
+        msg=$(tail -1 "$log") ;;
     dry-run)
         (cd tools/ble && uv run --quiet --with bleak python -I suota_upload.py upload \
             --image "$VERIFY_OUT/min/lywsd02-rec.img" --dry-run) >"$log" 2>&1 || rc=$?
@@ -182,7 +185,7 @@ echo "== phase 1: build  ->  ${VERIFY_OUT#"$REPO"/}"
 "${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: build:min build:full build:rt build:log build:etest || fail=1
 if [ $fail != 0 ]; then echo "build failed, stopping"; exit 1; fi
 
-jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools)
+jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools wrap-check)
 if [ $EMU = 1 ]; then
     for v in full rt min; do
         for t in recovery boot_guard suota_fw; do

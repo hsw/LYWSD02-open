@@ -50,8 +50,9 @@ daily use; see `../docs/behaviour.md` "e-ink test image" and `../tools/eink-test
 Both test variants only add code under their own macro: the production images are
 byte-identical with or without it.
 
-Every link runs `tools/check_flash_wrap.py` (see "Flash firewall"); the build fails if a
-flash call site is not wrapped. It also runs `tools/check_ram_layout.py`:
+Every link runs two checks before the `.bin`, `.hex` and `.img` are made; if one fails, none of
+these files is left. `tools/check_flash_wrap.py` (see "Flash firewall") fails the build if a
+flash call site is not wrapped. The other is `tools/check_ram_layout.py`:
 - no two areas overlap, and nothing above `.data` has contents;
 - the stack has its `STACK_SIZE` bytes, lies above the heap, and the vector table starts with it;
 - the start-up tables clear exactly `.bss` and `RET_DATA` and copy exactly `.data`, and the symbols
@@ -71,9 +72,12 @@ bootloader loads the code to SysRAM 0x07FC0000 and a longer image overwrites the
 **Image file.** `tools/fix_image_header.py` runs after `mkimage`. The boot guard keeps its marks in
 the reserved bytes 33–62 of the image header and reads a zero bit there as used, so bytes 33–63 must
 be 0xFF; `mkimage` writes 0x00 into byte 33, and the tool repairs that. It stops the build if another
-of these bytes is not 0xFF, or if the length of the file is a multiple of 4096: a SUOTA receiver
-would then erase the sector after the image as well, and `tools/ble` refuses such a file. The linker
-script avoids that length with one more word at the end of `.data`.
+of these bytes is not 0xFF, if the image is encrypted, or if the length of the file is a multiple of
+4096: a SUOTA receiver would then erase the sector after the image as well, and `tools/ble` refuses
+such a file. The linker script avoids that length with one more word at the end of `.data`. The tool
+also writes the time stamp, in seconds, each time the image is made: a receiver refuses an image
+with the version and time stamp of the one in the target bank, whatever its code. So two builds of
+one version that finish within the same second count as the same image.
 
 **SDK fixes** (`sdk-edits/*.edit`, `SDK_EDITS` in the Makefile): `tools/apply_sdk_edits.py`
 applies each script to a copy of the SDK file in `<OUT_DIR>/gen/sdk/`, and the build uses the
@@ -195,7 +199,8 @@ Makefile links with `-Wl,--wrap=<fn>` for every mutating function of
 `sdk/platform/driver/spi_flash/spi_flash.c` (`FLASH_WRAP`), plus the chip-size setters
 and the reads, for the two SUOTA receiver entry points (`SUOTA_WRAP`) and for the ROM's
 handler of ATT PDUs in the SDK's jump table (`ATT_WRAP`, `app/att_filter.c`).
-`tools/check_flash_wrap.py` then checks the linked ELF and prints the evidence:
+`tools/check_flash_wrap.py` then checks the linked ELF, also that the SUOTA task and the jump table
+use the wrappers (`WRAP_USERS`), and prints the evidence:
 
 ```
 spi_flash_block_erase   real linked  __wrap refs: app_suotar.o; real called by: __wrap_spi_flash_block_erase
@@ -238,9 +243,9 @@ default), applied immediately while advertising, else at the next adv start.
 
 | Image | text | data | bss | `.bin` | `.img` |
 |---|---|---|---|---|---|
-| FULL `lywsd02-open` | 56052 | 1252 | 9304 | 57304 | 57368 |
-| MINIMAL `lywsd02-rec` | 43368 | 1244 | 9392 | 44612 | 44676 |
-| FULL + `DIAG_DUMP=1` | 57496 | 1252 | 9568 | 58748 | 58812 |
+| FULL `lywsd02-open` | 56420 | 1252 | 9304 | 57672 | 57736 |
+| MINIMAL `lywsd02-rec` | 43732 | 1244 | 9392 | 44976 | 45040 |
+| FULL + `DIAG_DUMP=1` | 57864 | 1252 | 9568 | 59116 | 59180 |
 
 The stack (1536 bytes) counts as bss. The numbers are of the current sources, not of the release
 v0.1.0.
@@ -251,9 +256,9 @@ FULL layout:
 |---|---|---|
 | vectors `ER_IROM1` + patch table `ER_IROM2` | 0x07FC0000 | 0xC0 + 0x50 |
 | TRNG buffer `LR_TRNG_ZI` (must be < 64 KB) | 0x07FC0110 | 0x400 |
-| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCDFD8 |
-| `.bss` + non-retained heap `ER_NZI` | 0x07FCDFD8 | ends 0x07FCE4DC |
-| free for growth | 0x07FCE4DC–0x07FD39E8 | ~21.3 KB |
+| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCE148 |
+| `.bss` + non-retained heap `ER_NZI` | 0x07FCE148 | ends 0x07FCE64C |
+| free for growth | 0x07FCE64C–0x07FD39E8 | 21 KB |
 | stack | 0x07FD39E8–0x07FD3FE8 | 0x600 |
 | `RET_DATA_UNINIT` (reset-cause mark + crash record; not in the zero table, above the stack and below the bootloader's RAM at 0x07FD4000, `sdk-edits/03`) | 0x07FD3FE8 | 0x14 (of 0x18) |
 | retained `RET_DATA` + `RET_HEAP` | 0x07FD41EC | 0x944 + 0xFFC |
@@ -262,8 +267,8 @@ FULL layout:
 The stack and `RET_DATA_UNINIT` have the same addresses in every variant. Under the stack is only free
 RAM, so an overflow reaches neither the marks nor a heap.
 
-Our code (`size` of the objects, text): app ≈ 17.6 KB (app_main 2.8, boot_guard 3.0 + 2.4
-logic, app_logic 1.6, user_app 1.5, flash firewall 1.5, recovery 1.4, app_gatt 1.0, SUOTA
+Our code (`size` of the objects, text): app ≈ 17.8 KB (app_main 2.8, boot_guard 3.0 + 2.4
+logic, app_logic 1.7, user_app 1.7, flash firewall 1.5, recovery 1.4, app_gatt 1.0, SUOTA
 checks 0.8, diag 0.8, GATT table 0.6), CUSTS1 SDK sources 3.6 KB, HAL 1.7 KB, drivers ≈
 6.2 KB (eink 3.9, its font and segment maps 0.5, bm8563 1.1, shtc3 0.6) plus generated
 e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
