@@ -17,19 +17,21 @@ The dump is read here and mapped read-only + exec at 0x07F00000 inside each Unic
 instance; only that in-emulator copy is patched (BKPT #0x5A at stub entries, the patch
 unit's data patches). Nothing is written back to disk.
 
-What the dump is: a read by our MINIMAL image over BLE while its patch unit was active,
-so it shows the ROM through that patch unit. The ten patch-hook stubs (`push {r0,r1};
-movs r0,#0xC0; ldr r0,[r0,#N]; str r0,[sp,#4]; pop {r0,pc}`) at the entries patch_func()
-patches are the patch unit's substitution, not ROM bytes, and the word at 0x07F1BF8C is
-that build's data patch.
+What the dump is: a read by our MINIMAL image (an SDK 6.0.12 build) over BLE while its
+patch unit was active, so it shows the ROM through that patch unit. The ten patch-hook
+stubs (`push {r0,r1}; movs r0,#0xC0; ldr r0,[r0,#N]; str r0,[sp,#4]; pop {r0,pc}`) at the
+entries that build's patch_func() patches are the patch unit's substitution, not ROM
+bytes. The word at 0x07F1BF8C was that build's data patch; its real value is known
+(DUMP_DATA_PATCH) and always restored.
 
 The real words there were read over SWD with PATCH_VALID = 0 (`atom_swd.py patchread`,
 dumps/rom_patch_windows.txt). If that file exists (LYWSD02_ROM_WINDOWS=<path>|off
 overrides it), they are overlaid on the dump: then the windows hold real ROM code, a patch
 hook is installed only when the firmware enables that entry, and any patch set (the stock
 image's too) can run. Without the file the real bytes are unknown: the ten windows are
-hooks from the start, and running one whose entry the firmware did not enable fails
-(fine for every SDK 6.0.12 build, which patches exactly those entries).
+hooks from the start, and running one whose entry the firmware did not enable fails. An
+SDK 6.0.24 build patches the same ten in the same slots and eight more, whose ROM bytes
+the dump does show: those are hooks only while the firmware enables them.
 """
 from __future__ import annotations
 
@@ -50,7 +52,7 @@ ROM_LEN = 0x20000                      # 128 KB mask ROM
 ROM_DUMP_DEFAULT = REPO / "dumps/rom_00000000_00020000.bin"
 ROM_WINDOWS_DEFAULT = REPO / "dumps/rom_patch_windows.txt"
 # the user's own copy of the Dialog SDK, as in fw/Makefile
-SDK_ROOT = Path(os.environ.get("SDK_ROOT", REPO / "sdk/dialog-6.0.12"))
+SDK_ROOT = Path(os.environ.get("SDK_ROOT", REPO / "sdk/dialog-6.0.24"))
 ROM_SYMBOLS_LDS = SDK_ROOT / "sdk/common_project_files/misc/da14585_symbols.lds"
 ROM_SYMBOLS_TXT = ROM_SYMBOLS_LDS.with_suffix(".txt")
 
@@ -64,6 +66,9 @@ TRAMP_RANGE = (0x07F026B0, 0x07F029F0)  # jump-table trampolines
 ROM_FUNC_ADDR_TABLE_PTR = 0x07FD7654   # uint32_t *rom_func_addr_table (set by arch_rom_init)
 ROM_CFG_TABLE_PTR = 0x07FD7658         # uint32_t *rom_cfg_table
 ROM_RAM = (0x07FD7600, 0x07FD8000)     # ROM variables (no scatter-load: the app zeroes it)
+# the ROM's pointer to the application's own message handlers (my_custom_msg_handlers), and
+# its value without a data patch; the dump shows the one of the firmware that made it
+DUMP_DATA_PATCH = (0x07F1BF8C, 0x07FC2758)
 PATCH_TABLE = 0x07FC00C0               # address 0xC0 seen through the remap of 0 to SysRAM
 
 BKPT_STUB = b"\x5a\xbe"                # BKPT #0x5A: handled in UC_HOOK_INTR (intno 7)
@@ -103,6 +108,10 @@ class RomImage:
     def u32(self, addr: int) -> int:
         return struct.unpack_from("<I", self.data, addr - ROM_BASE)[0]
 
+    def bytes_known(self, addr: int) -> bool:
+        """False for the entry of a window that only shows the patch unit's stub."""
+        return self.real_windows or addr not in self.hooks
+
 
 def _verify(data: bytes) -> str | None:
     if len(data) != ROM_LEN:
@@ -114,18 +123,19 @@ def _verify(data: bytes) -> str | None:
 
 
 def _load_symbols(img: RomImage):
-    """Code symbols: the T entries of the SDK da14585_symbols.txt inside ROM code (bit 0
-    cleared). D entries are data, some at odd addresses, and are left out. Entries the SDK
-    comments out with ';' (the app brings its own version) are ROM code too; the active
-    ones are taken first, so they win."""
+    """Code symbols: the entries of the SDK da14585_symbols.txt inside ROM code that are
+    marked T, or D at an odd address (bit 0 cleared). SDK 6.0.24 marks three functions it
+    patches as D; the real data, some of it at odd addresses too, lies outside ROM_CODE.
+    Entries the SDK comments out with ';' (the app brings its own version) are ROM code
+    too; the active ones are taken first, so they win."""
     syms: dict[int, str] = {}
-    pat = re.compile(r"(;?)\s*(0x[0-9a-fA-F]+)\s+T\s+([\w$]+)")
+    pat = re.compile(r"(;?)\s*(0x[0-9a-fA-F]+)\s+([TD])\s+([\w$]+)")
     found = [m for m in map(pat.match, ROM_SYMBOLS_TXT.read_text().splitlines()) if m]
     for m in sorted(found, key=lambda m: m.group(1)):
-        a = int(m.group(2), 16) & ~1
-        if ROM_CODE[0] <= a < ROM_CODE[1]:
-            syms.setdefault(a, m.group(3))
-            img.names.setdefault(m.group(3), a)
+        a = int(m.group(2), 16)
+        if ROM_CODE[0] <= a < ROM_CODE[1] and (m.group(3) == "T" or a & 1):
+            syms.setdefault(a & ~1, m.group(4))
+            img.names.setdefault(m.group(4), a & ~1)
     img.syms = syms
     img._sorted = sorted(syms)
 
@@ -169,6 +179,14 @@ def _find_hooks(img: RomImage):
         if m.start() % 2 == 0:
             ldr = img.data[m.start() + 4] | img.data[m.start() + 5] << 8
             img.hooks[ROM_BASE + m.start()] = 4 * ((ldr >> 6) & 0x1F)
+
+
+def _undo_data_patch(img: RomImage):
+    """The real word where the dump shows the data patch of the build that made it."""
+    addr, word = DUMP_DATA_PATCH
+    rom = bytearray(img.data)
+    struct.pack_into("<I", rom, addr - ROM_BASE, word)
+    img.data = bytes(rom)
 
 
 def _overlay_windows(img: RomImage):
@@ -227,6 +245,7 @@ def rom_config() -> tuple[str, RomImage | None, str]:
     _load_symbols(img)
     _decode_trampolines(img)
     _find_hooks(img)
+    _undo_data_patch(img)
     _overlay_windows(img)
     _ROM_CFG = ("rom", img, f"ROM mode: native ({img.path}, md5 {img.md5}, contents ok; "
                 f"{len(img.syms)} code symbols, {len(img.tramps)} trampolines, "

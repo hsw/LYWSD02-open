@@ -24,8 +24,9 @@ access are boot, not peripherals).
 Retained RAM across resets: a fresh Unicorn per boot (all RAM zero, the bootloader copy
 of the image at 0x07FC0000); for a non-power-on reset only the uninitialised retained
 section (__retention_mem_area_uninit_start__.._end__: reset-cause mark + crash record)
-is carried over, after checking that it lies outside the SDK 6.0.12 secondary
-bootloader's RAM (0x07FD4000-0x07FD7FFF), outside the image and outside the stack.
+is carried over, after checking that it lies outside the secondary bootloader's RAM
+(0x07FD4000-0x07FD7FFF), outside the image and above the stack, and that the image's own
+start-up code (Reset_Handler up to main) leaves it alone and clears .bss and RET_DATA only.
 A crash = the CPU stops (HardFault -> watchdog -> NMI -> SW reset on the chip); the next
 boot is a watchdog reset with the RAM marker left at "running".
 
@@ -34,15 +35,17 @@ Run: LYWSD02_ELF=fw/out/lywsd02-open.elf uv run --script tools/emu/test_recovery
 from __future__ import annotations
 
 import os
+import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
 from bootloader_model import select_boot_bank
 from unicorn import UC_HOOK_CODE
+from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP
 
-from emu_core import dwarf_lookup
-from fwboard import build_id, fcall, is_minimal, new_emu, our_elf
+from emu_core import RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu, dwarf_lookup
+from fwboard import build_id, elf_payload, fcall, is_minimal, new_emu, our_elf
 from fwstatus import decode_diag
 from test_boot_guard import BANK_B, Device, build_flash, gatt_reset, gatt_write
 
@@ -129,11 +132,11 @@ class Run:
         e.stub(elf.addr("app_easy_timer"), "app_easy_timer", timer)
         e.stub(elf.addr("app_easy_timer_cancel"), "app_easy_timer_cancel", cancel)
         if fast_flash:
-            def read_data(em):              # (data, address, uint16_t size, *actual_size)
-                n = em.arg(2) & 0xFFFF
+            def read_data(em):              # (data, address, uint32_t size, *actual_size)
+                n = em.arg(2)
                 assert not f.dpd and em.arg(1) + n <= len(f.data)
                 em.write(em.arg(0), f.data[em.arg(1):em.arg(1) + n])
-                em.write(em.arg(3), n.to_bytes(2, "little"))
+                em.w32(em.arg(3), n)
                 return 0
             e.stub(elf.addr("spi_flash_read_data"), "spi_flash_read_data", read_data)
         if elf.has("default_app_on_init"):
@@ -214,8 +217,9 @@ class Run:
             fcall(self.e, "user_app_adv_undirect_complete", GAP_ERR_CANCELED)
             self._scan()
 
-    def call(self, name: str, *args: int) -> int:
-        r = fcall(self.e, name, *args)
+    def call(self, func: str | int, *args: int) -> int:
+        """Call a function of the firmware, by name or address."""
+        r = fcall(self.e, func, *args) if isinstance(func, str) else self.e.call(func, *args)
         self._scan()
         self._settle_adv()
         return r
@@ -326,13 +330,62 @@ def scenario_layout():
     lo = elf.addr("__retention_mem_area_uninit_start__")
     hi = elf.addr("__retention_mem_area_uninit_end__")
     img_end = max(a + len(d) for a, d in elf.segments)
-    check("outside the SDK 6.0.12 bootloader RAM 0x07FD4000-0x07FD7FFF",
+    check("outside the bootloader RAM 0x07FD4000-0x07FD7FFF",
           hi <= BOOTLOADER_RAM[0] or lo >= BOOTLOADER_RAM[1], f"[{lo:#x}, {hi:#x})")
-    check("above the loaded image, .bss and heap; below the stack",
-          lo >= img_end and lo >= elf.addr("__HeapLimit") and hi <= elf.addr("__StackLimit"),
-          f"image end {img_end:#x} heap {elf.addr('__HeapLimit'):#x} "
-          f"stack limit {elf.addr('__StackLimit'):#x}")
+    limit, top = elf.addr("__StackLimit"), elf.addr("__StackTop")
+    check("above the loaded image, .bss, heap and stack (which grows away from it)",
+          img_end <= elf.addr("__HeapLimit") <= limit < top <= lo,
+          f"image end {img_end:#x} heap {elf.addr('__HeapLimit'):#x} stack {limit:#x}..{top:#x}")
     check("room for the reset mark (8 B) + crash record (12 B)", hi - lo >= 20, f"{hi - lo} B")
+
+
+def startup_diff(noise: bytes) -> tuple[str, str]:
+    """Run the start-up code, from Reset_Handler to main(), with `noise` in all of the SysRAM
+    that the image does not fill. Returns what is wrong ("": nothing) when the C library takes
+    over, right after the copy and zero tables, and at main()."""
+    elf = our_elf()
+    image = elf_payload(elf)
+    e = Emu(rom=None)
+    e.elf, e.stack_top = elf, elf.addr("__StackTop")
+    e.load_raw(SYSRAM_BASE, noise)
+    e.load_raw(SYSRAM_BASE, image)
+    clear = [(n, elf.addr(f"__{n}_start__"), elf.addr(f"__{n}_end__")) for n in ("bss", "ret_data")]
+    before = image + noise[len(image):]
+
+    def wrong(at_main: bool) -> str:
+        ram = e.read(SYSRAM_BASE, SYSRAM_SIZE)
+        want, skip = bytearray(before), [(elf.addr("__StackLimit"), e.stack_top)]
+        for name, a, b in clear:
+            want[a - SYSRAM_BASE:b - SYSRAM_BASE] = bytes(b - a)
+            if at_main and name == "bss":      # the C library's own variables are there
+                skip.append((a, b))
+        for a, b in skip:
+            want[a - SYSRAM_BASE:b - SYSRAM_BASE] = ram[a - SYSRAM_BASE:b - SYSRAM_BASE]
+        diff = [SYSRAM_BASE + i for i in range(SYSRAM_SIZE) if ram[i] != want[i]]
+        return f"{len(diff)} bytes from {diff[0]:#x} to {diff[-1]:#x}" if diff else ""
+    e.uc.reg_write(UC_ARM_REG_SP, e.stack_top)
+    e.uc.reg_write(UC_ARM_REG_LR, RET_MAGIC | 1)
+    res, pc = [], elf.addr("Reset_Handler")
+    for stop in ("_mainCRTStartup", "main"):
+        how = e.run(pc, elf.addr(stop), 1_000_000)
+        res.append(wrong(stop == "main") if how == "reached" else f"{stop} not reached: {how}")
+        pc = e.uc.reg_read(UC_ARM_REG_PC)
+    return res[0], res[1]
+
+
+def scenario_startup():
+    print("\n== start-up code: clears .bss and RET_DATA, nothing else ==")
+    elf = our_elf()
+    areas = {n: (elf.addr(f"__{n}_start__"), elf.addr(f"__{n}_end__")) for n in ("bss", "ret_data")}
+    uninit = elf.addr("__retention_mem_area_uninit_start__"), elf.addr("__retention_mem_area_uninit_end__")
+    # no byte is 0, so that a cleared one always shows, on both sides of every area
+    noise = bytes(random.Random(6024).choices(range(1, 256), k=SYSRAM_SIZE))
+    tables, at_main = startup_diff(noise)
+    text = ", ".join(f"{n} {a:#x}..{b:#x}" for n, (a, b) in areas.items())
+    check("after the copy and zero tables: both areas zero, all other RAM as before (but the stack)",
+          not tables and all(b > a for a, b in areas.values()), tables or text)
+    check("the same at main(), the reset mark and the crash record included",
+          not at_main, at_main or f"marks {uninit[0]:#x}..{uninit[1]:#x}")
 
 
 def scenario_window():
@@ -627,6 +680,7 @@ def main():
     _, enums = dwarf_lookup(our_elf().path, ("app_gatt.c",), enumerators=("CTRL_IDX_CMD_VAL",))
     IDX_CMD = enums["CTRL_IDX_CMD_VAL"]
     scenario_layout()
+    scenario_startup()
     scenario_fault_command()
     if is_minimal():
         scenario_minimal()

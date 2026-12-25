@@ -49,9 +49,9 @@ the profile task (CUSTS1), found in its message table; the answer is the ATT sta
 confirmation that the handler sends. Its messages and the ones of the application are
 delivered in their order, each to the task it is sent to. Not run: the stack's ATT layer and
 its attribute database (ROM). In its place stands a table of the values that the profile task
-stores, and a read here gets the table after all messages sent so far. So the tests show
-which messages are sent, where and in which order, but not what the stack does with a read
-that it has already when they are sent.
+stores (our own attribute table says which attributes have one), and a read here gets the
+table after all messages sent so far. So the tests show which messages are sent, where and in
+which order, but not what the stack does with a read that it has already when they are sent.
 
 On a MINIMAL image (no RTC code) the test passes with 0 checks.
 
@@ -227,7 +227,7 @@ class Bench:
         self.param = e.alloc(size)
         self.msg, _ = dwarf_lookup(e.elf.path, ("custs1_task.c",), structs=(
             "custs1_env_tag", "custs1_val_set_req", "gattc_write_req_ind", "gattc_write_cfm",
-            "ke_msg_handler", "ke_state_handler"))
+            "ke_msg_handler", "ke_state_handler", "attm_elmt", "attm_att_desc"))
         s, _ = dwarf_lookup(e.elf.path, ("prf.c",), structs=("prf_task_env",))
         env = e.alloc(self.msg["custs1_env_tag"]["__size__"][0])
         e.write(env, pack_struct(self.msg["custs1_env_tag"], {      # prf_env: two task numbers
@@ -256,6 +256,23 @@ class Bench:
             assert em.arg(2) == 0
             self.values[em.arg(0)] = em.read(em.arg(3), em.arg(1))
             return 0
+
+        d, _ = dwarf_lookup(e.elf.path, ("user_custs1_def.c",), structs=("attm_desc_128",))
+        d, table = d["attm_desc_128"], e.elf.addr("custs1_att_db")
+        elmt, att = self.msg["attm_elmt"], self.msg["attm_att_desc"]
+        desc = e.alloc(att["__size__"][0])
+
+        def attribute(em):              # (handle, element): its description in the database
+            i = em.arg(0) - CUSTS1_HDL
+            assert 0 <= i < e.u16(e.elf.addr("custs1_att_max_nb"))
+            # only the flag that the application, not the database, has the value; the other
+            # bits of the word are a place in the database
+            rd_ind = e.u16(table + i * d["__size__"][0] + d["max_length"][0]) & 0x8000
+            e.write(desc + att["info"][0], struct.pack("<H", rd_ind))
+            e.w32(em.arg(1) + elmt["info"][0], desc)
+            e.w8(em.arg(1) + elmt["service"][0], 0)
+            return 0
+        e.rom_impl("attmdb_get_attribute", attribute)
         e.rom_impl("ke_msg_alloc", alloc)
         e.rom_impl("ke_msg_send", send)
         e.rom_impl("attmdb_att_set_value", store)
@@ -264,15 +281,20 @@ class Bench:
                        CUSTS1_TASK if em.arg(0) == IDX["TASK_ID_CUSTS1"] else 0xFF)
         self.r.call("app_gatt_db_ready")
 
+    def _handler(self, table: int, size: int, msg: str) -> int:
+        """The function for a message in a handler table of `size` bytes."""
+        e, m = self.e, self.msg["ke_msg_handler"]
+        entry, = (a for a in range(table, table + size, m["__size__"][0])
+                  if e.u16(a + m["id"][0]) == IDX[msg])
+        return e.u32(entry + m["func"][0])
+
     def _custs1(self, msg: str):
         """The message with the parameters in self.param for the profile task."""
-        e, h, m = self.e, self.msg["ke_state_handler"], self.msg["ke_msg_handler"]
+        e, h = self.e, self.msg["ke_state_handler"]
         default = e.elf.addr("custs1_default_handler")
-        table, n = e.u32(default + h["msg_table"][0]), e.u16(default + h["msg_cnt"][0])
-        entry, = (a for a in range(table, table + n * m["__size__"][0], m["__size__"][0])
-                  if e.u16(a + m["id"][0]) == IDX[msg])
-        e.call(e.u32(entry + m["func"][0]), IDX[msg], self.param, CUSTS1_TASK,
-               IDX["TASK_GATTC"])
+        size = e.u16(default + h["msg_cnt"][0]) * self.msg["ke_msg_handler"]["__size__"][0]
+        e.call(self._handler(e.u32(default + h["msg_table"][0]), size, msg), IDX[msg],
+               self.param, CUSTS1_TASK, IDX["TASK_GATTC"])
 
     def _deliver(self):
         """The messages sent so far reach their tasks (connection index 0), first in, first
@@ -289,11 +311,13 @@ class Bench:
                 self.answers.append((self.e.u16(self.param + m["handle"][0]),
                                      self.e.u8(self.param + m["status"][0])))
 
-    def _gapc(self, handler: str, state: int, param: int):
+    def _gapc(self, msg: str, state: int, param: int):
         """A message of the connection (index 0) for the SDK's application task."""
+        table = "app_gap_process_handlers"
+        func = self._handler(self.e.elf.addr(table), self.e.elf.size(table), msg)
         self.e.rom_impl("ke_state_get", lambda _em: state)
         self.e.rom_impl("ke_state_set", lambda _em: None)
-        self.r.call(handler, 0, param, 0, IDX["TASK_ID_GAPC"])
+        self.r.call(func, 0, param, 0, IDX["TASK_ID_GAPC"])
 
     def connect(self):
         """A client connects. What the application sends meanwhile is not delivered yet."""
@@ -304,10 +328,10 @@ class Bench:
         e.write(buf, bytes(m["__size__"][0]))
         for k, v in (("con_interval", 24), ("sup_to", 500)):    # 30 ms, 5 s
             e.write(buf + m[k][0], struct.pack("<H", v))
-        self._gapc("gapc_connection_req_ind_handler", IDX["APP_CONNECTABLE"], buf)
+        self._gapc("GAPC_CONNECTION_REQ_IND", IDX["APP_CONNECTABLE"], buf)
 
     def disconnect(self):
-        self._gapc("gapc_disconnect_ind_handler", IDX["APP_CONNECTED"], self.e.alloc(8))
+        self._gapc("GAPC_DISCONNECT_IND", IDX["APP_CONNECTED"], self.e.alloc(8))
 
     def busy(self, high: bool):
         """The panel's BUSY line; only A1 needs it high = idle."""
@@ -1005,7 +1029,8 @@ def main():
                                          "TASK_ID_CUSTS1", "TASK_GATTC", "TASK_APP"))
     IDX.update(enums)
     _, enums = dwarf_lookup(our_elf().path, ("app_task.c",),
-                            enumerators=("GAPC_CONNECTION_CFM", "TASK_ID_GAPC",
+                            enumerators=("GAPC_CONNECTION_REQ_IND", "GAPC_DISCONNECT_IND",
+                                         "GAPC_CONNECTION_CFM", "TASK_ID_GAPC",
                                          "APP_CONNECTABLE", "APP_CONNECTED"))
     IDX.update(enums)
     scenario_model()

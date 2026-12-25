@@ -396,7 +396,8 @@ def bank_selection(loader: bytes, ours: bytes, stock: bytes):
 # our image
 # ------------------------------------------------------------------------------------
 
-MARKS = ["SystemInit", "main", "system_init", "periph_init", "boot_guard_boot"]
+# _mainCRTStartup: the C library takes over, right after the copy and zero tables
+MARKS = ["SystemInit", "_mainCRTStartup", "main", "system_init", "periph_init", "boot_guard_boot"]
 
 
 def null_writes(e: Emu) -> list[str]:
@@ -418,7 +419,7 @@ class Start:
     pc: int
     zeroed: list[tuple[int, int]]                  # (address, length) the startup code clears
     noisy: list[bool]                              # which of them held anything before
-    dirty: list[str] | None = None                 # which still did at SystemInit
+    dirty: list[str] | None = None                 # which still did when the C library takes over
     seen: list[str] = field(default_factory=list)  # marks(), in the order they were reached
     how: str = ""                                  # "reached", "reset", "hang", "error", ...
 
@@ -437,13 +438,13 @@ def start_up(ram: bytes, flash: BootFlash, por: int) -> Start:
     e.regs[SYS_CTRL_REG] = REMAP_SYSRAM            # started() looked at the same field
     e.map_remap0()
     stub_sysinit(e)
-    # the zero table of the startup code: (address, length) pairs; SystemInit runs right after it
-    zeroed = [struct.unpack("<II", e.read(a, 8))
-              for a in range(elf.addr("__zero_table_start__"), elf.addr("__zero_table_end__"), 8)]
+    # the zero table of the startup code: (address, length in words) pairs
+    table, end = elf.addr("__zero_table_start__"), elf.addr("__zero_table_end__")
+    zeroed = [(a, 4 * n) for a, n in struct.iter_unpack("<II", e.read(table, end - table))]
     s = Start(e, *struct.unpack_from("<II", ram), zeroed, [any(e.read(a, n)) for a, n in zeroed])
 
     def at_mark(name: str):
-        if name == "SystemInit" and s.dirty is None:
+        if name == "_mainCRTStartup" and s.dirty is None:
             s.dirty = [f"{a:#x}+{n:#x}" for a, n in zeroed if any(e.read(a, n))]
         if name not in s.seen:
             s.seen.append(name)
@@ -484,8 +485,8 @@ def check_start(s: Start, power_on: bool):
           s.how == "reached", f"{s.how} at {where(e)}")
     check("in order: " + ", ".join(marks(e)), s.seen == marks(e), ", ".join(s.seen))
     missing = [x for x in ("bss", "ret_data")
-               if not any(a <= elf.addr(f"__{x}_start__") and elf.addr(f"__{x}_end__") <= a + n
-                          for a, n in s.zeroed)]
+               if (elf.addr(f"__{x}_start__"), elf.addr(f"__{x}_end__") - elf.addr(f"__{x}_start__"))
+               not in s.zeroed]
     # after a power-on all of it held noise; after a reset the previous boot's data
     noise = (all(v for v, (_, n) in zip(s.noisy, s.zeroed) if n) if power_on else any(s.noisy))
     check("startup code clears .bss and the retained data",

@@ -591,14 +591,14 @@ class Emu:
         """PATCH_VALID written (patch_func()): data entries replace the ROM word in the
         in-emulator copy; code entries become patch hooks through 0xC0 + 4n."""
         self.patch_valid = valid
-        if self.rom.real_windows:
-            # real ROM bytes known: undo the previous patch set first (hooks, data words)
-            for a in [a for a, (what, _) in self._bkpt.items() if what.startswith("patch hook")]:
-                self._rom_write(a, self.rom.data[a - ROM_BASE:a - ROM_BASE + 2])
-                del self._bkpt[a]
-            for a in self._data_patched:
-                self._rom_write(a, self.rom.data[a - ROM_BASE:a - ROM_BASE + 4])
-            self._data_patched.clear()
+        # undo the previous patch set first: hooks (where the ROM bytes are known), data words
+        for a in [a for a, (what, _) in self._bkpt.items()
+                  if what.startswith("patch hook") and self.rom.bytes_known(a)]:
+            self._rom_write(a, self.rom.data[a - ROM_BASE:a - ROM_BASE + 2])
+            del self._bkpt[a]
+        for a in self._data_patched:
+            self._rom_write(a, self.rom.data[a - ROM_BASE:a - ROM_BASE + 4])
+        self._data_patched.clear()
         for n in range(PATCH_ENTRIES):
             if not valid & (1 << n):
                 continue
@@ -629,15 +629,15 @@ class Emu:
     def _add_hook(self, a: int, off: int):
         """Patch hook at ROM address a, table slot 0xC0 + off. Active (branch to the
         slot, which the remap of address 0 puts at 0x07FC00C0 + off) only if the patch
-        unit has entry off/4 valid for this address. Otherwise: with the real window bytes
-        overlaid, the hook removes itself and the ROM code runs; without them the bytes are
-        unknown (the dump shows the patch unit's substitution) and the run fails."""
+        unit has entry off/4 valid for this address. Otherwise the hook removes itself and
+        the ROM code runs; if its bytes are unknown (the dump shows the patch unit's
+        substitution, and there are no real window bytes) the run fails."""
         name = self.rom.symbolize(a) or f"{a:#x}"
         n = off // 4
 
         def hook():
             if not self._patch_entry_active(a, n):
-                if self.rom.real_windows:
+                if self.rom.bytes_known(a):
                     self._rom_write(a, self.rom.data[a - ROM_BASE:a - ROM_BASE + 2])
                     del self._bkpt[a]
                     self.uc.reg_write(UC_ARM_REG_PC, a | 1)
@@ -948,6 +948,9 @@ class Emu:
             timeout_s: float | None = None) -> str:
         """Run from `start` with the registers as they are. Returns "reached" (PC == stop),
         "reset" (the code reset the chip) or "hang" (budget or wall-clock limit used up)."""
+        # Unicorn looks for the stop address when it translates a block: drop one that was
+        # translated by an earlier run, which would run past it
+        self.uc.ctl_remove_cache(stop & ~1, (stop & ~1) + 2)
         pc = self._start(start, stop, max_insns, timeout_s)
         if self.reset_requested:
             return "reset"
