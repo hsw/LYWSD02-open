@@ -170,7 +170,7 @@ PRE_FLAGS := $(addprefix -include ,$(PREINCLUDES))
 CFLAGS   := $(CFLAGS_COMMON) $(DEFS) $(INC_FLAGS) $(PRE_FLAGS) $(EXTRA_CFLAGS)
 DEPFLAGS  = -MMD -MP
 
-# Two warnings of GCC 12 about the SDK's app_task.c, both harmless: -Warray-bounds on
+# Two warnings of GCC about the SDK's app_task.c, both harmless: -Warray-bounds on
 # app_env[conidx] with one connection (DEV_DEBUG=1 only), -Wcomment on a comment that ends in
 # a backslash. Our own sources keep the full -Wall set.
 SDK_WARN_QUIET ?= -Wno-array-bounds -Wno-comment
@@ -179,7 +179,7 @@ $(OBJ_DIR)$(SDK_ROOT)/%.o: CFLAGS += $(SDK_WARN_QUIET)
 LDS_SRC   := $(SDK)/common_project_files/ldscripts/ldscript_DA14585_586.lds.S
 CORE_SRCS := $(SDK_BLE_CORE_SRCS)
 LIBS      := -L$(SDK)/platform/system_library/output/Keil_5 -l:da14585_586.lib
-# ROM symbol table, INCLUDEd by the linker script
+# ROM symbol table, INCLUDEd by the linker script; ROM_FUNCS gives its functions a type
 ROM_SYMS  := $(SDK)/common_project_files/misc/da14585_symbols.lds
 
 # ---------------------------------------------------------------------------
@@ -256,9 +256,16 @@ $(OBJ_DIR)/%.o: /%.c $(MAKEFILE_LIST) $(FLAGS_STAMP)
 	@echo "  CC   $(notdir $<)"
 	@$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(ELF): $(OBJS) $(LDS) $(ROM_SYMS)
+# binutils 2.44 warns about every call to an absolute symbol that is not marked as a function
+ROM_FUNCS := $(OUT_DIR)/gen/rom_symbols.o
+$(ROM_FUNCS): $(ROM_SYMS) $(FW_ROOT)/tools/rom_symbols.py $(FLAGS_STAMP)
+	@mkdir -p $(dir $@)
+	@python3 -I $(FW_ROOT)/tools/rom_symbols.py $(ROM_SYMS) $(@:.o=.s)
+	@$(CC) $(ARCH_FLAGS) -c $(@:.o=.s) -o $@
+
+$(ELF): $(OBJS) $(ROM_FUNCS) $(LDS) $(ROM_SYMS)
 	@echo "  LD   $(notdir $@)"
-	@$(CC) $(LDFLAGS) -o $@ $(OBJS) -Wl,--start-group $(LIBS) -lc -lgcc -lnosys -Wl,--end-group
+	@$(CC) $(LDFLAGS) -o $@ $(OBJS) $(ROM_FUNCS) -Wl,--start-group $(LIBS) -lc -lgcc -lnosys -Wl,--end-group
 
 # The Xiaomi secondary bootloader loads the code to SysRAM 0x07FC0000 and runs itself
 # from 0x07FD6000: code longer than 0x16000 (90112) bytes overwrites it (no boot, no

@@ -25,7 +25,8 @@
 # start of the flash dump LYWSD02_DUMP). test_eink_diff needs the stock image (STOCK_IMG). Checks
 # whose private input is missing are listed as skipped.
 #
-# The SDK: sdk/dialog-6.0.24, or SDK_ROOT=<path>.
+# The SDK: sdk/dialog-6.0.24, or SDK_ROOT=<path>. The toolchain: the Docker image lywsd02-build,
+# or BUILD_IMAGE=<name>.
 #
 # Output stays readable: parallel --group prints each job's output in one piece when the
 # job ends; full logs are in <out>/logs/. Exit status 0 only if every job passed.
@@ -33,7 +34,8 @@ set -uo pipefail
 
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-IMG=lywsd02-build
+export BUILD_IMAGE=${BUILD_IMAGE:-lywsd02-build}   # fw/qa reads it too
+IMG=$BUILD_IMAGE
 # The jobs run in $REPO, so a relative path given by the caller must become absolute here.
 abspath() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 for v in SDK_ROOT STOCK_IMG LYWSD02_ROM LYWSD02_BOOTLOADER LYWSD02_DUMP; do
@@ -111,6 +113,9 @@ run_job() {
     wrap-check)                 # the tests of fw/tools/check_flash_wrap.py; `make` runs the check itself
         python3 -I fw/tools/test_check_flash_wrap.py >"$log" 2>&1 || rc=$?
         msg=$(tail -1 "$log") ;;
+    rom-symbols)
+        python3 -I fw/tools/test_rom_symbols.py >"$log" 2>&1 || rc=$?
+        msg=$(tail -1 "$log") ;;
     dry-run)
         (cd tools/ble && uv run --quiet --with bleak python -I suota_upload.py upload \
             --image "$VERIFY_OUT/min/lywsd02-rec.img" --dry-run) >"$log" 2>&1 || rc=$?
@@ -185,7 +190,7 @@ echo "== phase 1: build  ->  ${VERIFY_OUT#"$REPO"/}"
 "${P[@]}" --joblog "$VERIFY_OUT/logs/joblog-build" "$SELF" job ::: build:min build:full build:rt build:log build:etest || fail=1
 if [ $fail != 0 ]; then echo "build failed, stopping"; exit 1; fi
 
-jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools wrap-check)
+jobs=(host-test gatt gatt-min drv-test eink-test pytest dry-run qa-tools wrap-check rom-symbols)
 if [ $EMU = 1 ]; then
     for v in full rt min; do
         for t in recovery boot_guard suota_fw; do
