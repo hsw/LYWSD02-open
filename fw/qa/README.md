@@ -68,7 +68,9 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
 * **cppcheck:** runs over the ccdb with `--enable=warning,portability,performance
   --inline-suppr` and platform arm32. It gets the compiler's macros and the forced includes
   explicitly: without them it breaks off in an SDK header and says so only there. Such an abort is
-  a finding; other messages about SDK headers are dropped.
+  a finding; other messages about SDK headers are dropped. The forced includes go into one file,
+  because cppcheck takes several in reverse order, and version 2.17 does not read them from the
+  compile database.
 * **tidy:** clang-tidy 19 with `--target=thumbv6m-none-eabi`, newlib headers, and the SDK
   include dirs as `-isystem`. The checks are `bugprone-*,cert-*,clang-analyzer-*,misc-*`
   minus the noisy ones listed in `TIDY_CHECKS`.
@@ -101,23 +103,28 @@ invalidate the baseline. A fuzz finding is `fuzz|<harness>|crash`. The crash fil
     `CUSTS1_VAL_WRITE_IND`, with DUMP_DATA reads and notification confirmations in between.
     A good clock or units write must set the RTC exactly once, before the answer, and be
     answered with `0x80` if that fails; no other write may set it. A bad one must get the
-    documented error: `0x0D` for the length, `0x80` for the value or if not ready.
+    documented error: `0x0D` for the length, `0x80` for the value or if not ready. An attribute
+    info request, which the stack sends for a prepared write, must never be answered with success.
     `app_dump.c` is modelled with the real `app_dump_parse()` and `app_dump_chunk_len()`.
   * `bthome`: calls `app_build_bthome_svc_data()` and the raw encoder with extreme values
     and buffer capacities.
   * `eink`: model to raw to frame, the job sequencer of every panel type on a 9-bit bus decoder
     (A1 with BUSY low at any check), and the policy. The panel type codes the driver must refuse
     are part of the input.
-  * `suota_rx_guard`: the SDK SUOTA receiver (`app_suotar.c` and `app_suotar_task.c`,
-    unmodified) on a 512 KB flash model, wrapped in the decisions of `suota_guard_logic.c`
-    and `flash_fw_logic.c`. It sends sequences of MEM_DEV, GPIO_MAP, PATCH_LEN, PATCH_DATA
-    and IMG_END. Rule: every erase and program lies inside our own bank's window, and the
-    bootloader area and the product header page never change. The glue is modelled in the
-    harness.
-  * `suota_rx_fw`: the same receiver and rule, linked the way the image is linked, with the
+  * `suota_rx_guard`: the SDK SUOTA receiver as in the image (`app_suotar.c` with
+    `sdk-edits/05`, `app_suotar_task.c`, the options of `config/`) on a 512 KB flash model,
+    wrapped in the decisions of `suota_guard_logic.c` and `flash_fw_logic.c`. It sends sequences
+    of MEM_DEV, GPIO_MAP, PATCH_LEN, PATCH_DATA and IMG_END, each input to an unlocked receiver.
+    Rules: every erase and program lies inside our own bank's window; the bootloader area and the
+    product header page never change; nothing is written after a completed image; the reserved
+    bytes of the image header are stored as 0xFF; and only the board's flash pins are configured.
+    The glue is modelled in the harness.
+  * `suota_rx_fw`: the same receiver and rules, linked the way the image is linked, with the
     real `suota_guard.c` and `flash_fw.c` wrappers. GNU ld `--wrap` is emulated by renaming
     each translation unit with `out/gen/flash_wrap.h`, generated from `FLASH_WRAP` in
-    `fw/Makefile`.
+    `fw/Makefile`. One more rule: the receiver never runs the scheduler in its handler. The
+    driver's erase that does not wait leaves the modelled flash busy, so a wrapper that used it
+    would break the rule.
 * **pyfuzz:** hypothesis tests on `tools/ble/suota_proto.py`, in
   `fuzz/fuzz_suota_proto.py`. Set `HYPOTHESIS_MAX_EXAMPLES` to change the number of
   examples.

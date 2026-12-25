@@ -18,12 +18,14 @@
 #
 # The emulator suites run in the bench's default ROM mode: Python stand-ins for the mask ROM,
 # or the real ROM when dumps/ holds your own dump of it (tools/emu/README.md); then they run
-# once more with LYWSD02_ROM=off, and test_rom runs on FULL and MINIMAL. test_bootloader
-# starts the MINIMAL, FULL, RECOVERY_TEST and UART_LOG images with the clock's own bootloader
-# (LYWSD02_BOOTLOADER, or the start of the flash dump LYWSD02_DUMP). test_eink_diff needs
-# the stock image (STOCK_IMG). Checks whose private input is missing are listed as skipped.
+# once more with LYWSD02_ROM=off. test_rom runs on FULL and MINIMAL: without a dump only its
+# checks of the linked ROM fixes. test_sdk_fixes, which shows what those fixes do, needs the dump
+# and runs on FULL, RECOVERY_TEST and MINIMAL. test_bootloader starts the MINIMAL, FULL,
+# RECOVERY_TEST and UART_LOG images with the clock's own bootloader (LYWSD02_BOOTLOADER, or the
+# start of the flash dump LYWSD02_DUMP). test_eink_diff needs the stock image (STOCK_IMG). Checks
+# whose private input is missing are listed as skipped.
 #
-# The SDK: sdk/dialog-6.0.12, or SDK_ROOT=<path>.
+# The SDK: sdk/dialog-6.0.24, or SDK_ROOT=<path>.
 #
 # Output stays readable: parallel --group prints each job's output in one piece when the
 # job ends; full logs are in <out>/logs/. Exit status 0 only if every job passed.
@@ -40,13 +42,13 @@ for v in SDK_ROOT STOCK_IMG LYWSD02_ROM LYWSD02_BOOTLOADER LYWSD02_DUMP; do
     *) export "$v=$(abspath "${!v}")" ;;
     esac
 done
-export SDK_ROOT=${SDK_ROOT:-$REPO/sdk/dialog-6.0.12}
+export SDK_ROOT=${SDK_ROOT:-$REPO/sdk/dialog-6.0.24}
 export STOCK_IMG=${STOCK_IMG:-$REPO/stock/chameleon_plus_wf.img}
 ROM_DUMP=${LYWSD02_ROM:-$REPO/dumps/rom_00000000_00020000.bin}
 # test_bootloader's input, by the rules of the script itself
 BOOTLOADER=${LYWSD02_BOOTLOADER:-$REPO/dumps/bootloader_00000000_000018b0.bin}
 FLASH_DUMP=${LYWSD02_DUMP:-$REPO/dumps/flash_00000000_00040000.bin}
-RUN=(docker run --rm -v "$REPO":/work -v "$SDK_ROOT":/work/sdk/dialog-6.0.12:ro $IMG)
+RUN=(docker run --rm -v "$REPO":/work -v "$SDK_ROOT":/work/sdk/dialog-6.0.24:ro $IMG)
 md5of() { if command -v md5 >/dev/null; then md5 -q "$1"; else md5sum "$1" | cut -d' ' -f1; fi; }
 sizeof() { wc -c <"$1" | tr -d ' '; }
 
@@ -190,7 +192,9 @@ if [ $EMU = 1 ]; then
         [ $v != min ] && jobs+=("emu:$v:eink_busy" "emu:$v:meas" "emu:$v:rtc")
         [ $v = full ] && jobs+=("emu:$v:eink_panels")
         [ $v != min ] && [ -f "$STOCK_IMG" ] && jobs+=("emu:$v:eink_diff" "emu:$v:eink_diff:sdk:off")
-        [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom")
+        [ $v != rt ] && jobs+=("emu:$v:rom")
+        [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom:sdk:off")
+        [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:sdk_fixes")
     done
     jobs+=("emu:log:recovery:sdk" "emu:log:boot_guard:sdk")   # the UART_LOG=1 debug build
     jobs+=("emu:etest:eink_job" "emu:etest:eink_panels")       # the EINK_TEST=1 test jobs
@@ -208,7 +212,7 @@ export VERIFY_TOOLS=""      # what the baseline step insists on
     && VERIFY_TOOLS="cppcheck flawfinder semgrep sanitize fuzz pyfuzz tidy analyzer"
 [ $CBMC = 1 ] && jobs+=(cbmc) && VERIFY_TOOLS="$VERIFY_TOOLS cbmc"
 
-[ -f "$ROM_DUMP" ] || echo "skipped: test_rom and the native-ROM runs (no ROM dump, $ROM_DUMP)"
+[ -f "$ROM_DUMP" ] || echo "skipped: test_sdk_fixes, most of test_rom and the native-ROM runs (no ROM dump, $ROM_DUMP)"
 [ -f "$BOOTLOADER" ] || [ -f "$FLASH_DUMP" ] \
     || echo "skipped: test_bootloader (no bootloader, $BOOTLOADER, and no flash dump, $FLASH_DUMP)"
 [ -f "$STOCK_IMG" ] || echo "skipped: test_eink_diff and the stock font check (no stock image, $STOCK_IMG)"

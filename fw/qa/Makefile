@@ -17,7 +17,7 @@
 QA       := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 FW       := $(abspath $(QA)/..)
 REPO     := $(abspath $(FW)/..)
-SDK_ROOT ?= $(REPO)/sdk/dialog-6.0.12
+SDK_ROOT ?= $(REPO)/sdk/dialog-6.0.24
 SDK      := $(SDK_ROOT)/sdk
 STOCK_IMG ?= $(REPO)/stock/chameleon_plus_wf.img
 OUT      ?= $(QA)/out
@@ -84,9 +84,11 @@ ccdb: dirs
 	@$(QAPY) ccdb $(FW) $(OUT)/ccdb $(SDK_ROOT) $(OUR_SRCS)
 
 # ============================================================================= cppcheck
-# Our sources, the real include paths and defines from the ccdb. cppcheck takes neither the
-# compiler's own macros nor -include from there, and without them it breaks off in the SDK
-# headers, silently. Plain C types instead of <stdint.h>: version 2.17 loses the type names in
+# Our sources, the real include paths and defines from the ccdb. cppcheck does not know the
+# compiler's own macros, and without them it breaks off in the SDK headers, silently. The forced
+# includes become one file (qa.py cppcheck-db): version 2.17 ignores -include in the ccdb, and with
+# several of them cppcheck takes the last one first, so that the SDK headers see none of the
+# options of config/. Plain C types instead of <stdint.h>: version 2.17 loses the type names in
 # the SDK's register header. Messages about SDK headers are dropped by qa.py, except that
 # cppcheck gave up there.
 CPPCHECK_TARGET = -D__GNUC__=12 -D__GNUC_MINOR__=2 -D__arm__ -D__thumb__ -D__ARM_ARCH_6M__=1 \
@@ -94,10 +96,11 @@ CPPCHECK_TARGET = -D__GNUC__=12 -D__GNUC_MINOR__=2 -D__arm__ -D__thumb__ -D__ARM
   '-Dint8_t=signed char' '-Duint8_t=unsigned char' '-Dint16_t=short' '-Duint16_t=unsigned short' \
   '-Dint32_t=long' '-Duint32_t=unsigned long' \
   '-Dint64_t=long long' '-Duint64_t=unsigned long long' \
-  $(patsubst %,--include=$(FW)/config/%,$(or $(call mkvar,$(FW),PREINCLUDES),missing.h))
+  --include=$(OUT)/ccdb/cppcheck.h
 cppcheck: fresh-cppcheck ccdb
 	@echo "== cppcheck $$($(CPPCHECK) --version)"
-	@$(CPPCHECK) --project=$(CCDB) --enable=warning,portability,performance \
+	@$(QAPY) cppcheck-db $(CCDB) $(OUT)/ccdb/cppcheck
+	@$(CPPCHECK) --project=$(OUT)/ccdb/cppcheck.json --enable=warning,portability,performance \
 	  --inline-suppr --std=c99 --platform=arm32-wchar_t2 -j $(JOBS) --quiet \
 	  --suppress=missingIncludeSystem $(CPPCHECK_TARGET) --check-level=exhaustive \
 	  --template='{file}|{line}|{severity}|{id}|{message}' \
@@ -221,10 +224,14 @@ FUZZ_SRCS_eink       := $(FW)/drivers/eink/eink.c $(FW)/drivers/eink/eink_font.c
                         $(QA)/stubs/eink_lut_stub.c
 SUOTA_SRC := $(SDK)/app_modules/src/app_suotar
 FUZZ_MAIN_suota_rx_guard := $(FZ)/fuzz_suota_rx.c
-FUZZ_SRCS_suota_rx_guard := $(SUOTA_SRC)/app_suotar.c $(QA)/stubs/suota/app_suotar_task_wrapped.c \
+# app_suotar.c as the image has it: with our edit
+SUOTA_EDIT := $(FW)/sdk-edits/05-app_suotar-header-reserved.edit
+SUOTA_GEN  := $(GEN)/app_suotar
+FUZZ_SRCS_suota_rx_guard := $(SUOTA_GEN)/app_suotar.c $(QA)/stubs/suota/app_suotar_task_wrapped.c \
                         $(FW)/app/boot_guard_logic.c $(SG_SRCS)
 FUZZ_INC_gatt_write  := -I$(QA)/stubs
-FUZZ_INC_suota_rx    := -I$(QA)/stubs/suota -I$(SDK)/app_modules/api \
+FUZZ_INC_suota_rx    := -I$(QA)/stubs/suota -I$(SDK)/app_modules/api -I$(SUOTA_GEN) \
+                        -idirafter $(FW)/config \
                         -fno-sanitize=function -Wno-sign-compare -Wno-pointer-to-int-cast -Wno-unused-variable -Wno-unused-but-set-variable
 FUZZ_INC_suota_rx_guard := $(FUZZ_INC_suota_rx) -I$(SUOTA_SRC) -DQA_SG_MODEL
 FUZZ_MAIN_suota_rx_fw := $(FZ)/fuzz_suota_rx.c
@@ -252,7 +259,13 @@ $(GEN)/flash_wrap.h: $(FW)/Makefile
 	  { echo "/* generated from fw/Makefile FLASH_WRAP: GNU ld --wrap emulation for one TU */"; \
 	  for f in $$l; do echo "#define $$f __wrap_$$f"; done; } > $@
 
-fuzz-build-one: $(GEN)/flash_wrap.h
+$(SUOTA_GEN)/app_suotar.c: $(SUOTA_SRC)/app_suotar.c $(SUOTA_EDIT) $(FW)/tools/apply_sdk_edits.py
+	@mkdir -p $(SUOTA_GEN)
+	@$(PY) $(FW)/tools/apply_sdk_edits.py $(SUOTA_EDIT) $< $@
+
+# what a harness (H=) needs; only the receiver ones need the SDK
+FUZZ_DEPS = $(GEN)/flash_wrap.h $(if $(filter suota_rx_%,$(H)),$(SUOTA_GEN)/app_suotar.c)
+fuzz-build-one: $(FUZZ_DEPS)
 	$(call fuzz_cc,$(H),$(CLANG),$(FUZZ_FLAGS),$(OUT)/fuzz/$(H))
 	$(call fuzz_cc,$(H),$(CLANG),-g -O1 $(SAN),$(OUT)/standalone/$(H) $(FZ)/standalone_main.c)
 
@@ -336,7 +349,7 @@ cbmc: fresh-cbmc
 	@$(QAPY) findings cbmc $(REPORTS)/cbmc.flist $(REPORTS)/cbmc.findings
 
 # One AFL++ run (H=): persistent mode via the libFuzzer entry point, fresh output dir.
-afl-one: $(GEN)/flash_wrap.h
+afl-one: $(FUZZ_DEPS)
 	@mkdir -p $(OUT)/afl/in-$(H) $(REPORTS)/afl-crashes/$(H)
 	@$(call fuzz_cc,$(H),$(AFL_CC),-g -O1 -fsanitize=fuzzer,$(OUT)/afl/$(H).bin) \
 	  > $(REPORTS)/afl-$(H).log 2>&1 || { echo "afl: $(H) did not build"; exit 1; }
@@ -355,7 +368,7 @@ afl-one: $(GEN)/flash_wrap.h
 COV := $(OUT)/cov
 # One harness (H=) under gcc --coverage, replayed over its corpus (this OUT's and the native
 # one) and its seeds. Clang-only flags are dropped.
-cov-one: $(GEN)/flash_wrap.h
+cov-one: $(FUZZ_DEPS)
 	-@mkdir -p $(COV)/$(H) && cd $(COV)/$(H) && $(HOST_GCC) --coverage -O0 -g -std=gnu99 $(HOST_INC) \
 	  $(filter-out -fno-sanitize=%,$(FUZZ_INC_$(H))) $(or $(FUZZ_MAIN_$(H)),$(FZ)/fuzz_$(H).c) \
 	  $(FUZZ_SRCS_$(H)) $(FZ)/standalone_main.c -o fz 2> build.log && \
@@ -398,7 +411,7 @@ all: $(ALL_TOOLS)
 
 # ================================================================================ docker
 DOCKER_REPORTS = REPORTS=$(REPORTS:$(REPO)/%=/work/%)
-DOCKER_RUN = $(DOCKER) run --rm -v $(REPO):/work -v $(SDK_ROOT):/work/sdk/dialog-6.0.12:ro -w /work/fw/qa
+DOCKER_RUN = $(DOCKER) run --rm -v $(REPO):/work -v $(SDK_ROOT):/work/sdk/dialog-6.0.24:ro -w /work/fw/qa
 docker-image:
 	$(DOCKER) build -t $(QA_IMAGE) $(QA)
 docker-analyzer: fresh-analyzer

@@ -1,4 +1,4 @@
-/* Minimal host stand-ins for the Dialog SDK 6.0.12 declarations used by fw/app/app_gatt.c.
+/* Minimal host stand-ins for the Dialog SDK 6.0.24 declarations used by fw/app/app_gatt.c.
  * Only what the GATT layer touches: kernel messages (heap-allocated so ASan sees every
  * byte), CUSTS1 message structs (field layout as in custs1_task.h), ATT error codes and
  * the easy-timer API. Behaviour lives in fuzz/fuzz_gatt_write.c. Not SDK code. */

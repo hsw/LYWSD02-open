@@ -112,7 +112,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/inputs"
           DEST=$RUNNER_TEMP/sdk "$GITHUB_WORKSPACE/tools/setup_sdk.sh" \
-            6.0.12.1020.2.zip SDK_6.0.12.1020.2_hotfix_001.zip >"$RUNNER_TEMP/setup.log" 2>&1 \
+            SDK_6.0.24.1464.zip >"$RUNNER_TEMP/setup.log" 2>&1 \
             || { tail -40 "$RUNNER_TEMP/setup.log"; exit 1; }
       # verify.sh prints one line per check; for the failed ones the errors and the end of the log follow
       - name: Build and verify

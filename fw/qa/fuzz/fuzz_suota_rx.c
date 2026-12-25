@@ -1,7 +1,7 @@
 /* Fuzz harness: the SDK SUOTA receiver as compiled into our image
- * (sdk/app_modules/src/app_suotar/app_suotar.c + app_suotar_task.c, unmodified,
- * CFG_SPI_FLASH_ENABLE => SUOTAR_SPI_DELATE_SECTOR_ERASE = 1) on a 512 KB SPI flash
- * model that records every program and erase.
+ * (sdk/app_modules/src/app_suotar/app_suotar.c with fw/sdk-edits/05, app_suotar_task.c,
+ * the options of fw/config, CFG_SPI_FLASH_ENABLE => SUOTAR_SPI_DELATE_SECTOR_ERASE = 1) on a
+ * 512 KB SPI flash model that records every program and erase.
  *
  * Input = initial flash layout + a sequence of SUOTA characteristic writes (MEM_DEV,
  * GPIO_MAP, PATCH_LEN, PATCH_DATA, IMG_END/REBOOT/EXIT), delivered through the
@@ -17,7 +17,15 @@
  *   S1-NOBANK   flash written while mem_base_add is not a bank offset
  *   G1-WINDOW   write outside our bank's window
  *   S2-PROT     write into a stock data area, the product header or the other bank's header
- *   S3-PARTIAL  valid flag (0xAA) programmed although not all image bytes were received
+ *   S3-PARTIAL  valid flag (0xAA) in the flash after a program of it, by whatever write, although
+ *               not all image bytes were received
+ *   S4-RESERVED image header stored with a reserved byte other than 0xFF (boot guard marks)
+ *   L1-LOCKED   flash written after a completed image, one whose valid flag is in the flash
+ *               (SUOTAR_SECURE_LOCK_FEATURE; the receiver's own lock variable is not asked)
+ *   P1-PINS     pins other than the board's flash pins configured
+ * and, with the real glue, the receiver never runs the scheduler to wait for an erase: the
+ * driver's erase that does not wait leaves the flash busy, so the wrapper in flash_fw.c must not
+ * use it (the model has no such erase). Every input starts unlocked, like a boot.
  * Replay an input with fw/qa/out/standalone/suota_rx_guard FILE; QA_SUOTA_TRACE=1 prints the
  * commands. */
 #ifdef QA_REAL_GLUE
@@ -48,6 +56,7 @@ static uint8_t flash[FLASH_SIZE];
 static uint8_t snap_boot[0x8000], snap_ph[0x1000];
 static uint32_t ph_off[2];
 static uint8_t own_plus1;         /* boot_guard_own_bank() emulation for the callback */
+static bool completed;            /* the valid flag was programmed */
 static bool trace;
 static unsigned n_status;
 static uint8_t last_status;
@@ -60,11 +69,23 @@ static const uint32_t prot[][2] = {
 void GPIO_ConfigurePin(GPIO_PORT port, GPIO_PIN pin, GPIO_PUPD mode, GPIO_FUNCTION f, const bool high)
 {
     (void)port; (void)pin; (void)mode; (void)f; (void)high;
+    QA_CHECK(suota_state.gpio_map == SUOTAR_FLASH_GPIO_MAP, "P1-PINS pins of GPIO map 0x%08x set up",
+             (unsigned)suota_state.gpio_map);
+    QA_CHECK(f >= PID_SPI_EN && f <= PID_SPI_DI && port == 0 && pin == board[f] &&
+             mode == (f == PID_SPI_DI ? INPUT : OUTPUT),
+             "P1-PINS P%d_%d set up for function %d, mode 0x%x", port, pin, f, (unsigned)mode);
 }
-void spi_set_cs_pad(SPI_Pad_t cs_pad) { (void)cs_pad; }
+void spi_set_cs_pad(SPI_Pad_t cs_pad)
+{
+    QA_CHECK(cs_pad.port == 0 && cs_pad.pin == 3, "P1-PINS chip select on P%d_%d", cs_pad.port,
+             cs_pad.pin);
+}
 void spi_release(void) {}
-int8_t spi_flash_auto_detect(uint8_t *dev_id) { *dev_id = 0; return -1; }
+int8_t spi_flash_auto_detect(uint8_t *dev_id) { *dev_id = 0; return SPI_FLASH_ERR_AUTODETECT_ERROR; }
 int8_t spi_flash_release_from_power_down(void) { return SPI_FLASH_ERR_OK; }
+static unsigned busy_reads;       /* status reads until an erase that was not waited for is over */
+uint16_t spi_flash_read_status_reg(void) { return busy_reads && busy_reads-- ? SPI_FLASH_SR_BUSY : 0; }
+void rwip_schedule(void) { QA_CHECK(0, "the receiver ran the scheduler inside its handler"); }
 ke_task_id_t prf_get_task_from_id(uint16_t id) { return id; }
 void app_easy_gap_disconnect(uint8_t conidx) { (void)conidx; }
 void platform_reset(uint32_t error) { (void)error; }
@@ -101,13 +122,35 @@ enum process_event_response app_std_process_event(ke_msg_id_t const msgid, void 
 
 #ifdef QA_SG_MODEL
 /* Model of our image's SUOTA defences (fw/app/suota_guard_logic.c decisions behind the
- * --wrap of app_suotar_read_mem / app_suotar_img_hdlr, and the flash firewall
+ * --wrap of app_suotar_read_mem / app_suotar_img_hdlr, but not sg_first_block(), so that
+ * more reaches the firewall; and the flash firewall
  * fw/app/flash_fw_logic.c behind the --wrap of the spi_flash writers). The decisions
  * are the real code; the glue around them is modelled here from the headers. */
 #include "suota_guard_logic.h"
 #include "flash_fw_logic.h"
 static bool sg_session;
 static uint8_t sg_pre;
+
+/* The two driver functions whose wrappers do more than ask the firewall */
+int8_t spi_flash_block_erase_no_wait(uint32_t address, spi_flash_op_t op)
+{
+    return spi_flash_block_erase(address, op);
+}
+
+int8_t spi_flash_configure_memory_protection(uint8_t data)
+{
+    QA_CHECK(data == SPI_FLASH_MEM_PROT_NONE, "memory protection 0x%02x requested", data);
+    return SPI_FLASH_ERR_OK;
+}
+
+static bool sg_window(uint32_t *lo, uint32_t *hi)
+{
+    bg_layout_t l;
+    memset(&l, 0, sizeof(l));
+    l.off[0] = ph_off[0];
+    l.off[1] = ph_off[1];
+    return own_plus1 != 0 && ffw_suota_window(&l, (uint8_t)(own_plus1 - 1u), lo, hi);
+}
 
 static void sg_invalidate(uint8_t status)
 {
@@ -121,6 +164,11 @@ void qa_wrap_read_mem(uint32_t mem_dev, uint32_t *mem_info)
 {
     sg_verdict_t v = sg_mem_dev(mem_dev, sg_session, suota_state.suota_img_idx,
                                 suota_state.suota_image_len, sg_pre);
+    if (v.action == SG_PASS && (uint8_t)(mem_dev >> 24) == SG_CMD_IMG_END) {
+        uint32_t lo = 0, hi = 0;
+        (void)sg_window(&lo, &hi);
+        v = sg_img_end(suota_state.gpio_map, suota_state.mem_base_add, lo, hi);
+    }
     if (v.action == SG_PASS)
         app_suotar_read_mem(mem_dev, mem_info);
     else
@@ -158,7 +206,7 @@ static ffw_verdict_t ffw(ffw_op_t op, uint32_t addr, uint32_t len, uint8_t cur, 
     s.own = (uint8_t)(own_plus1 ? own_plus1 - 1u : 0u);
     s.suota = sg_session;
     s.target = s.own;   /* the harness targets the bank it calls ours (own_plus1) */
-    if (s.suota && !ffw_suota_window(&s.layout, s.own, &s.win_lo, &s.win_hi))
+    if (s.suota && !sg_window(&s.win_lo, &s.win_hi))
         s.suota = false;
     return ffw_check(&s, op, addr, len, cur, nv);
 }
@@ -180,15 +228,20 @@ int arch_printf(const char *fmt, ...) { (void)fmt; return 0; }
 #define QA_NO_REAL(name, ...) \
     int8_t __real_##name(__VA_ARGS__) { QA_CHECK(0, "unexpected driver call " #name); return -1; }
 QA_NO_REAL(spi_flash_page_erase, uint32_t a)
-QA_NO_REAL(spi_flash_block_erase_no_wait, uint32_t a, spi_flash_op_t o)
 QA_NO_REAL(spi_flash_page_program, uint8_t *p, uint32_t a, uint16_t n)
 QA_NO_REAL(spi_flash_page_program_buffer, uint8_t *p, uint32_t a, uint16_t n)
-QA_NO_REAL(spi_flash_write_data_buffer, uint8_t *p, uint32_t a, uint16_t n, uint16_t *g)
+QA_NO_REAL(spi_flash_write_data_buffer, uint8_t *p, uint32_t a, uint32_t n, uint32_t *g)
 QA_NO_REAL(spi_flash_page_fill, uint8_t v, uint32_t a, uint16_t n)
-QA_NO_REAL(spi_flash_fill, uint8_t v, uint32_t a, uint16_t n, uint16_t *g)
-QA_NO_REAL(spi_flash_read_data_buffer, uint8_t *p, uint32_t a, uint16_t n, uint16_t *g)
+QA_NO_REAL(spi_flash_fill, uint8_t v, uint32_t a, uint32_t n, uint32_t *g)
+QA_NO_REAL(spi_flash_read_data_buffer, uint8_t *p, uint32_t a, uint32_t n, uint32_t *g)
 QA_NO_REAL(spi_flash_enable, const spi_cfg_t *c, const spi_flash_cfg_t *f)
 QA_NO_REAL(spi_flash_enable_with_autodetect, const spi_cfg_t *c, uint8_t *id)
+int8_t __real_spi_flash_block_erase_no_wait(uint32_t address, spi_flash_op_t op)
+{
+    int8_t rc = spi_flash_block_erase(address, op);
+    busy_reads = 3;
+    return rc;
+}
 void __real_spi_flash_configure_env(const spi_flash_cfg_t *c)
 {
     QA_CHECK(c != NULL && c->chip_size == FLASH_SIZE, "chip size forced to %u",
@@ -206,10 +259,10 @@ void qa_on_suotar_status_change(const uint8_t ev)
     sg_session = ev == SUOTAR_START && own_plus1 != 0;   /* flash_fw_suota_begin() */
 #endif
 #ifdef QA_REAL_GLUE
-    /* ASSUMPTION (no caller in fw/app yet at the time of writing): the SUOTA window is
-     * opened when the receiver starts a session */
     if (ev == SUOTAR_START)
         (void)flash_fw_suota_begin(own_plus1);
+    else
+        flash_fw_suota_end();
 #endif
 }
 
@@ -241,6 +294,8 @@ static void check_target(uint32_t lo, uint32_t hi, const char *what)
     uint64_t end = (uint64_t)base + len;
     size_t i;
 
+    QA_CHECK(!completed, "L1-LOCKED %s [0x%05x,0x%05x) after a completed image", what,
+             (unsigned)lo, (unsigned)hi);
     QA_CHECK(b >= 0 && len >= 64u, "S1-NOBANK %s [0x%05x,0x%05x) with mem_base_add 0x%x "
              "(banks 0x%x/0x%x)", what, (unsigned)lo, (unsigned)hi, (unsigned)base,
              (unsigned)ph_off[0], (unsigned)ph_off[1]);
@@ -285,11 +340,11 @@ int8_t spi_flash_block_erase(uint32_t address, spi_flash_op_t op)
     return SPI_FLASH_ERR_OK;
 }
 
-int8_t spi_flash_write_data(uint8_t *p, uint32_t address, uint16_t size, uint16_t *actual)
+int8_t spi_flash_write_data(uint8_t *p, uint32_t address, uint32_t size, uint32_t *actual)
 {
-    uint32_t i;
+    uint32_t i, flag = suota_state.mem_base_add + 2u;
     if (trace)
-        fprintf(stderr, "  flash: program 0x%05x +%u\n", (unsigned)address, size);
+        fprintf(stderr, "  flash: program 0x%05x +%u\n", (unsigned)address, (unsigned)size);
 #ifdef QA_SG_MODEL
     {
         ffw_verdict_t v = ffw(FFW_OP_PROGRAM, address, size,
@@ -307,18 +362,24 @@ int8_t spi_flash_write_data(uint8_t *p, uint32_t address, uint16_t size, uint16_
 #endif
     if (size) {
         check_target(address, address + size, "program");
-        if (address == suota_state.mem_base_add + 2u && size == 1 && p[0] == 0xAA)
-            QA_CHECK(suota_state.suota_img_idx >= suota_state.suota_image_len,
-                     "S3-PARTIAL valid flag set after %u of %u image bytes",
-                     (unsigned)suota_state.suota_img_idx, (unsigned)suota_state.suota_image_len);
+        if (address == suota_state.mem_base_add && size == sizeof(image_header_t))
+            for (i = offsetof(image_header_t, reserved); i < size; i++)
+                QA_CHECK(p[i] == 0xFF, "S4-RESERVED header byte %u stored as %02x", (unsigned)i,
+                         p[i]);
     }
     for (i = 0; i < size && address + i < FLASH_SIZE; i++)
         flash[address + i] &= p[i];     /* NOR: programming only clears bits */
+    if (flag >= address && flag - address < size && flash[flag] == 0xAA) {
+        QA_CHECK(suota_state.suota_img_idx >= suota_state.suota_image_len,
+                 "S3-PARTIAL valid flag set after %u of %u image bytes",
+                 (unsigned)suota_state.suota_img_idx, (unsigned)suota_state.suota_image_len);
+        completed = true;
+    }
     *actual = size;
     return SPI_FLASH_ERR_OK;
 }
 
-int8_t spi_flash_read_data(uint8_t *p, uint32_t address, uint16_t size, uint16_t *actual)
+int8_t spi_flash_read_data(uint8_t *p, uint32_t address, uint32_t size, uint32_t *actual)
 {
     uint32_t i;
     for (i = 0; i < size; i++)
@@ -391,12 +452,14 @@ static void make_payload(uint32_t code_size, uint8_t seed)
     memset(payload, 0xFF, 64);
     payload[0] = 0x70;
     payload[1] = 0x51;
-    payload[2] = 0xFF;            /* receiver sets 0xAA at IMG_END */
+    payload[2] = (seed & 2u) ? 0xAA : 0xFF;     /* valid flag: mkimage sets it, the receiver must
+                                                 * not store it before IMG_END */
     payload[3] = 0;
     memcpy(&payload[4], &code_size, 4);
     memset(&payload[12], 0, 16);
     payload[12] = seed;           /* version */
     payload[32] = 0;
+    memset(&payload[33], (seed & 1u) ? 0x00 : 0xFF, 31);     /* reserved: a peer's choice */
     for (i = 0; i < code_size; i++)
         payload[64 + i] = (uint8_t)(i * 7u + seed);
     for (i = 0; i < 64u + code_size; i++)
@@ -468,6 +531,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     qa_rd_t r = { data, size };
     unsigned ops = 0;
+    uint32_t a;
 
     trace = getenv("QA_SUOTA_TRACE") != NULL;
     memset(&suota_state, 0, sizeof(suota_state));
@@ -475,6 +539,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     app_env[0].conidx = 0;
     n_status = 0;
     last_status = 0;
+    busy_reads = 0;
+    completed = false;
     init_flash(&r);
     memcpy(snap_boot, flash, sizeof(snap_boot));
     memcpy(snap_ph, &flash[PH_ADDR], sizeof(snap_ph));
@@ -494,9 +560,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         sg_pre = (uint8_t)(own_plus1 ? SG_PRE_OK : SG_PRE_OWN_UNKNOWN);
     }
 #endif
-    make_payload((qa_u32(&r) % 0x14000u) + 1u, qa_u8(&r));
+    a = qa_u32(&r);         /* one read per statement: C leaves the order of arguments open */
+    make_payload((a % 0x14000u) + 1u, qa_u8(&r));
     block = 64u + qa_u16(&r) % (SUOTA_OVERALL_PD_SIZE - 63u);
     app_suotar_init();
+    QA_CHECK(!suota_state.suota_secure_lock, "the receiver starts locked");
 
     while (r.n > 0 && ops++ < 48u) {
         uint8_t op = qa_u8(&r);
@@ -512,7 +580,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             patch_data(buf, len);
             break;
         }
-        case 6: upload_blocks(1u + qa_u8(&r) % 8u, qa_u8(&r)); break;
+        case 6: a = qa_u8(&r); upload_blocks(1u + a % 8u, qa_u8(&r)); break;
         case 7: upload_blocks(0xFFFFFFFFu, qa_u8(&r)); break;   /* rest of the image */
         case 8: {
             static const uint32_t cmd[4] = { 0xFE000000u, 0xFD000000u, 0xFF000000u, 0xFE000000u };

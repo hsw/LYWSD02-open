@@ -25,6 +25,9 @@
  *       and the dump buffer is never overrun (app_dump.c's hardware reads are modelled
  *       here with the real app_dump_parse() / app_dump_chunk_len() / app_dump_cap());
  *       a DUMP_DATA read or notify carries exactly the bytes the model produced.
+ *   A1  an attribute info request, which the stack sends for a prepared write, gets exactly
+ *       one answer, for the same attribute, and never success: after a success any peer could
+ *       reach a fatal assert in the SDK's custs1_task.c with an offset.
  * Plus ASan/UBSan on every kernel message the layer allocates. */
 #include "fuzz_common.h"
 #include "sdk_stub.h"
@@ -48,6 +51,9 @@ static struct {
     unsigned rollback_calls, survived_calls, reset_calls, set_time_calls, set_units_calls;
     unsigned hold_calls, resume_calls;
     unsigned timers, live_msgs;
+    unsigned info_answers;
+    const struct custs1_att_info_rsp *info_rsp;      /* allocated, not sent yet */
+    uint16_t info_att;
     timer_callback timer_cb;
     uint32_t last_utc;
     bool last_tz_present;
@@ -58,18 +64,26 @@ static struct {
 void *qa_ke_msg_alloc(ke_msg_id_t id, ke_task_id_t dest, ke_task_id_t src, size_t size)
 {
     void *p = malloc(size);
-    (void)id;
     (void)dest;
     (void)src;
     QA_CHECK(p != NULL, "oom");
     memset(p, 0xCD, size);
     st.live_msgs++;
+    if (id == CUSTS1_ATT_INFO_RSP)
+        st.info_rsp = p;
     return p;
 }
 
 void ke_msg_send(void const *param)
 {
     st.live_msgs--;
+    if (param == st.info_rsp) {
+        QA_CHECK(st.info_rsp->status != ATT_ERR_NO_ERROR && st.info_rsp->att_idx == st.info_att,
+                 "A1 info request for att %u answered 0x%02x for att %u", st.info_att,
+                 st.info_rsp->status, st.info_rsp->att_idx);
+        st.info_answers++;
+        st.info_rsp = NULL;
+    }
     free((void *)param);
 }
 
@@ -197,6 +211,16 @@ static void deliver(uint16_t att_idx, const uint8_t *v, uint16_t len)
     ke_msg_send(w);
 }
 
+static void info_request(uint16_t att_idx)
+{
+    struct custs1_att_info_req req = { 0, att_idx };
+    unsigned before = st.info_answers;
+    st.info_att = att_idx;
+    app_gatt_handle_msg(CUSTS1_ATT_INFO_REQ, &req, TASK_APP, TASK_ID_CUSTS1);
+    QA_CHECK(st.info_answers == before + 1u, "A1 info request for att %u: %u answers", att_idx,
+             st.info_answers - before);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     qa_rd_t r = { data, size };
@@ -234,6 +258,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         before_rs = (uint8_t)st.resume_calls;
         st.hold_rc = (sel & 0x10u) ? 0x81u : 0u;
 
+        info_request(att);          /* as for a prepared write; before every state change */
         rc = app_gatt_validate_write(att, off, len, v);
         if (off != 0)
             QA_CHECK(rc != ATT_ERR_NO_ERROR, "offset %u accepted", off);
@@ -334,9 +359,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     /* the read / info request paths answer with an error */
     {
         struct custs1_value_req_ind ind = { 0, (uint16_t)qa_u8(&r) };
-        struct custs1_att_info_req req = { 0, (uint16_t)qa_u8(&r) };
         app_gatt_handle_msg(CUSTS1_VALUE_REQ_IND, &ind, TASK_APP, TASK_ID_CUSTS1);
-        app_gatt_handle_msg(CUSTS1_ATT_INFO_REQ, &req, TASK_APP, TASK_ID_CUSTS1);
+        info_request(qa_u8(&r));
     }
     app_gatt_update_readings();
     QA_CHECK(st.live_msgs == 0, "%u kernel messages not sent", st.live_msgs);

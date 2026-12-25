@@ -4,6 +4,8 @@
   qa.py ccdb FW_DIR OUT_DIR SDK_ROOT SRC... compile_commands.json from `make -n -B` of the
                                            real firmware build (our sources only); fails
                                            if a SRC is not in it
+  qa.py cppcheck-db CCDB OUT               OUT.json without the forced includes (-include),
+                                           OUT.h with them, in their order
   qa.py run-ccdb CCDB LOG -- CMD...        run CMD (e.g. arm-none-eabi-gcc -fanalyzer) with
                                            every entry's flags; '{}' = source file
   qa.py tidy CCDB LOG TIDY NEWLIB CHECKS CFG  clang-tidy (thumbv6m) over the ccdb entries
@@ -80,6 +82,28 @@ def cmd_ccdb(fw, out, sdk_root, expected):
 def load_ccdb(path):
     with open(path) as f:
         return json.load(f)
+
+
+def cmd_cppcheck_db(ccdb, out):
+    entries, forced = load_ccdb(ccdb), None
+    for e in entries:
+        args, clean, names = iter(e["arguments"]), [], []
+        for a in args:
+            if a == "-include":
+                names.append(next(args))
+            else:
+                clean.append(a)
+        dirs = [a[2:] for a in clean if a.startswith("-I")]
+        # absolute: cppcheck does not report a missing #include
+        paths = [next((p for p in (os.path.join(e["directory"], d, n) for d in ["", *dirs])
+                       if os.path.isfile(p)), None) for n in names]
+        if None in paths or forced not in (None, paths):
+            sys.exit(f"cppcheck-db: forced includes of {rel(e['file'])}: {names}, found {paths}")
+        e["arguments"], forced = clean, paths
+    with open(out + ".json", "w") as f:
+        json.dump(entries, f, indent=1)
+    with open(out + ".h", "w") as f:
+        f.writelines(f'#include "{p}"\n' for p in forced or [])
 
 
 def flags_of(entry):
@@ -380,6 +404,8 @@ def main():
     c = a[0]
     if c == "ccdb":
         cmd_ccdb(a[1], a[2], a[3], a[4:])
+    elif c == "cppcheck-db":
+        cmd_cppcheck_db(a[1], a[2])
     elif c == "run-ccdb":
         i = a.index("--")
         cmd_run_ccdb(a[1], a[2], a[i + 1:])

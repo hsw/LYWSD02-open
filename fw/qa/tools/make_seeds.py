@@ -135,6 +135,8 @@ START1 = bytes([1, 1])            # MEM_DEV = 0x13000001
 GPIO = bytes([2])                 # GPIO_MAP = 0x05060300
 REST = bytes([7, 20])             # upload the rest, 20-byte chunks
 END = bytes([8, 0])               # MEM_DEV = 0xFE000000
+REBOOT = bytes([8, 1])            # MEM_DEV = 0xFD000000
+NEW_IMAGE = bytes([9]) + u32(2999)
 
 
 def suota():
@@ -144,6 +146,11 @@ def suota():
         "no_data": suota_prefix() + START1 + END,
         "short_last_block": suota_prefix(code=4032, block_v=256 - 64) + START1 + GPIO + REST + END,
         "aligned_end": suota_prefix(code=4032) + START1 + GPIO + REST + END,
+        # a complete upload, then everything a second one needs: the receiver is locked
+        "after_complete": suota_prefix() + START1 + GPIO + REST + END + NEW_IMAGE + START1 + GPIO +
+                          REST + END + REBOOT,
+        # the pins change between the last block and IMG_END
+        "pins_at_end": suota_prefix() + START1 + GPIO + REST + bytes([132]) + u32(0x05060301) + END,
     }
     for name, data in seeds.items():
         write("suota_rx_guard", name, data)

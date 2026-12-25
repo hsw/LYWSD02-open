@@ -92,11 +92,11 @@ class Findings(Base):
         log = self.path("a.log", """### /work/fw/app/a.c
 /work/fw/app/a.c:12:3: warning: use of 7 bytes after 'free' [CWE-416] [-Wanalyzer-use-after-free]
 /work/fw/app/a.c:12:3: note: here
-/work/sdk/dialog-6.0.12/sdk/x.h:1:1: warning: theirs [some-check]
+/work/sdk/dialog-6.0.24/sdk/x.h:1:1: warning: theirs [some-check]
 /work/fw/app/b.h:3:9: error: unknown type name 'x' [clang-diagnostic-error]
 ### /work/fw/app/c.c
 cc1: warning: analysis bailed out early (7 enodes) [-Wanalyzer-too-complex]
-/work/sdk/dialog-6.0.12/sdk/x.h:1:1: warning: terminating analysis [-Wanalyzer-too-complex]
+/work/sdk/dialog-6.0.24/sdk/x.h:1:1: warning: terminating analysis [-Wanalyzer-too-complex]
 """)
         self.assertEqual(self.findings("tidy", log), [
             "tidy|app/a.c|-Wanalyzer-use-after-free|use of N bytes after 'free' [CWE-N]",
@@ -167,6 +167,32 @@ class Ccdb(Base):
         self.assertIn("app/b.c", out)
         self.assertEqual(self.ccdb_of("\techo nothing\n")[0], 1)
         self.assertEqual(self.ccdb_of("nonsense\n")[0], 1)
+
+
+class CppcheckDb(Base):
+    def db(self, *files):
+        inc = os.path.dirname(self.path("inc/first.h", ""))
+        self.path("inc/second.h", "")
+        ccdb = self.path("in.json", json.dumps([{"directory": self.dir, "file": f"/x/fw/app/{n}.c", "arguments": [
+            "gcc", "-DX", f"-I{inc}", *(a for i in incs for a in ("-include", i)), "-c", f"/x/fw/app/{n}.c"]}
+            for n, incs in enumerate(files)]))
+        return self.qa("cppcheck-db", ccdb, self.path("out"))
+
+    def test_forced_includes(self):
+        both = ["first.h", "second.h"]
+        rc, out = self.db(both, both)
+        self.assertEqual(rc, 0, out)
+        with open(self.path("out.h")) as f:            # in the order of the build
+            self.assertEqual(f.read(), "".join(f'#include "{self.path("inc/" + n)}"\n' for n in both))
+        with open(self.path("out.json")) as f:
+            self.assertEqual([e["arguments"] for e in json.load(f)], [
+                ["gcc", "-DX", f"-I{self.path('inc')}", "-c", f"/x/fw/app/{n}.c"] for n in (0, 1)])
+
+    def test_missing_or_different(self):
+        self.assertEqual(self.db(["first.h", "third.h"])[0], 1)
+        self.assertEqual(self.db(["first.h"], ["second.h"])[0], 1)
+        self.assertEqual(self.db(["first.h"], [])[0], 1)
+        self.assertEqual(self.db([], ["first.h"])[0], 1)
 
 
 # Tools that do their work: the output of a run without findings
