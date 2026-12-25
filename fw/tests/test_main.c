@@ -204,13 +204,12 @@ static void test_bm8563(void)
 
     /* init */
     stub_reset();
-    memset(rtc_sim.reg, 0xFF, 16);
+    for (int i = 0; i < 16; i++) rtc_sim.reg[i] = (uint8_t)(0xF0 + i);
     CHECK_EQ(bm8563_init(), 0);
     CHECK_EQ(rtc_sim.reg[0], 0); CHECK_EQ(rtc_sim.reg[1], 0);
-    for (int i = 9; i <= 12; i++) CHECK_EQ(rtc_sim.reg[i], 0x80);
-    CHECK_EQ(rtc_sim.reg[0x0D], 0);
-    CHECK_EQ(rtc_sim.reg[0x0E] & 0x80, 0);
-    CHECK_EQ(rtc_sim.reg[2], 0xFF);  /* time regs untouched */
+    /* time registers and the application's settings (0x09..0x0F) untouched */
+    for (int i = 2; i < 16; i++) CHECK_EQ(rtc_sim.reg[i], 0xF0 + i);
+    CHECK_EQ(rtc_sim.writes, 1);
 
     /* set -> registers -> get */
     stub_reset();

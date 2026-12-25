@@ -48,7 +48,7 @@ rules:
     patterns:
       - pattern: hal_i2c_write(BOARD_I2C_ADDR_BM8563, ...)
       - pattern-not-inside: |
-          static bool settings_store(void) { ... }
+          static bool settings_store(...) { ... }
 
   - id: adv-interval-hardcoded
     message: >-

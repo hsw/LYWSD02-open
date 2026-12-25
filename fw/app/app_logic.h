@@ -135,6 +135,9 @@ void app_settings_default(app_settings_t *s);
 void app_settings_pack(const app_settings_t *s, uint8_t regs[APP_RTC_SETTINGS_LEN]);
 /* Returns false (and fills defaults) if the magic/check bytes do not match. */
 bool app_settings_unpack(const uint8_t regs[APP_RTC_SETTINGS_LEN], app_settings_t *s);
+/* True if the registers already hold what app_settings_pack() writes for *want. Bits that
+ * the chip does not implement are ignored: they need not read back as written. */
+bool app_settings_stored(const uint8_t regs[APP_RTC_SETTINGS_LEN], const app_settings_t *want);
 
 /* ---- BTHome advertising payload ---------------------------------------------------- */
 

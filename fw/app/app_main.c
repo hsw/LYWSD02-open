@@ -121,21 +121,37 @@ static timer_hnd smp_timer          __SECTION_ZERO("retention_mem_area0");
 
 /* ---- RTC + settings ---------------------------------------------------------------- */
 
-static bool settings_store(void)
+static bool settings_read(uint8_t regs[APP_RTC_SETTINGS_LEN])
+{
+    uint8_t reg = APP_RTC_SETTINGS_REG;
+    return hal_i2c_write_read(BOARD_I2C_ADDR_BM8563, &reg, 1, regs, APP_RTC_SETTINGS_LEN) == 0;
+}
+
+/* Make the RTC hold *want; true if it does, or acknowledged it (a write is not read back).
+ * regs: the record as just read from the chip, NULL if it could not be read. It is written
+ * only if it is not good: power lost during a write loses the settings. What counts is the
+ * chip, not the RAM copy: a write that failed half-way can have changed it. */
+static bool settings_store(const app_settings_t *want, const uint8_t *regs)
 {
     uint8_t buf[1 + APP_RTC_SETTINGS_LEN];
+
+    if (regs && app_settings_stored(regs, want))
+        return true;
     buf[0] = APP_RTC_SETTINGS_REG;
-    app_settings_pack(&settings, &buf[1]);
-    return hal_i2c_write(BOARD_I2C_ADDR_BM8563, buf, sizeof(buf)) == 0;
+    app_settings_pack(want, &buf[1]);
+    if (hal_i2c_write(BOARD_I2C_ADDR_BM8563, buf, sizeof(buf)) != 0)
+        return false;
+    arch_printf("rtc: settings record written\r\n");
+    return true;
 }
 
 /* Boot-time RTC setup. Never writes the time registers: a valid RTC time (VL clear)
  * is kept as is, an invalid one is only flagged until a client sets the clock. */
 static void rtc_init(void)
 {
-    uint8_t reg = APP_RTC_SETTINGS_REG, regs[APP_RTC_SETTINGS_LEN];
+    uint8_t regs[APP_RTC_SETTINGS_LEN];
 
-    if (hal_i2c_write_read(BOARD_I2C_ADDR_BM8563, &reg, 1, regs, sizeof(regs)) != 0) {
+    if (!settings_read(regs)) {
         app_settings_default(&settings);
         rtc_state = RTC_FAIL;
         arch_printf("rtc: no response\r\n");
@@ -143,9 +159,9 @@ static void rtc_init(void)
     }
     if (!app_settings_unpack(regs, &settings))
         arch_printf("rtc: no stored settings, defaults\r\n");
-    /* control registers (STOP/TEST off, interrupts off); bm8563_init() also clears the
-     * alarm/timer registers that hold our settings, so write them back right after */
-    if (bm8563_init() != BM8563_OK || !settings_store()) {
+    /* control registers (STOP/TEST off, interrupts off), then the record if it is not
+     * good: it also keeps the alarms, CLKOUT and the timer off */
+    if (bm8563_init() != BM8563_OK || !settings_store(&settings, regs)) {
         rtc_state = RTC_FAIL;
         return;
     }
@@ -921,7 +937,7 @@ int app_main_set_time(uint32_t utc, bool tz_present, int8_t tz_hours)
         return -2;
     if (tz_present && tz_hours != settings.tz_hours) {
         settings.tz_hours = tz_hours;
-        if (!settings_store())
+        if (!settings_store(&settings, NULL))
             arch_printf("rtc: settings store failed\r\n");
     }
     rtc_read();
@@ -942,7 +958,7 @@ int app_main_set_units(bool fahrenheit)
     if (fahrenheit == settings.fahrenheit)
         return 0;
     settings.fahrenheit = fahrenheit;
-    if (!settings_store())
+    if (!settings_store(&settings, NULL))
         arch_printf("rtc: settings store failed\r\n");
     (void)display_request(false);
     return 0;

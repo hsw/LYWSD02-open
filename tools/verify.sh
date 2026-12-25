@@ -174,7 +174,7 @@ if [ $EMU = 1 ]; then
             for lay in sdk xiaomi; do jobs+=("emu:$v:$t:$lay"); done
             [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:$t:sdk:off")
         done
-        [ $v != min ] && jobs+=("emu:$v:eink_busy" "emu:$v:meas")
+        [ $v != min ] && jobs+=("emu:$v:eink_busy" "emu:$v:meas" "emu:$v:rtc")
         [ $v = full ] && jobs+=("emu:$v:eink_panels")
         [ $v != min ] && [ -f "$STOCK_IMG" ] && jobs+=("emu:$v:eink_diff" "emu:$v:eink_diff:sdk:off")
         [ $v != rt ] && [ -f "$ROM_DUMP" ] && jobs+=("emu:$v:rom")

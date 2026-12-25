@@ -229,6 +229,20 @@ bool app_settings_unpack(const uint8_t regs[APP_RTC_SETTINGS_LEN], app_settings_
     return true;
 }
 
+bool app_settings_stored(const uint8_t regs[APP_RTC_SETTINGS_LEN], const app_settings_t *want)
+{
+    /* implemented bits of registers 0x09..0x0F in the PCF8563 family */
+    static const uint8_t mask[APP_RTC_SETTINGS_LEN] = { 0xFF, 0xBF, 0xBF, 0x87, 0x83, 0x83, 0xFF };
+    uint8_t rec[APP_RTC_SETTINGS_LEN];
+    unsigned i;
+
+    app_settings_pack(want, rec);
+    for (i = 0; i < APP_RTC_SETTINGS_LEN; i++)
+        if ((regs[i] ^ rec[i]) & mask[i])
+            return false;
+    return true;
+}
+
 /* ---- BTHome -------------------------------------------------------------------------- */
 
 #if !defined (APP_MINIMAL) || !APP_MINIMAL   /* the recovery image has no BTHome */

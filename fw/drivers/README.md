@@ -16,7 +16,8 @@ Host tests: `make -C fw/tests test`.
 - Errors: `SHTC3_ERR_I2C`, `SHTC3_ERR_CRC`, `SHTC3_ERR_ID`. Integer math only.
 
 ## bm8563 (`drivers/bm8563/bm8563.h`)
-- `bm8563_init()` – clears STOP/TEST/flags, disables alarms, timer and CLKOUT.
+- `bm8563_init()` – clears STOP/TEST, flags and interrupt enables (control registers 1 and 2 only;
+  the alarm, CLKOUT and timer registers belong to the caller, which keeps its settings there).
 - `bm8563_get(&t, &integrity_lost)` / `bm8563_set(&t)` (single 7-register burst, clears VL).
 - `bm8563_to_epoch()` / `bm8563_from_epoch()` – UTC, 2000-01-01..2099-12-31; `bm8563_weekday()`.
 - `bm8563_time_t`: year (2000..2099), month, day, hour, minute, second, weekday (0 = Sunday).

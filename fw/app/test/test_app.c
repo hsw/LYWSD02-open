@@ -171,11 +171,13 @@ static void test_time(void)
     CHECK(buf[0] == 0x6a && buf[1] == 0xff && buf[2] == 99);
 }
 
+/* registers 0x09..0x0F with alarms, CLKOUT and timer off, but no settings record */
+static const uint8_t no_record[APP_RTC_SETTINGS_LEN] = { 0x80, 0x80, 0x80, 0x80, 0x00, 0x03, 0x00 };
+
 static void test_settings(void)
 {
     app_settings_t s, r;
     uint8_t regs[APP_RTC_SETTINGS_LEN];
-    static const uint8_t after_init[7] = { 0x80, 0x80, 0x80, 0x80, 0x00, 0x03, 0x00 };
     int tz, f;
 
     for (tz = APP_TZ_MIN; tz <= APP_TZ_MAX; tz++) {
@@ -193,12 +195,60 @@ static void test_settings(void)
             CHECK(!app_settings_unpack(regs, &r));
         }
     }
-    CHECK(!app_settings_unpack(after_init, &r));
+    CHECK(!app_settings_unpack(no_record, &r));
     CHECK(r.tz_hours == 0 && !r.fahrenheit);
     memset(regs, 0xFF, sizeof(regs));
     CHECK(!app_settings_unpack(regs, &r));
     memset(regs, 0x00, sizeof(regs));
     CHECK(!app_settings_unpack(regs, &r));
+}
+
+/* Is the record in the registers the wanted one, bit by bit for every zone and unit. */
+static void test_settings_stored(void)
+{
+    /* bits the chip implements in registers 0x09..0x0F */
+    static const uint8_t impl[APP_RTC_SETTINGS_LEN] = { 0xFF, 0xBF, 0xBF, 0x87, 0x83, 0x83, 0xFF };
+    uint8_t rec[APP_RTC_SETTINGS_LEN], regs[APP_RTC_SETTINGS_LEN];
+    app_settings_t s, o;
+    int tz, f, i, bit;
+
+    for (tz = APP_TZ_MIN; tz <= APP_TZ_MAX; tz++) {
+        for (f = 0; f < 2; f++) {
+            s.tz_hours = (int8_t)tz;
+            s.fahrenheit = f != 0;
+            app_settings_pack(&s, rec);
+            CHECK(app_settings_stored(rec, &s));
+            /* unimplemented bits all read 1, all read 0 */
+            for (i = 0; i < (int)APP_RTC_SETTINGS_LEN; i++)
+                regs[i] = (uint8_t)(rec[i] | (uint8_t)~impl[i]);
+            CHECK(app_settings_stored(regs, &s));
+            for (i = 0; i < (int)APP_RTC_SETTINGS_LEN; i++)
+                regs[i] = rec[i] & impl[i];
+            CHECK(app_settings_stored(regs, &s));
+            /* one wrong bit: also in the alarm, CLKOUT and timer registers, which
+             * app_settings_unpack() does not look at */
+            for (i = 0; i < (int)APP_RTC_SETTINGS_LEN; i++) {
+                for (bit = 0; bit < 8; bit++) {
+                    memcpy(regs, rec, sizeof(regs));
+                    regs[i] ^= (uint8_t)(1u << bit);
+                    CHECK(app_settings_stored(regs, &s) == !(impl[i] >> bit & 1));
+                }
+            }
+            /* a good record of other settings */
+            o = s;
+            o.fahrenheit = !s.fahrenheit;
+            CHECK(!app_settings_stored(rec, &o));
+            o = s;
+            o.tz_hours = (int8_t)(tz == APP_TZ_MAX ? APP_TZ_MIN : tz + 1);
+            CHECK(!app_settings_stored(rec, &o));
+            /* garbage */
+            CHECK(!app_settings_stored(no_record, &s));
+            memset(regs, 0xFF, sizeof(regs));
+            CHECK(!app_settings_stored(regs, &s));
+            memset(regs, 0x00, sizeof(regs));
+            CHECK(!app_settings_stored(regs, &s));
+        }
+    }
 }
 
 static void test_bthome(void)
@@ -2131,6 +2181,7 @@ int main(void)
     test_comfort_and_units();
     test_time();
     test_settings();
+    test_settings_stored();
     test_bthome();
     test_diag();
     test_hwcfg();

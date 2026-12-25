@@ -19,7 +19,9 @@ typedef struct bm8563_time {
     uint8_t  weekday;  /* 0 = Sunday .. 6 (computed by set/from_epoch) */
 } bm8563_time_t;
 
-/* Clear STOP/TEST, flags, alarm/timer interrupts; disable alarms, timer, CLKOUT. */
+/* Clear STOP/TEST, flags, alarm/timer interrupts: writes only control registers 1 and 2.
+ * The alarm, CLKOUT and timer registers (0x09..0x0F) are the caller's: the application
+ * keeps its settings there, in values that leave all three off. */
 int bm8563_init(void);
 
 /* Read time. *integrity_lost (may be NULL) = VL bit set (time not trustworthy).

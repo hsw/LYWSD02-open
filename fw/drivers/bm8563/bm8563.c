@@ -5,10 +5,6 @@
 
 #define REG_CTRL1   0x00
 #define REG_SEC     0x02
-#define REG_ALARM   0x09  /* min, hour, day, weekday alarms (bit7 = AE: 1 = disabled) */
-#define REG_CLKOUT  0x0D
-#define REG_TIMERC  0x0E
-#define REG_TIMER   0x0F
 
 #define EPOCH_2000  946684800u
 #define EPOCH_END   4102444799u  /* 2099-12-31 23:59:59 */
@@ -93,10 +89,7 @@ int bm8563_init(void)
 {
     /* ctrl1 = 0 (STOP=0, TEST=0), ctrl2 = 0 (TI_TP=0, AF/TF cleared, AIE=TIE=0) */
     static const uint8_t ctl[] = { REG_CTRL1, 0x00, 0x00 };
-    /* alarms disabled (AE=1), CLKOUT off (FE=0, FD=0), timer off (TE=0, lowest rate), timer=0 */
-    static const uint8_t rest[] = { REG_ALARM, 0x80, 0x80, 0x80, 0x80, 0x00, 0x03, 0x00 };
-    int rc = wr(ctl, sizeof ctl);
-    return rc ? rc : wr(rest, sizeof rest);
+    return wr(ctl, sizeof ctl);
 }
 
 int bm8563_get(bm8563_time_t *t, bool *lost)
