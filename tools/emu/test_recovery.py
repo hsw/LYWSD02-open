@@ -335,6 +335,11 @@ class Run:
         n = fcall(self.e, "app_adv_compose", buf, ib)
         return self.e.read(buf, n), self.e.u16(ib)
 
+    def messages(self) -> tuple[int, int]:
+        """Kernel messages allocated and sent since the reset, whoever delivers them."""
+        names = [n for call in self.e.rom_calls for n in call.names]
+        return names.count("ke_msg_alloc"), names.count("ke_msg_send")
+
     def survived(self) -> bool:
         return self.dev.counters()[2].endswith("S")
 
