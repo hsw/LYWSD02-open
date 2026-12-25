@@ -416,9 +416,11 @@ a plain connection does not delay; HOLD keeps the peripherals off for 2 min, deb
 reconnect + HOLD extends, start at disconnect + 10 s, survived 15 s later; ROLLBACK and
 REBOOT from held mode; crash at minute 5 three times → safe mode (no peripheral access,
 mode-4 advert, no rollback, HOLD works, REBOOT keeps it, RESUME leaves it); POR clears
-the counter; the 35 min clean run clears it; random RAM is no valid record; `FAULT`
+the counter; the 35 min clean run clears it, also when the BLE stack is reset during one of its
+7 min steps (that step starts again); no timer is longer than 7 min; random RAM is no valid record; `FAULT`
 refused by production images (accepted by `RECOVERY_TEST=1`). MINIMAL: no recovery AD,
-HOLD refused, survived at 15 s, counter counts but no safe mode, RESUME clears.
+HOLD refused, survived at 15 s, counter counts but no safe mode, RESUME clears, and so does the
+clean run, 35 min after the reset.
 
 ## test_eink_diff.py
 

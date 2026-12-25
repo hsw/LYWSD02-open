@@ -16,6 +16,15 @@ static void out_timer(rc_out_t *o, uint32_t ms)
     o->ms = ms;
 }
 
+/* The clean run, in steps of RECOVERY_CLEAN_STEP_MS. ran_ms: how long the peripherals (or
+ * MINIMAL) have run already; the first step is that much shorter. */
+static void clean_start(rc_state_t *s, uint32_t ran_ms, rc_out_t *o)
+{
+    s->run = RC_RUN_CLEAN;
+    s->clean_left = RECOVERY_CLEAN_STEPS;
+    out_timer(o, RECOVERY_CLEAN_STEP_MS - ran_ms);
+}
+
 /* leave recovery mode: peripherals start (deferred by the glue) */
 static void go_normal(rc_state_t *s, rc_out_t *o)
 {
@@ -29,12 +38,12 @@ void rc_boot(rc_state_t *s, bool has_periph, bool safe, rc_out_t *o)
     out_clear(o);
     s->connected = 0;
     s->flags = 0;
+    s->clean_left = 0;
     s->has_periph = has_periph ? 1u : 0u;
     if (!has_periph) {
         /* MINIMAL: nothing to keep off; only the crash-counter clean timer runs */
         s->mode = RC_MODE_NORMAL;
-        s->run = RC_RUN_CLEAN;
-        out_timer(o, RECOVERY_CLEAN_MS);
+        clean_start(s, 0, o);
         return;
     }
     s->run = RC_RUN_STARTING;
@@ -58,14 +67,18 @@ void rc_timer(rc_state_t *s, rc_out_t *o)
         break;
     case RC_MODE_NORMAL:
         if (s->run == RC_RUN_SURVIVE) {
-            s->run = RC_RUN_CLEAN;
             s->flags |= RC_F_SURVIVE_DUE;
             o->act |= RC_ACT_SURVIVE_DUE;
-            out_timer(o, RECOVERY_CLEAN_MS - RECOVERY_SURVIVE_MS);
+            clean_start(s, RECOVERY_SURVIVE_MS, o);
         } else if (s->run == RC_RUN_CLEAN) {
-            s->run = RC_RUN_DONE;
-            s->flags |= RC_F_CLEAN;
-            o->act |= RC_ACT_CRASH_CLEAR;
+            s->clean_left--;
+            if (s->clean_left != 0u) {
+                out_timer(o, RECOVERY_CLEAN_STEP_MS);
+            } else {
+                s->run = RC_RUN_DONE;
+                s->flags |= RC_F_CLEAN;
+                o->act |= RC_ACT_CRASH_CLEAR;
+            }
         }
         break;
     default:                        /* held / safe: a stale timer, ignore */

@@ -7,9 +7,10 @@ firmware in Unicorn, FULL or MINIMAL (LYWSD02_ELF).
 
 Each emulated boot runs periph_init() (app_diag_early: reset cause + crash counter,
 boot_guard_boot) and then user_app_init() itself, with a Python model of the kernel
-timers (app_easy_timer / app_easy_timer_cancel, 10 ms ticks, fake clock in ms) and of
-the SDK advertising calls (get_active / start / stop / update data). BLE is "up" once
-user_app_adv_start() ran and db_ok is set, as after user_app_on_db_init_complete().
+timers (app_easy_timer / _cancel / _modify, 10 ms ticks, fake clock in ms; a timer of more
+than 7 min is refused, see LPCBARESDK-787 in docs/behaviour.md) and of the SDK advertising
+calls (get_active / start / stop / update data). BLE is "up" once user_app_adv_start() ran
+and db_ok is set, as after user_app_on_db_init_complete().
 Connections call recovery_on_connect()/recovery_on_disconnect() (what
 user_app_connection / user_app_disconnect call); CONTROL commands go through the real
 app_gatt_validate_write(). The peripheral start is the real app_main_periph_init()
@@ -56,6 +57,7 @@ ATT_ERR_APP_ERROR = 0x80
 ATT_ERR_WINDOW_CLOSED = 0x81
 WINDOW_MS, DEBOUNCE_MS, SURVIVE_MS = 10_000, 10_000, 15_000
 CLEAN_MS = 35 * 60_000
+STEP_MS = 7 * 60_000        # one step of the clean run, and the longest timer allowed
 DEFER_MS = 10       # recovery.c starts the peripherals from a 1-tick kernel timer
 PERIPH_T = WINDOW_MS + DEFER_MS
 FAST_SLOTS, NORMAL_SLOTS = 160, 8000          # 100 ms / 5000 ms in 0.625 ms slots
@@ -106,6 +108,8 @@ class Run:
         self.now = 0                               # ms since reset
         self.timers: dict[int, tuple[int, int, int]] = {}   # handle -> (due, seq, cb)
         self.next_h = 1
+        self.cbs: dict[int, int] = {}              # handle -> cb, as in the SDK's timer slots
+        self.too_long: list[int] = []              # refused delays, ms
         self.no_timer = lambda cb: False           # true: app_easy_timer has no free slot
         self.seq = 0
         self.adv_starts: list[tuple[int, int, bytes]] = []  # (t, interval, data)
@@ -118,19 +122,35 @@ class Run:
         def timer(em):
             if self.no_timer(em.arg(1)):
                 return 0                           # EASY_TIMER_INVALID_TIMER
+            if 10 * em.arg(0) > STEP_MS:
+                self.too_long.append(10 * em.arg(0))
+                return 0
             h = self.next_h                        # timer_hnd has 8 bits
             while h in self.timers:
                 h = h % 255 + 1
             self.next_h = h % 255 + 1
             self.seq += 1
             self.timers[h] = (self.now + 10 * em.arg(0), self.seq, em.arg(1))
+            self.cbs[h] = em.arg(1)
+            return h
+
+        def modify(em):                            # (handle, delay): also when it is not queued
+            h, ms = em.arg(0), 10 * em.arg(1)
+            if ms > STEP_MS:
+                self.too_long.append(ms)
+            if h not in self.cbs or ms > STEP_MS:
+                return 0
+            self.seq += 1
+            self.timers[h] = (self.now + ms, self.seq, self.cbs[h])
             return h
 
         def cancel(em):
             self.timers.pop(em.arg(0), None)
+            self.cbs.pop(em.arg(0), None)
             return None
         e.stub(elf.addr("app_easy_timer"), "app_easy_timer", timer)
         e.stub(elf.addr("app_easy_timer_cancel"), "app_easy_timer_cancel", cancel)
+        e.stub(elf.addr("app_easy_timer_modify"), "app_easy_timer_modify", modify)
         if fast_flash:
             def read_data(em):              # (data, address, uint32_t size, *actual_size)
                 n = em.arg(2)
@@ -232,11 +252,17 @@ class Run:
                 break
             d, _, h = min(due)
             cb = self.timers.pop(h)[2]
+            self.cbs.pop(h, None)
             self.now = d
             e.call(cb)
             self._scan()
             self._settle_adv()
         self.now = max(self.now, t_ms)
+
+    def stack_reset(self):
+        """The BLE stack reset drops every kernel timer, then recovery.c sets its own again."""
+        self.timers.clear()
+        self.call("recovery_after_stack_reset")
 
     # ---- BLE / GATT -------------------------------------------------------------------
     def connect(self):
@@ -315,6 +341,8 @@ def finish(u: Unit):
     errs = u.dev.check_invariants()
     check(f"{u.dev.name}: flash invariants (only our header bits, no erase)", not errs,
           "; ".join(errs[:3]))
+    long = [ms for r in u.runs if r.e is not None for ms in r.too_long]
+    check(f"{u.dev.name}: no timer longer than 7 min", not long, f"{long[:3]} ms" if long else "")
     if VERBOSE:
         for r in u.runs:
             if r.e is not None:
@@ -591,6 +619,27 @@ def scenario_crash_loop():
     finish(u)
 
 
+def clean_stack_reset(t_start: int):
+    """t_start: when the clean run starts, ms after the reset."""
+    u = Unit("clean-stack-reset")
+    crash_boot(u, "power", 60_000)
+    r = u.boot("wdog")
+    t = t_start + STEP_MS + 180_000            # 3 min into the second step
+    r.run_until(t)
+    r.stack_reset()
+    left = [due - t for due, _, _ in r.timers.values()]
+    check("stack reset during step 2 of the clean run: the step starts again, as the only timer",
+          left == [STEP_MS], f"{left} ms")
+    r.run_until(t + 4 * STEP_MS - 10)
+    check("... and the three after it still follow: counter 1 until then",
+          r.diag()["crash_count"] == 1)
+    r.run_until(t + 4 * STEP_MS)
+    dg = r.diag()
+    check("... then the counter is cleared", dg["crash_count"] == 0
+          and "clean" in dg["rc_flag_names"], str(dg))
+    finish(u)
+
+
 def scenario_por_and_clean():
     print("\n== POR clears the counter; a clean run clears it; SW resets keep it ==")
     u = Unit("por")
@@ -619,6 +668,8 @@ def scenario_por_and_clean():
     r = u.boot("wdog")
     check("crash after the clean mark: counter 1", r.diag()["crash_count"] == 1)
     finish(u)
+
+    clean_stack_reset(PERIPH_T)
 
     u = Unit("garbage")
     u.uninit = b"\x5a" * 20
@@ -653,6 +704,20 @@ def scenario_minimal():
     check("RESUME accepted, clears the counter", r.command(b"RESUME") == 0
           and r.diag()["crash_count"] == 0)
     finish(u)
+
+    u = Unit("minimal-clean")
+    crash_boot(u, "power", 60_000)
+    r = u.boot("wdog")
+    r.run_until(CLEAN_MS - 10)
+    dg = r.diag()
+    check("counter still 1 just before 35 min", dg["crash_count"] == 1
+          and "clean" not in dg["rc_flag_names"], str(dg))
+    r.run_until(CLEAN_MS)
+    dg = r.diag()
+    check("cleared 35 min after the reset, no recovery timer left", dg["crash_count"] == 0
+          and "clean" in dg["rc_flag_names"] and not r.timers, str(dg))
+    finish(u)
+    clean_stack_reset(0)
 
 
 BOOT_SURVIVE = 15_000

@@ -15,9 +15,6 @@
 #if RECOVERY_SURVIVE_MS != BOOT_GUARD_SURVIVE_MS
 #error "RECOVERY_SURVIVE_MS must equal BOOT_GUARD_SURVIVE_MS"
 #endif
-#if MS_TO_TICKS(RECOVERY_CLEAN_MS) >= 4194300u
-#error "RECOVERY_CLEAN_MS exceeds the kernel timer range (KE_TIMER_DELAY_MAX)"
-#endif
 
 /* Crash record. Uninitialised retained RAM: not in the startup zero/copy tables
  * (fw/sdk-edits/03, checked by tools/check_ram_layout.py), placed above the stack and
@@ -144,7 +141,8 @@ static timer_hnd rearm(timer_hnd h, uint32_t ticks, timer_callback cb)
 
 void recovery_after_stack_reset(void)
 {
-    /* the full delay again: the stack reset follows user_app_init() within milliseconds */
+    /* the full delay again: the stack reset follows user_app_init() within milliseconds.
+     * During the clean run this is the delay of the running step; the steps left stay. */
     rc_timer_hnd = rearm(rc_timer_hnd, rc_timer_ticks, rc_timer_cb);
 #if !APP_MINIMAL
     periph_timer = rearm(periph_timer, 1, periph_timer_cb);

@@ -102,7 +102,7 @@ All periodic work hangs off a few kernel timers (`app_easy_timer`, 10 ms ticks):
 | e-ink | per driver step (`eink_job_step` returns the delay to the next step); on WF the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job, the CPU sleeps between steps. WF: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s). Other types: see the table in "Display" |
 | boot guard | 1 s, then 15 s (re-checked every 1 s while BLE is not up) after boot | arm (power-on boots only; other resets arm at boot) / survived mark, once BLE is up and (FULL) the peripherals ran 15 s, ≈ 25 s after reset; no BLE after 60 s → reset (counted as a failed boot). See "Rollback & recovery" |
 | bank CRC check | every 10 ms from 1 s after boot until done (≈ 36 steps for the 70 KB stock bank, ≈ 0.1 M instructions each); again after a `MEM_DEV` refused with 0x20 | CRC32 of the other bank's code, and of our own bank's when the other one is free; results kept for SUOTA (BOOT_STATUS byte 30 bit6/bit7). See "Self-OTA preconditions" |
-| recovery | 10 s window after every reset (FULL); 10 s debounce after a `HOLD` client disconnects; 15 s after the peripheral start (survive due); 35 min after the peripheral start (crash counter cleared) | see "Recovery window, HOLD and safe mode" |
+| recovery | 10 s window after every reset (FULL); 10 s debounce after a `HOLD` client disconnects; 15 s after the peripheral start (survive due); 35 min after the peripheral start (crash counter cleared), timed in 5 steps of 7 min | see "Recovery window, HOLD and safe mode" |
 | peripherals | once, at the end of the recovery window + 10 ms (FULL) | RTC, sensor, first measurement, display (panel type check), minute tick |
 | connection | 1 s while a central is connected (the clock and units characteristics also at the connection itself) | refresh the clock characteristic, and units if they changed; notify T/RH (if enabled by the central) |
 | reset | 500 ms after a `REBOOT`/`ROLLBACK` write | reset (lets the write response go out first) |
@@ -888,7 +888,11 @@ changes):
 | unknown (0) | unchanged (0 if invalid) |
 
 It is also cleared by `RESUME`, at a SUOTA start, and after the peripherals have run
-`RECOVERY_CLEAN_MS` = 35 min without a reset (the record is rewritten, no flash).
+`RECOVERY_CLEAN_MS` = 35 min without a reset (the record is rewritten, no flash). The 35
+min are 5 timers of 7 min (`RECOVERY_CLEAN_STEPS`), one after the other: with a timer more than
+655 s away at the head of its queue, the ROM kernel can take it for due and keep the chip awake
+(LPCBARESDK-787, in every SDK version). In MINIMAL this timer is the only one after the boot, so
+it would be the head. The build refuses a recovery timer of more than 7 min.
 A crash at minute 5 (or anywhere up to 35 min after the peripheral start) is therefore
 counted, and so is a watchdog reset during the window itself.
 

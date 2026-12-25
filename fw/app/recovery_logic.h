@@ -39,8 +39,27 @@
 /* crash counter cleared after the peripherals ran this long without a reset. Longer than
  * the longest periodic code path (full e-ink refresh at :00 and :30, i.e. 30 min), so a
  * crash in any periodic path, including one at minute 5, is caught. */
-#define RECOVERY_CLEAN_MS       (35u * 60u * 1000u)
+#define RECOVERY_CLEAN_STEP_MS  (7u * 60u * 1000u)
+#define RECOVERY_CLEAN_STEPS    5u
+#define RECOVERY_CLEAN_MS       (RECOVERY_CLEAN_STEPS * RECOVERY_CLEAN_STEP_MS)   /* 35 min */
 #define RECOVERY_ADV_FAST_MS    100u     /* advertising interval in window/held mode */
+
+/* Longest delay for one timer, which is why the clean run is timed in steps. Before it lets
+ * the chip sleep, the ROM kernel compares only 16 bits of the time (10 ms ticks) of the first
+ * timer in its queue. One that is more than 655 s away can look due, and the chip then stays
+ * awake (LPCBARESDK-787, in every SDK version). In MINIMAL no other timer comes first. */
+#define RECOVERY_TIMER_MAX_MS   (7u * 60u * 1000u)
+
+#if RECOVERY_WINDOW_MS > RECOVERY_TIMER_MAX_MS || RECOVERY_DEBOUNCE_MS > RECOVERY_TIMER_MAX_MS || \
+    RECOVERY_SURVIVE_MS > RECOVERY_TIMER_MAX_MS || RECOVERY_CLEAN_STEP_MS > RECOVERY_TIMER_MAX_MS
+#error "a recovery timer is longer than RECOVERY_TIMER_MAX_MS: split it into steps"
+#endif
+#if RECOVERY_CLEAN_STEP_MS <= RECOVERY_SURVIVE_MS
+#error "the first clean step is RECOVERY_SURVIVE_MS shorter: RECOVERY_CLEAN_STEP_MS is too small"
+#endif
+#if RECOVERY_CLEAN_STEPS < 1 || RECOVERY_CLEAN_STEPS > 255
+#error "RECOVERY_CLEAN_STEPS must fit rc_state_t.clean_left"
+#endif
 
 /* safe mode at boot when this many consecutive watchdog/fault resets were counted */
 #define RC_CRASH_SAFE           3u
@@ -78,6 +97,7 @@ typedef struct {
     uint8_t connected;
     uint8_t has_periph;    /* FULL build */
     uint8_t flags;         /* RC_F_* */
+    uint8_t clean_left;    /* RC_RUN_CLEAN: steps left, the running one included */
 } rc_state_t;
 
 /* actions for the glue, OR-ed */

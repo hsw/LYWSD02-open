@@ -1495,15 +1495,19 @@ typedef struct {
     rc_state_t s;
     long now, timer_at;            /* ms; timer_at < 0: no timer */
     long periph_at, survive_at, clean_at;
-    int periph_n, survive_n, clear_n, adv_n;
+    int periph_n, survive_n, clear_n, adv_n, timer_n;
 } rc_sim_t;
 
 static void rcs_apply(rc_sim_t *m, const rc_out_t *o)
 {
     if (o->act & RC_ACT_CANCEL)
         m->timer_at = -1;
-    if (o->act & RC_ACT_TIMER)
+    if (o->act & RC_ACT_TIMER) {
+        /* never longer than 7 min: the ROM kernel may not sleep before a longer one */
+        CHECK(o->ms > 0 && o->ms <= 420000u);
         m->timer_at = m->now + (long)o->ms;
+        m->timer_n++;
+    }
     if (o->act & RC_ACT_ADV)
         m->adv_n++;
     if (o->act & RC_ACT_SURVIVE_DUE) {
@@ -1635,6 +1639,64 @@ static void test_rc_window(void)
           m.clean_at == (long)RECOVERY_CLEAN_MS);
     rcs_resume(&m);
     CHECK(m.clear_n == 2 && m.periph_n == 0 && m.s.mode == RC_MODE_NORMAL);
+}
+
+/* the 35 min clean run: 5 timers of 7 min in a row, the first one shorter in FULL */
+static void test_rc_clean_steps(void)
+{
+    static const long full[] = { 25000, 430000, 850000, 1270000, 1690000, 2110000 };
+    rc_sim_t m;
+    int i;
+
+    CHECK_EQ(RECOVERY_CLEAN_MS, 35u * 60u * 1000u);
+
+    /* FULL, peripherals at 10 s: every step ends where it should, only the last one clears */
+    rcs_boot(&m, true, false);
+    for (i = 0; i < 5; i++) {
+        rcs_until(&m, full[i]);
+        CHECK(m.timer_at == full[i + 1] && m.clear_n == 0 && !(m.s.flags & RC_F_CLEAN));
+    }
+    rcs_until(&m, full[5] - 1);
+    CHECK_EQ(m.clear_n, 0);
+    rcs_until(&m, full[5]);
+    CHECK(m.clear_n == 1 && (m.s.flags & RC_F_CLEAN) && m.timer_at < 0);
+    CHECK_EQ(m.timer_n, 7);                     /* window, survive, 5 steps */
+
+    /* MINIMAL: from the boot on */
+    rcs_boot(&m, false, false);
+    for (i = 1; i <= 5; i++) {
+        CHECK(m.timer_at == i * 420000L && m.clear_n == 0);
+        rcs_until(&m, i * 420000L);
+    }
+    CHECK(m.clear_n == 1 && m.clean_at == 2100000 && m.timer_at < 0 && m.timer_n == 5);
+
+    /* in the middle of the run: HOLD is refused, RESUME clears the counter at once, clients
+     * come and go; the run goes on as if nothing had happened */
+    rcs_boot(&m, true, false);
+    rcs_until(&m, 1000000);
+    rcs_connect(&m);
+    CHECK_EQ(rcs_hold(&m), RC_ATT_ERR_WINDOW_CLOSED);
+    rcs_resume(&m);
+    CHECK(m.clear_n == 1 && !(m.s.flags & RC_F_CLEAN) && m.periph_n == 1);
+    rcs_disconnect(&m);
+    CHECK(m.timer_at == full[3] && m.timer_n == 5);
+    rcs_until(&m, full[5] - 1);
+    CHECK_EQ(m.clear_n, 1);
+    rcs_until(&m, full[5]);
+    CHECK(m.clear_n == 2 && (m.s.flags & RC_F_CLEAN) && m.timer_at < 0);
+
+    /* HOLD longer than the whole run, then RESUME: all five steps from the late start on */
+    rcs_boot(&m, true, false);
+    rcs_connect(&m);
+    CHECK_EQ(rcs_hold(&m), 0);
+    rcs_until(&m, 3000000);
+    CHECK(m.clear_n == 0 && m.timer_at < 0);
+    rcs_resume(&m);
+    CHECK(m.periph_at == 3000000 && m.clear_n == 1);
+    rcs_until(&m, 5100000 - 1);
+    CHECK_EQ(m.clear_n, 1);
+    rcs_until(&m, 5100000);
+    CHECK(m.clear_n == 2 && (m.s.flags & RC_F_CLEAN));
 }
 
 static void test_rc_hold(void)
@@ -2196,6 +2258,7 @@ int main(void)
     test_suota_guard();
     test_real_dump();
     test_rc_window();
+    test_rc_clean_steps();
     test_rc_hold();
     test_rc_safe();
     test_rc_crash();
