@@ -45,7 +45,9 @@ import struct
 import sys
 import zlib
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)                # also under python -I
+sys.path.append(os.path.join(HERE, "..", "ble"))
 
 from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1,
                                UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R12)
@@ -55,8 +57,9 @@ from emu_core import RET_MAGIC, SYSRAM_BASE, ChipReset, EmuError, dwarf_lookup, 
 from flashmodel import JEDEC_W25X20CL
 from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, LLID_START, Client, MainLoop, Stack,
                      build_id, count_insns, default_handler, elf_payload, fcall, is_minimal,
-                     msg_handler, new_emu, our_elf, suota_window, system_init_native)
+                     msg_handler, new_emu, our_elf, stock_image, suota_window, system_init_native)
 from fwstatus import decode_boot_status, decode_diag
+from suota_proto import parse_image, with_other_timestamp
 from test_boot_guard import (BANK_A, BANK_B, HWCFG, PRODUCT_HDR, PROTECTED, Device,
                              build_flash, real_dump_flash)
 from test_rom import booted_emu
@@ -65,7 +68,9 @@ VERBOSE = "-v" in sys.argv
 WIN = suota_window(BANK_B, BANK_A)         # our bank's SUOTA window
 STOCK_WIN = suota_window(BANK_A, BANK_B)   # the other bank's (when it holds nothing bootable)
 GPIO_MAP_BOARD = 0x05060300
-ST = {0x02: "CMP_OK", 0x03: "SRV_EXIT", 0x04: "CRC_ERR", 0x06: "EXT_MEM_WRITE_ERR",
+NOT_ONE = -1                     # see one_status()
+ST = {NOT_ONE: "not one status",
+      0x02: "CMP_OK", 0x03: "SRV_EXIT", 0x04: "CRC_ERR", 0x06: "EXT_MEM_WRITE_ERR",
       0x08: "INVAL_MEM_TYPE", 0x09: "APP_ERROR", 0x10: "IMG_STARTED", 0x11: "INVAL_IMG_BANK",
       0x12: "INVAL_IMG_HDR", 0x13: "INVAL_IMG_SIZE", 0x15: "SAME_IMG_ERR", 0x19: "LOCKED",
       0x20: "NOT_READY", 0xFD: "-3 (firewall)"}
@@ -101,6 +106,12 @@ def layout():
         s, _ = dwarf_lookup(ELF_PATH, ("app_suotar.c",), structs=("app_suota_state",))
         LAYOUT.update(s["app_suota_state"])
     return LAYOUT
+
+
+def one_status(statuses: list[int]) -> list[int]:
+    """The answer to one step of an upload. An uploader takes exactly one status for it: with none it
+    waits in vain, a second one it takes for the answer to its next step. Then NOT_ONE is added."""
+    return statuses if len(statuses) == 1 else statuses + [NOT_ONE]
 
 
 class Receiver:
@@ -168,9 +179,10 @@ class Receiver:
 
     def upload(self, img: bytes, block=512, wrapped=True, bank=0, stop_after=None,
                img_end=True):
-        """The uploader's sequence; returns the statuses of the whole session."""
-        out = list(self.mem_dev(0x13000000 | bank, wrapped))
-        if 0x10 not in out:
+        """The uploader's sequence, which stops at any status but the expected one; returns the
+        statuses of the whole session, see one_status()."""
+        out = one_status(self.mem_dev(0x13000000 | bank, wrapped))
+        if out != [0x10]:
             return out
         self.gpio_map(GPIO_MAP_BOARD)
         data = img + bytes([xor_all(img)])
@@ -180,14 +192,14 @@ class Receiver:
             if stop_after is not None and nblk >= stop_after:
                 return out
             chunk = data[pos:pos + block]
-            st = self.block(chunk, wrapped)
+            st = one_status(self.block(chunk, wrapped))
             out += st
             pos += len(chunk)
             nblk += 1
-            if st and st[-1] != 0x02:
+            if st != [0x02]:
                 return out
         if img_end:
-            out += self.mem_dev(0xFE000000, wrapped)
+            out += one_status(self.mem_dev(0xFE000000, wrapped))
         return out
 
     # ---- checks ------------------------------------------------------------------------
@@ -624,6 +636,35 @@ def scenario_same_image():
     rx.finish()
 
 
+def scenario_damaged_copy():
+    print("\n== the other bank: a good header, one flipped bit in the code, and its image again ==")
+    image = parse_image(stock_image())
+    ours = IMG_PATH.stat().st_size
+    rx = Rx("damaged-copy", build_flash(other_crc_ok=False), win=STOCK_WIN, kept=(BANK_B, BANK_B + ours))
+    bs = rx.boot_status()
+    check("BOOT_STATUS: the other bank is valid with this version, its CRC failed (bit7)",
+          bs["other_valid"] and bs["other_version"] == image.info.version and bs["flags"] & 0x80,
+          f"{bs['other_version']}, {bs['flag_names']}")
+    sts = rx.upload(image.data)
+    check("the exact copy: refused at the header block (SAME_IMG_ERR 0x15), no erase, no program",
+          sts == [0x10, 0x15] and not rx.ops() and rx.refused() == rx.refused0,
+          f"{st_names(sts[:3])}, {len(rx.ops())} operations")
+    # the uploader goes on in the same connection
+    s1, s2 = rx.mem_dev(0xFF000000), rx.mem_dev(0x13000000)
+    check("... SERVICE_EXIT, then a new start: NOT_READY until the banks are checked again",
+          s1 == [0x03] and s2 == [ST_NOT_READY] and not rx.ops(), f"{st_names(s1)}, {st_names(s2)}")
+    rx.run_timers()
+    sts = rx.upload(with_other_timestamp(image).data)
+    got = bytes(rx.flash.data[BANK_A:BANK_A + len(image.data)])
+    check("the copy with another build time: accepted, and the bank holds the code of the image",
+          sts[0] == 0x10 and set(sts[1:]) == {0x02} and got[64:] == image.data[64:]
+          and [i for i in range(4, 33) if got[i] != image.data[i]] == [TIMESTAMP], st_names(sts[-1:]))
+    d = select_boot_bank(rx.flash)
+    check("... the bootloader starts it from that bank, ours stays valid", d.bank == 1 and d.crc_ok
+          and d.payload == image.data[64:] and d.headers[2].valid, str(d))
+    rx.finish()
+
+
 def scenario_slow_erase():
     print("\n== the flash is busy with an erase for 500 status reads ==")
     rx = Rx("slow-erase")
@@ -840,10 +881,14 @@ class Live:
         return [v[0] for h, v in n if h == self.hdl["status"]]
 
     def upload(self, img: bytes, stop=lambda: False) -> list[int]:
-        """What an uploader sends; the statuses. stop(): asked after every block."""
-        c, h, out = self.client, self.hdl, []
+        """What an uploader sends, up to the first status that is not the expected one; the
+        statuses, see one_status(). stop(): asked after every block."""
+        c, h = self.client, self.hdl
         c.write(h["status"] + 1, b"\x01\x00")
         c.write(h["mem_dev"], struct.pack("<I", 0x13000000))
+        out = one_status(self.statuses())
+        if out != [0x10]:
+            return out
         c.write(h["gpio_map"], struct.pack("<I", GPIO_MAP_BOARD))
         data = img + bytes([xor_all(img)])
         size = 0
@@ -856,11 +901,12 @@ class Live:
                 c.post(c.write_req(h["patch_data"], chunk[i:i + 20], command=True))
                 c.run(1)
             c.run(20)
-            out += self.statuses()
-            if stop():
+            st = one_status(self.statuses())
+            out += st
+            if stop() or st != [0x02]:
                 return out
         c.write(h["mem_dev"], struct.pack("<I", 0xFE000000))
-        return out + self.statuses()
+        return out + one_status(self.statuses())
 
 
 def scenario_client():
@@ -1655,6 +1701,7 @@ def main():
     scenario_encrypted()
     scenario_versions()
     scenario_same_image()
+    scenario_damaged_copy()
     scenario_slow_erase()
     scenario_write_lengths()
     scenario_connection_errors()

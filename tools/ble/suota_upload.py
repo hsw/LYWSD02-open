@@ -14,10 +14,11 @@ Exit codes
             anything was written (bad image, bank policy, size, plan validation,
             malformed BOOT_STATUS), 3 aborted by the user
   status:   0, or 2 on a malformed BOOT_STATUS
-  rollback: 0 verified (device came back with stock firmware), 1 refused / rejected
-            by the firmware (ATT error) / device still runs the open firmware,
-            2 malformed BOOT_STATUS, 3 aborted by the user, 4 uncertain (the link
-            dropped and the device could not be reached again to verify)
+  rollback: 0 verified (the device came back with the stock version that the other bank
+            had), 1 refused / rejected by the firmware (ATT error) / device still runs
+            the open firmware, 2 malformed BOOT_STATUS before the rollback, 3 aborted by the
+            user, 4 uncertain (when the time was up, the device could not be reached, or it
+            showed neither that version nor a good BOOT_STATUS)
 """
 
 from __future__ import annotations
@@ -25,10 +26,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import math
 import os
 import sys
 from collections import deque
-from typing import Callable, Deque, List, Optional
+from typing import Callable, Deque, List, Optional, Tuple
 
 # make the sibling module importable under `python -I` (isolated mode drops the script dir)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import suota_proto as P  # noqa: E402
 
 RC_OK, RC_FAIL, RC_REFUSED, RC_ABORTED, RC_UNCERTAIN = 0, 1, 2, 3, 4
+VERDICTS = {RC_OK: "VERIFIED", RC_FAIL: "FAILED", RC_UNCERTAIN: "UNCERTAIN"}  # of a rollback
 
 STATUS_TIMEOUT = 10.0
 FIRST_BLOCK_TIMEOUT = 30.0  # first block triggers header check + flash erase
@@ -55,6 +58,50 @@ ROLLBACK_DROP_WAIT = 10.0  # after a clean write: wait this long for the device 
 ROLLBACK_FIRST_DELAY = 3.0  # before the first reconnect attempt
 ROLLBACK_RETRY_DELAY = 3.0
 ROLLBACK_VERIFY_TIMEOUT = 60.0
+ROLLBACK_LAST_ATTEMPT = 20.0  # an attempt that starts just before the timeout still gets this long
+# each step after the outcome is known (SERVICE_EXIT, REBOOT, a disconnect, the end of the program):
+# longer than any that works, so the device or the host's Bluetooth stack does not answer
+CLOSE_TIMEOUT = 10.0
+VERSION_TIMEOUT = 5.0  # one read of a version; both fit into ROLLBACK_LAST_ATTEMPT
+
+
+# --------------------------------------------------------------------------
+# The end of a wait
+
+
+async def give_up_after(timeout: float, coro, cleanup: float = 0.0):
+    """The result of ``coro``, or asyncio.TimeoutError. Unlike ``asyncio.wait_for()`` it does not
+    depend on how ``coro`` takes its cancellation: that may wait for a Bluetooth stack that never
+    answers. After ``cleanup`` more seconds the task is left behind, and run() ends without it."""
+    task = asyncio.ensure_future(coro)
+    try:
+        await asyncio.wait({task}, timeout=timeout)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=cleanup)
+    finally:
+        task.cancel()  # still cleaning up, or this wait itself was cancelled; else nothing happens
+    if not task.done() or task.cancelled():
+        raise asyncio.TimeoutError
+    return task.result()
+
+
+def run(coro) -> int:
+    """``asyncio.run()``, but tasks that do not end when they are cancelled hold back the result for
+    CLOSE_TIMEOUT only."""
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        try:
+            left = asyncio.all_tasks(loop)  # those of give_up_after(); after Ctrl-C all of them
+            for task in left:
+                task.cancel()
+            if left:
+                loop.run_until_complete(asyncio.wait(left, timeout=CLOSE_TIMEOUT))
+        finally:
+            loop.set_exception_handler(lambda *_: None)  # no complaint about what is still pending
+            loop.close()
 
 
 # --------------------------------------------------------------------------
@@ -82,6 +129,9 @@ class Transport:
     def has_service(self, uuid: str) -> bool:
         return True
 
+    def has_characteristic(self, uuid: str) -> bool:
+        return True
+
     def is_connected(self) -> bool:
         return True
 
@@ -105,7 +155,7 @@ class BleakTransport(Transport):
             return False
 
     async def disconnect(self):
-        await self.c.disconnect()
+        await give_up_after(CLOSE_TIMEOUT, self.c.disconnect())
 
     def adv_name(self):
         return self.name
@@ -133,6 +183,9 @@ class BleakTransport(Transport):
             return any(ch.uuid.lower().startswith("6e4400") and ch.uuid.lower()[8:] == tail
                        for sv in self.c.services for ch in sv.characteristics)
         return False
+
+    def has_characteristic(self, uuid):
+        return any(ch.uuid.lower() == uuid for sv in self.c.services for ch in sv.characteristics)
 
     def link_mtu(self):
         try:
@@ -197,8 +250,14 @@ async def run_upload(t: Transport, session: P.SuotaSession, *, reboot: bool = Tr
     pending: Deque[int] = deque()
 
     def on_notify(data: bytes) -> None:
-        if data:
-            q.put_nowait(data[0])
+        if not data:
+            return
+        # The receiver sends SRV_EXIT only as the answer to SERVICE_EXIT, and notifications keep
+        # their order: before IMG_STARTED it is the late answer to an earlier session's exit.
+        if data[0] == P.ST_SRV_EXIT and session.state in (P.S_NEW, P.S_WAIT_START):
+            log(f"  status {data[0]:02x} {P.status_name(data[0])}: of the session before, ignored")
+            return
+        q.put_nowait(data[0])
 
     def drain() -> None:
         while not q.empty():
@@ -216,15 +275,18 @@ async def run_upload(t: Transport, session: P.SuotaSession, *, reboot: bool = Tr
                 return
 
     async def best_effort_abort() -> None:
+        nonlocal exited
         try:
             for w in session.abort_writes():
-                await t.write(w.uuid, w.data, w.response)
+                await give_up_after(CLOSE_TIMEOUT, t.write(w.uuid, w.data, w.response))
+            exited = True
         except Exception as e:  # noqa: BLE001
             log(f"  (SERVICE_EXIT could not be sent: {e!r})")
 
     await t.start_notify(P.CHAR_UUIDS["SERV_STATUS"], on_notify)
     last_pct = -1
     tries = 0
+    exited = False
     try:
         writes = session.start()
         while True:
@@ -263,7 +325,7 @@ async def run_upload(t: Transport, session: P.SuotaSession, *, reboot: bool = Tr
                 else:
                     timeout = STATUS_TIMEOUT
                 try:
-                    pending.append(await asyncio.wait_for(q.get(), timeout))
+                    pending.append(await give_up_after(timeout, q.get()))
                 except asyncio.TimeoutError:
                     session.on_timeout()
             if not (session.not_ready and tries < NOT_READY_RETRIES):
@@ -288,13 +350,14 @@ async def run_upload(t: Transport, session: P.SuotaSession, *, reboot: bool = Tr
                 log(f"  {w.desc}")
                 guard.check(w)
                 try:
-                    await t.write(w.uuid, w.data, w.response)
+                    await give_up_after(CLOSE_TIMEOUT, t.write(w.uuid, w.data, w.response))
                 except Exception as e:  # noqa: BLE001  (device may drop the link while rebooting)
                     log(f"  (reboot write ended with {e!r}; this is normal if the device reset)")
             session.on_reboot_sent()
     finally:
         try:
-            await t.stop_notify(P.CHAR_UUIDS["SERV_STATUS"])
+            await give_up_after(CLOSE_TIMEOUT, t.stop_notify(P.CHAR_UUIDS["SERV_STATUS"]))
+            session.closed = exited
         except Exception:  # noqa: BLE001
             pass
 
@@ -382,31 +445,51 @@ async def cmd_status(t: Transport, out=print) -> int:
     return 0
 
 
-async def _judge_after_rollback(t: Transport, out) -> Optional[int]:
-    """Classify a reconnected device: RC_OK (stock), RC_FAIL (still ours), None (reset still pending)."""
-    name = t.adv_name()
+async def _read_version(t: Transport, uuid: str) -> bytes:
+    """A version from Device Information, as it is; empty if it cannot be read."""
+    try:
+        return P.version_bytes(await give_up_after(VERSION_TIMEOUT, t.read(uuid)))
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+async def _judge_after_rollback(t: Transport, expected: bytes) -> Tuple[bool, int, str]:
+    """What a reconnected device shows: (final, exit code, text). Only a good BOOT_STATUS or stock
+    with the version ``expected`` is final. The host may remember services, handles and the name
+    from before the rollback, so anything else can still change: the code is for the case that it
+    is all there is when the time is up."""
     try:
         st = await read_boot_status(t)
-    except P.BootStatusError as e:
-        out(f"FAILED: the device still exposes the open-firmware vendor service (BOOT_STATUS unreadable: {e})")
-        return RC_FAIL
+    except Exception as e:  # noqa: BLE001  (BootStatusError, or the read failed)
+        return False, RC_UNCERTAIN, ("the vendor service of the open firmware is still listed, but its "
+                                     f"BOOT_STATUS cannot be read ({e!r})")
     if st is not None:
         if st.fmt >= 2 and st.reason == 7:
-            out("  device reports 'rolled back, reset pending'; waiting for the reset")
-            return None
-        out("FAILED: the device still runs the open firmware after ROLLBACK. BOOT_STATUS:")
-        out(st.describe())
-        return RC_FAIL
-    if name and name.startswith(P.OPEN_NAME_PREFIXES):
-        out(f"FAILED: no vendor service, but the device still advertises '{name}'")
-        return RC_FAIL
-    out(f"VERIFIED: the device runs stock firmware (no vendor service, advertised name {name or 'unknown'!r}).")
-    return RC_OK
+            return False, RC_FAIL, "the device still reports 'rolled back, reset pending'"
+        return True, RC_FAIL, ("the device still runs the open firmware after ROLLBACK. BOOT_STATUS:\n"
+                               + st.describe())
+    name = P.printable(t.adv_name() or "")
+    # either revision is proof, so no wait for the second one if the first one is
+    fw = await _read_version(t, P.FW_REV_UUID)
+    proven = fw.endswith(b"_" + expected)
+    sw = b"" if proven else await _read_version(t, P.SW_REV_UUID)
+    xiaomi = t.has_service(P.XIAOMI_SERVICE_UUID)
+    seen = (f"version '{P.version_text(fw or sw) or 'unreadable'}', advertised name '{name or 'unknown'}', "
+            f"Xiaomi service {'found' if xiaomi else 'not found'}")
+    if xiaomi and expected and (proven or sw == expected):
+        return True, RC_OK, f"the device runs stock firmware ({seen})."
+    return False, RC_UNCERTAIN, ("no vendor service, but the device does not show that it runs the stock "
+                                 f"version '{P.version_text(expected)}' of the other bank ({seen})")
 
 
-async def verify_rollback(t: Transport, connect: Callable, out=print,
-                          timeout: Optional[float] = None) -> int:
-    """Wait for the reset, reconnect (with retries) and check that stock firmware came up."""
+async def verify_rollback(t: Transport, connect: Callable, expected: bytes, out, timeout: float) -> int:
+    """Wait for the reset, reconnect (with retries) and check that stock firmware came up with
+    the version ``expected``, which BOOT_STATUS gave for the other bank before. Without a final
+    answer in ``timeout`` seconds the last attempt decides. An attempt that hangs is given up when
+    the time is up, but not before ROLLBACK_LAST_ATTEMPT. A final answer counts also if it is late:
+    it is as true as an early one. Whatever hangs after it, the program ends within
+    3 x CLOSE_TIMEOUT: the disconnects of both connections, and run(). Only this function prints a
+    verdict, and only when it returns: an attempt that was given up may still be running then."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ROLLBACK_DROP_WAIT
     while t.is_connected() and loop.time() < deadline:
@@ -417,35 +500,44 @@ async def verify_rollback(t: Transport, connect: Callable, out=print,
             await t.disconnect()
         except Exception as e:  # noqa: BLE001
             out(f"  (disconnect failed: {e!r})")
-    timeout = ROLLBACK_VERIFY_TIMEOUT if timeout is None else timeout
+
+    async def look(seen: list) -> None:
+        async with connect() as t2:
+            seen.append(await _judge_after_rollback(t2, expected))
+
     deadline = loop.time() + timeout
     await asyncio.sleep(ROLLBACK_FIRST_DELAY)
     attempt = 0
-    pending_reset = False
     while True:
         attempt += 1
         out(f"  reconnect attempt {attempt} ...")
+        seen: list = []  # of this attempt only: what the device showed before is out of date
+        error = None
         try:
-            async with connect() as t2:
-                rc = await _judge_after_rollback(t2, out)
-            if rc is not None:
-                return rc
-            pending_reset = True
+            await give_up_after(max(deadline - loop.time(), ROLLBACK_LAST_ATTEMPT), look(seen),
+                                cleanup=CLOSE_TIMEOUT)
         except Exception as e:  # noqa: BLE001
-            out(f"  reconnect attempt {attempt} failed: {e!r}")
+            error = e
+        final, rc, text = seen[0] if seen else (
+            False, RC_UNCERTAIN, "could not reconnect; the rollback outcome is unknown")
+        if final:
+            out(f"{VERDICTS[rc]}: {text}")
+            return rc
+        if seen:
+            out(f"  {text}")
+        if error:
+            out(f"  reconnect attempt {attempt}: {error!r}")
         if loop.time() + ROLLBACK_RETRY_DELAY > deadline:
-            break
+            out(f"{VERDICTS[rc]} after {timeout:.0f} s: {text}")
+            if rc == RC_UNCERTAIN:
+                out("Check the display and the advertised name, run `status`, and compare the version with "
+                    "the one from before the install.")
+            return rc
         await asyncio.sleep(ROLLBACK_RETRY_DELAY)
-    if pending_reset:
-        out(f"FAILED: the device still reported 'reset pending' after {timeout:.0f} s")
-        return RC_FAIL
-    out(f"UNCERTAIN: could not reconnect within {timeout:.0f} s; the rollback outcome is unknown. "
-        "Check the display / advertised name, then run `status`.")
-    return RC_UNCERTAIN
 
 
 async def cmd_rollback(t: Transport, yes: bool, ask=None, out=print, connect: Optional[Callable] = None,
-                       verify_timeout: Optional[float] = None) -> int:
+                       *, verify_timeout: float) -> int:
     """Write ROLLBACK and verify the result. See the module docstring for the exit codes.
 
     ``connect`` is a zero-argument factory returning an async context manager that yields a
@@ -470,7 +562,7 @@ async def cmd_rollback(t: Transport, yes: bool, ask=None, out=print, connect: Op
         await asyncio.sleep(ROLLBACK_ATT_GRACE)  # let the stack notice a reset-induced disconnect
         if t.is_connected():
             try:  # still linked: the firmware answered the write with an ATT error
-                st2 = await read_boot_status(t)
+                st2 = await give_up_after(CLOSE_TIMEOUT, read_boot_status(t))
             except Exception:  # noqa: BLE001
                 st2 = None
             if t.is_connected():
@@ -482,15 +574,23 @@ async def cmd_rollback(t: Transport, yes: bool, ask=None, out=print, connect: Op
     else:
         out("ROLLBACK accepted by the firmware; waiting for the reset to verify ...")
     if connect is None:
-        out("UNCERTAIN: no way to reconnect for verification.")
+        out(f"{VERDICTS[RC_UNCERTAIN]}: no way to reconnect for verification.")
         return RC_UNCERTAIN
-    return await verify_rollback(t, connect, out, verify_timeout)
+    return await verify_rollback(t, connect, st.other_version_raw, out, verify_timeout)
 
 
 # --------------------------------------------------------------------------
 # CLI
 
 COMMANDS = ("upload", "status", "rollback")
+
+
+def seconds(text: str) -> float:
+    """argparse type of a time limit: with nan or infinity it would never be reached."""
+    value = float(text)
+    if not 0 <= value < math.inf:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of seconds from 0 up")
+    return value
 
 
 def build_parser():
@@ -500,7 +600,7 @@ def build_parser():
 
     def common(p):
         p.add_argument("--address", help="BLE MAC (Linux/Windows) or CoreBluetooth UUID (macOS)")
-        p.add_argument("--connect-timeout", type=float, default=30.0)
+        p.add_argument("--connect-timeout", type=seconds, default=30.0)
         p.add_argument("--yes", action="store_true", help="skip the interactive confirmation")
 
     up = sub.add_parser("upload", help="upload a firmware image (default subcommand)")
@@ -508,7 +608,8 @@ def build_parser():
     up.add_argument("--image", required=True, help="Dialog single image (.img, header starts 70 51)")
     up.add_argument("--bank", choices=["safe", "auto", "1", "2"], default="safe",
                     help="safe (default): into the RUNNING bank if the device has BOOT_STATUS (keeps the other "
-                         "bank), else auto; auto: receiver picks the older/invalid bank; 1|2: forced")
+                         "bank), else auto; auto: receiver picks the older/invalid bank; 1|2: ask for that one "
+                         "(our firmware with BOOT_STATUS format 2 picks the bank itself)")
     up.add_argument("--allow-overwrite-other", action="store_true",
                     help="allow writing into the non-running bank although BOOT_STATUS says it is valid")
     up.add_argument("--block-size", type=int, default=P.DEFAULT_BLOCK_SIZE,
@@ -526,8 +627,9 @@ def build_parser():
     common(st)
     rb = sub.add_parser("rollback", help="write ROLLBACK to CONTROL (switch to the other bank), then verify")
     common(rb)
-    rb.add_argument("--verify-timeout", type=float, default=ROLLBACK_VERIFY_TIMEOUT,
-                    help="seconds to keep trying to reconnect after the reset (default %(default)s)")
+    rb.add_argument("--verify-timeout", type=seconds, default=ROLLBACK_VERIFY_TIMEOUT,
+                    help="seconds to keep trying to reconnect after the reset (default %(default)s); the last try "
+                         f"gets {ROLLBACK_LAST_ATTEMPT:.0f} s at least")
     return ap
 
 
@@ -554,13 +656,30 @@ def make_session(img, a, pd_size, mtu, link_mtu=None, bank=0) -> P.SuotaSession:
 
 
 @contextlib.asynccontextmanager
+async def bleak_connect(dev, name: Optional[str], timeout: float):
+    """A transport to a device that a scan found. What was done over it stays done if the disconnect
+    at the end fails or hangs."""
+    from bleak import BleakClient
+    client = BleakClient(dev, timeout=timeout)
+    await client.connect()
+    t = BleakTransport(client, name)
+    try:
+        yield t
+    finally:
+        try:
+            await t.disconnect()
+        except Exception as e:  # noqa: BLE001
+            print(f"  (disconnect failed: {e!r})", file=sys.stderr)
+
+
+@contextlib.asynccontextmanager
 async def connect_transport(a, timeout: Optional[float] = None):
     """Open a transport to a.address (the only place that touches real BLE; tests replace it).
 
     Scans first so that the advertised name is known (used to verify a rollback).
     """
     try:
-        from bleak import BleakClient, BleakScanner
+        from bleak import BleakScanner
     except ImportError:
         raise RuntimeError("bleak is not installed (use: uv run --with bleak python -I suota_upload.py ...)")
     timeout = a.connect_timeout if timeout is None else timeout
@@ -577,8 +696,8 @@ async def connect_transport(a, timeout: Optional[float] = None):
     if dev is None:
         raise ConnectionError(f"device {a.address} not found within {timeout:.0f} s")
     # TODO: ESPHome Bluetooth proxy (bleak-esphome) as an alternative Transport
-    async with BleakClient(dev, timeout=timeout) as client:
-        yield BleakTransport(client, seen.get("name"))
+    async with bleak_connect(dev, seen.get("name"), timeout) as t:
+        yield t
 
 
 def plan_and_validate(img, a, bank, status, pd_size, mtu, link_mtu=None):
@@ -639,7 +758,18 @@ async def cmd_upload(a) -> int:
                 print("Aborted by user; nothing was written.")
                 return RC_ABORTED
         print("Uploading ...")
-        await run_upload(t, s, reboot=not a.no_reboot)
+        try:
+            await run_upload(t, s, reboot=not a.no_reboot)
+        except P.SuotaError as e:
+            if e.status != P.ST_SAME_IMG or not P.is_damaged_copy(img, bs):
+                raise
+            if not s.closed:  # a late SERVICE_EXIT or unsubscribe would hit the second try
+                raise P.SuotaError(f"{e}. Bank {bs.other_bank} holds a damaged copy of this image; the "
+                                   "repair needs a new connection: run the same command again")
+            print(f"  bank {bs.other_bank} holds a damaged copy of this image, but the receiver compares only the "
+                  "headers;\n  trying again with one bit of the build time changed (the code stays the same)")
+            s, _ = plan_and_validate(P.with_other_timestamp(img), a, bank, bs, pd_size, mtu, t.link_mtu())
+            await run_upload(t, s, reboot=not a.no_reboot)
         print("SUCCESS" + ("" if not a.no_reboot else " (not rebooted; send reboot later or power-cycle)"))
         return RC_OK
 
@@ -670,7 +800,7 @@ async def amain(a) -> int:
 
 
 def main(argv=None) -> int:
-    return asyncio.run(amain(parse_args(argv)))
+    return run(amain(parse_args(argv)))
 
 
 if __name__ == "__main__":

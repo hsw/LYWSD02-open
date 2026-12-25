@@ -61,6 +61,7 @@ ST_SRV_STARTED = 0x01
 ST_CMP_OK = 0x02
 ST_SRV_EXIT = 0x03
 ST_IMG_STARTED = 0x10
+ST_SAME_IMG = 0x15
 ST_NOT_READY = 0x20  # open firmware: bank CRC check not finished in this boot (retry)
 
 STATUS_NAMES = {
@@ -87,9 +88,28 @@ STATUS_NAMES = {
 
 RECEIVER_BUFFER = 0x200  # SUOTA_OVERALL_PD_SIZE: max PATCH_LEN
 HEADER_SIZE = 64  # CODE_OFFSET: first block must contain the whole header
+HEADER_FIXED = 33  # its bytes from here on are reserved: the boot guard of our firmware uses them
+TIMESTAMP_OFFSET = 28  # build time in the header
 DEFAULT_BLOCK_SIZE = 240  # reference app default
 DEFAULT_CHUNK_SIZE = 20  # reference default when PD_SIZE/MTU are unreadable
 DEFAULT_MTU = 23
+
+
+def printable(s: str) -> str:
+    """Text from a device or an image, safe to print: control characters become '?'."""
+    return "".join(c if c.isprintable() else "?" for c in s)
+
+
+def version_bytes(raw: bytes) -> bytes:
+    """A version from an image header, BOOT_STATUS (which repeats that field for the other bank) or
+    Device Information, without the padding: only NUL and 0xFF up to the end are that. Compare
+    these: two versions can look the same as text."""
+    return bytes(raw).rstrip(b"\x00\xff")
+
+
+def version_text(raw: bytes) -> str:
+    """``version_bytes()`` to print."""
+    return printable(version_bytes(raw).decode("ascii", "replace"))
 
 
 def status_name(code: int) -> str:
@@ -155,7 +175,7 @@ def parse_image(data: bytes) -> Image:
     image_id = data[3]
     code_size, crc = struct.unpack_from("<II", data, 4)
     version_raw = bytes(data[12:28])
-    timestamp = struct.unpack_from("<I", data, 28)[0]
+    timestamp = struct.unpack_from("<I", data, TIMESTAMP_OFFSET)[0]
     encryption = data[32]
     if code_size == 0:
         raise ImageError("header code_size is 0")
@@ -165,10 +185,18 @@ def parse_image(data: bytes) -> Image:
     actual = zlib.crc32(data[HEADER_SIZE:]) & 0xFFFFFFFF
     if actual != crc:
         raise ImageError(f"CRC32 mismatch: header 0x{crc:08x}, computed 0x{actual:08x}")
-    ver = version_raw.split(b"\x00")[0].split(b"\xff")[0]
-    info = ImageInfo(sig, valid, image_id, code_size, crc, ver.decode("ascii", "replace"), version_raw,
+    info = ImageInfo(sig, valid, image_id, code_size, crc, version_text(version_raw), version_raw,
                      timestamp, encryption, len(data))
     return Image(info, bytes(data))
+
+
+def with_other_timestamp(img: Image) -> Image:
+    """The same firmware with one bit of the header's build time changed. The receiver compares
+    that field to recognise an image it has; the CRC does not cover it, and neither the
+    bootloader nor the boot guard uses it."""
+    data = bytearray(img.data)
+    data[TIMESTAMP_OFFSET] ^= 1
+    return parse_image(bytes(data))
 
 
 # --------------------------------------------------------------------------
@@ -294,6 +322,7 @@ class SuotaSession:
         self.blocks = [self.payload[i:i + self.block_size] for i in range(0, len(self.payload), self.block_size)]
         self.state = S_NEW
         self.error: Optional[SuotaError] = None
+        self.closed = False  # set by the runner: nothing of this session is still on its way
         self.block_idx = 0  # block currently in flight
         self.bytes_acked = 0
 
@@ -610,6 +639,11 @@ def check_write_target(uuid: str) -> None:
         raise ValueError(f"refusing to write {u}: not a SUOTA, CONTROL or DUMP_REQ characteristic")
 
 
+# what stock firmware shows (docs/ble-api.md); ours has the two revisions, but not the service
+XIAOMI_SERVICE_UUID = "0000fe95-0000-1000-8000-00805f9b34fb"
+FW_REV_UUID = "00002a26-0000-1000-8000-00805f9b34fb"     # "1.1.2_0097"
+SW_REV_UUID = "00002a28-0000-1000-8000-00805f9b34fb"     # "0097", as in the image header
+
 VENDOR_SERVICE_UUID = "6e440001-572f-4b2f-aa76-156672495999"
 BOOT_STATUS_UUID = "6e440002-572f-4b2f-aa76-156672495999"
 CONTROL_UUID = "6e440003-572f-4b2f-aa76-156672495999"
@@ -659,7 +693,7 @@ class BootStatus:
     running_imageid: int
     other_valid: bool
     other_imageid: int
-    other_version: str
+    other_version_raw: bytes  # without padding
     gesture_armed: bool
     survived: bool
     fmt: int = 1
@@ -670,6 +704,10 @@ class BootStatus:
     reason: Optional[int] = None
     attempts_used: Optional[int] = None
     fail_streak: Optional[int] = None
+
+    @property
+    def other_version(self) -> str:
+        return version_text(self.other_version_raw)
 
     @property
     def guard_active(self) -> Optional[bool]:
@@ -730,7 +768,7 @@ def parse_boot_status(data: bytes) -> BootStatus:
         raise BootStatusError(f"invalid running bank {data[1]}")
     if data[3] > 1:
         raise BootStatusError(f"invalid other-bank-valid flag {data[3]}")
-    ver = bytes(data[5:21]).split(b"\x00")[0].split(b"\xff")[0].decode("ascii", "replace")
+    ver = version_bytes(data[5:21])
     flags = data[21]
     if data[0] == 1:
         return BootStatus(data[1], data[2], bool(data[3]), data[4], ver, bool(flags & 1), bool(flags & 2))
@@ -787,7 +825,8 @@ def resolve_bank(requested: str, status: Optional[BootStatus], allow_overwrite_o
             notes.append(f"other bank {status.other_bank} holds no valid image (nothing to keep)")
         notes.append(f"uploading into the RUNNING bank {status.running_bank}")
         return status.running_bank, notes
-    if status is None or not status.other_valid:
+    # a failed CRC counts only with a known running bank: else nobody knows which bank is "the other"
+    if status is None or not status.other_valid or (status.running_bank and other_bank_free(status)):
         return (0 if requested == "auto" else int(requested)), notes
     # BOOT_STATUS says the other bank holds a valid image
     if requested == "auto":
@@ -825,7 +864,6 @@ MAX_CODE_SIZE = 0x16000    # 90112 B: a longer image overwrites the loader in Sy
 # data from the MIBLE DB to the end of flash (product header, hw record, config, bonds,
 # production record 0x4B000, history)
 PROTECTED_REGIONS = ((0x36000, 0x7FFFF),)
-OPEN_NAME_PREFIXES = ("LYWSD02-open", "LYWSD02-rec")
 
 
 def bank_offsets_error(off1: Optional[int], off2: Optional[int]) -> Optional[str]:
@@ -870,6 +908,14 @@ def other_bank_free(status: BootStatus) -> bool:
     """Format 2: the other bank holds nothing bootable (invalid header, or CRC FAILED): the
     firmware then sends SUOTA into it and leaves the running bank alone."""
     return status.fmt >= 2 and (not status.other_valid or bool(status.other_crc_failed))
+
+
+def is_damaged_copy(image: Image, status: Optional[BootStatus]) -> bool:
+    """True if the other bank has a good header with the version of ``image`` but failed its CRC.
+    The firmware sends an upload there, but the receiver compares only the headers: it refuses
+    the intact copy with SAME_IMG_ERR, as an image that it has."""
+    return (status is not None and status.running_bank != 0 and status.other_valid
+            and other_bank_free(status) and status.other_version_raw == version_bytes(image.info.version_raw))
 
 
 def predict_target_banks(bank: int, status: Optional[BootStatus]) -> Tuple[int, ...]:
@@ -953,15 +999,17 @@ def check_upload(image: Image, bank: int, status: Optional[BootStatus]) -> List[
                      f"and keeps the running bank {rb} (it refuses if bank {rb} fails its own CRC)")
     if rb and rb in targets:
         ob = status.other_bank
+        if not status.other_valid or status.other_crc_failed:
+            why = ("FAILED its CRC check in this boot (guard flag bit7)" if status.other_valid
+                   else "holds no valid image")
+            raise BankPolicyError(
+                f"the upload would overwrite the RUNNING bank {rb}, but the other bank {ob} {why}: there is no "
+                f"fallback image, refusing. Use --bank {ob} or --bank auto: both write bank {ob} and keep bank {rb}")
         if status.fmt < 2:
             raise BankPolicyError(
                 f"the upload would overwrite the RUNNING bank {rb}, but this firmware (BOOT_STATUS format 1) "
                 f"cannot report a CRC-verified fallback in bank {ob}; refusing (update via a firmware that "
                 "reports BOOT_STATUS format 2)")
-        if status.other_crc_failed:
-            raise BankPolicyError(
-                f"the upload would overwrite the RUNNING bank {rb}, but the other bank {ob} FAILED its CRC "
-                "check in this boot (guard flag bit7): there is no fallback image, refusing")
         if not status.other_crc_ok:
             raise BankPolicyError(
                 f"the upload would overwrite the RUNNING bank {rb}, but the other bank {ob} is not (yet) "

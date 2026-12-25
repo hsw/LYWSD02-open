@@ -3,10 +3,12 @@
 Run:  uv run --with bleak --with pytest python -I -m pytest -q test_suota.py
 """
 import asyncio
+import contextlib
 import io
 import os
 import struct
 import sys
+import types
 import zlib
 from contextlib import redirect_stdout
 
@@ -15,6 +17,8 @@ sys.path.insert(0, HERE)  # python -I drops the script/cwd directory
 
 import pytest  # noqa: E402
 
+import dump as D  # noqa: E402
+import recover as R  # noqa: E402
 import suota_proto as P  # noqa: E402
 import suota_upload as U  # noqa: E402
 
@@ -50,7 +54,7 @@ def synth(n=1000, **kw):
 class FakeDevice(U.Transport):
     def __init__(self, bank1=None, bank2=None, pd=244, mtu=247, corrupt_last=False,
                  silent=False, fail_write_at=None, boot_status=None, name=None, rollback_mode="ok",
-                 not_ready=0):
+                 not_ready=0, services=None, revisions=None, late_exit=None, recheck=0):
         # bank: dict(valid, imageid, version, ts, data) or None (blank flash)
         self.banks = {1: bank1, 2: bank2}
         self.pd, self.mtu = pd, mtu
@@ -76,12 +80,21 @@ class FakeDevice(U.Transport):
         self.boot_status = boot_status
         self.boot_status_reads = 0
         self.not_ready = not_ready  # open fw: refuse this many MEM_DEV starts with NOT_READY
+        self.recheck = recheck  # open fw: not_ready again after a SERVICE_EXIT
+        # when the answer to SERVICE_EXIT arrives: at once, or with the next "subscribe" / "start"
+        self.late_exit = late_exit
+        self.exit_due = False
         self.control = []
         self.connected = True
         self.name = name if name is not None else ("LYWSD02-open" if boot_status else "LYWSD02")
         self.rollback_mode = rollback_mode  # ok | att | drop | ignore
         self.disconnects = 0
         self.zero_len_write = False
+        # what the host's list of services holds, and Device Information 2a26 and 2a28 (None: the
+        # read fails, as both do without any service)
+        self.services = services if services is not None else {
+            P.SERVICE_UUID, P.VENDOR_SERVICE_UUID if boot_status else P.XIAOMI_SERVICE_UUID}
+        self.revisions = revisions or ((b"v_6.0.24.1464",) * 2 if boot_status else (b"1.1.2_0097", b"0097"))
 
     def is_connected(self):
         return self.connected
@@ -95,10 +108,15 @@ class FakeDevice(U.Transport):
 
     # transport api
     def has_service(self, uuid):
-        return uuid != P.VENDOR_SERVICE_UUID or self.boot_status is not None
+        return uuid in self.services
 
     async def read(self, uuid):
-        if uuid == P.BOOT_STATUS_UUID:
+        if uuid in (P.FW_REV_UUID, P.SW_REV_UUID):
+            value = self.revisions[uuid == P.SW_REV_UUID]
+            if value is None or not self.services:
+                raise KeyError(uuid)
+            return value
+        if uuid == P.BOOT_STATUS_UUID and self.boot_status is not None:
             self.boot_status_reads += 1
             if isinstance(self.boot_status, list):
                 return self.boot_status.pop(0) if len(self.boot_status) > 1 else self.boot_status[0]
@@ -114,6 +132,12 @@ class FakeDevice(U.Transport):
     async def start_notify(self, uuid, cb):
         assert uuid == P.CHAR_UUIDS["SERV_STATUS"]
         self.cb = cb
+        self._late("subscribe")
+
+    def _late(self, when):
+        if self.exit_due and self.late_exit == when:
+            self.exit_due = False
+            self._n(0x03)
 
     def _n(self, code):
         if not self.silent:
@@ -158,6 +182,7 @@ class FakeDevice(U.Transport):
     def _mem_dev(self, v):
         t = v >> 24
         if t == 0x13:
+            self._late("start")
             if (v & 0xFFFF) > 2:
                 return self._n(0x11)
             if self.not_ready:
@@ -178,7 +203,9 @@ class FakeDevice(U.Transport):
         elif v == P.CMD_SERVICE_EXIT:
             self.exited = True
             self.mem_dev = None
-            self._n(0x03)
+            self.not_ready = self.recheck
+            self.exit_due = True
+            self._late(None)
         elif v == P.CMD_REBOOT:
             self.rebooted = True
         else:
@@ -686,6 +713,14 @@ def test_explicit_other_bank_needs_override():
     # other bank not valid -> nothing to protect
     st2 = P.parse_boot_status(bs_bytes(running=1, other_valid=0))
     assert P.resolve_bank("2", st2)[0] == 2
+    # other bank failed its CRC -> the same, but only if it is known which one that is
+    st2 = P.parse_boot_status(bs2_bytes(running=1, gflags=0x81))
+    assert P.resolve_bank("2", st2)[0] == 2 and P.resolve_bank("auto", st2)[0] == 0
+    for gflags in (0x01, 0x41):         # not checked yet, or intact
+        with pytest.raises(P.BankPolicyError, match="allow-overwrite-other"):
+            P.resolve_bank("2", P.parse_boot_status(bs2_bytes(running=1, gflags=gflags)))
+    with pytest.raises(P.BankPolicyError):
+        P.resolve_bank("2", P.parse_boot_status(bs2_bytes(running=0, gflags=0x81)))
     # no BOOT_STATUS (stock) -> explicit banks pass through
     assert P.resolve_bank("2", None)[0] == 2
     # unknown running bank + valid other: any explicit bank needs the override
@@ -711,12 +746,10 @@ def test_auto_with_boot_status():
 
 @pytest.fixture
 def fake_cli(monkeypatch):
-    import contextlib
-
     holder = {}
 
     holder["queue"] = []  # devices (or exceptions) for later connections, e.g. rollback verification
-    holder["connects"] = 0
+    holder["connects"] = 0      # and holder["then"]: the device after the last one of the queue
 
     @contextlib.asynccontextmanager
     async def ct(a, timeout=None):
@@ -724,7 +757,7 @@ def fake_cli(monkeypatch):
         if holder["connects"] == 1 or not holder["queue"]:
             if holder["connects"] > 1 and holder.get("no_reconnect"):
                 raise ConnectionError("device not found")
-            yield holder["dev"]
+            yield holder["dev"] if holder["connects"] == 1 else holder.get("then", holder["dev"])
             return
         nxt = holder["queue"].pop(0)
         if isinstance(nxt, BaseException):
@@ -797,6 +830,177 @@ def test_cli_other_bank_refused_without_override(fake_cli, tmp_path, capsys):
     assert dev.log == [] and "allow-overwrite-other" in capsys.readouterr().err
     assert U.main(argv + ["--allow-overwrite-other"]) == 0
     assert dev.log[0] == ("MEM_DEV", struct.pack("<I", 0x13000001))
+
+
+FLIPPED = 1000                  # offset of the damaged byte
+
+
+def damaged(img: bytes, image_id=1):
+    """A bank with the good header of ``img`` and one flipped bit in its code."""
+    b = bank(img, image_id)
+    b["data"][FLIPPED] ^= 0x10
+    return b
+
+
+OTHER_DAMAGED = bs2_bytes(running=2, rid=2, oid=1, gflags=0x81)
+STARTS = struct.pack("<I", 0x13000001), struct.pack("<I", 0x13000000)
+
+
+@pytest.mark.parametrize("late_exit", [None, "subscribe", "start"])
+@pytest.mark.parametrize("option,start", [("1", STARTS[0]), ("auto", STARTS[1])])
+def test_cli_exact_copy_into_a_damaged_bank(fake_cli, tmp_path, capsys, option, start, late_exit):
+    """The receiver compares only the headers and refuses the copy that would repair the bank:
+    the second try has another build time. No --allow-overwrite-other for a damaged bank.
+    As on a clock: the banks are checked again first, and SRV_EXIT can arrive late."""
+    dev = FakeDevice(bank1=damaged(STOCK_A), bank2=bank(NEW, 2), boot_status=OTHER_DAMAGED,
+                     late_exit=late_exit, recheck=2)
+    if option == "auto":        # as the firmware does with a bank that holds nothing bootable
+        real = dev._mem_dev
+        dev._mem_dev = lambda v: real(v | 1 if v >> 24 == 0x13 else v)
+    fake_cli["dev"] = dev
+    assert U.main(["--address", "X", "--image", write_img(tmp_path, STOCK_A), "--yes", "--bank", option]) == 0
+    out = capsys.readouterr().out
+    assert [d for n, d in dev.log if n == "MEM_DEV"] == [start, P.u32(P.CMD_SERVICE_EXIT), *[start] * 3,
+                                                         P.u32(P.CMD_IMG_END), P.u32(P.CMD_REBOOT)]
+    assert "SAME_IMG_ERR" in out and "trying again" in out and out.rstrip().endswith("SUCCESS")
+    assert ("of the session before, ignored" in out) == bool(late_exit)
+    got = bytes(dev.banks[1]["data"])
+    assert got[P.HEADER_SIZE:] == STOCK_A[P.HEADER_SIZE:] and dev.banks[1]["valid"] and dev.rebooted
+    assert [i for i in range(len(got)) if got[i] != STOCK_A[i]] == [P.TIMESTAMP_OFFSET]
+    assert P.parse_image(got).info.version == "0097"
+    assert bytes(dev.banks[2]["data"]) == NEW
+
+
+@pytest.mark.parametrize("late_exit", [None, "subscribe", "start"])
+@pytest.mark.parametrize("fault,text", [
+    ("header", "INVAL_IMG_SIZE"), ("start", "INVAL_IMG_BANK"), ("silent", "timeout"), ("link", "link lost"),
+    ("same", "SAME_IMG_ERR")])
+def test_cli_second_try_fails(fake_cli, tmp_path, simulated_time, capsys, fault, text, late_exit):
+    """An error of the second try is reported, also right behind the late SRV_EXIT of the first,
+    and there is no third try."""
+    class Dev(FakeDevice):
+        def _mem_dev(self, v):
+            second = self.exited and v >> 24 == 0x13
+            if second and fault == "link":
+                raise ConnectionError("link lost")
+            if second and fault in ("start", "silent"):
+                self._late("start")
+                return self._n(0x11) if fault == "start" else None
+            super()._mem_dev(v)
+
+        def _headers(self, blk):
+            return (0x13 if fault == "header" else 0x15) if self.exited else super()._headers(blk)
+    dev = Dev(bank1=damaged(STOCK_A), bank2=bank(NEW, 2), boot_status=OTHER_DAMAGED, late_exit=late_exit)
+    before = bytes(dev.banks[1]["data"])
+    fake_cli["dev"] = dev
+    assert U.main(["--address", "X", "--image", write_img(tmp_path, STOCK_A), "--yes", "--bank", "1"]) == 1
+    assert text in capsys.readouterr().err
+    exit_ = P.u32(P.CMD_SERVICE_EXIT)
+    assert [d for n, d in dev.log if n == "MEM_DEV"] == [STARTS[0], exit_, STARTS[0], exit_]
+    assert bytes(dev.banks[1]["data"]) == before and not dev.rebooted
+
+
+@pytest.mark.parametrize("how", ["hangs", "fails"])
+@pytest.mark.parametrize("step", ["SERVICE_EXIT", "unsubscribe"])
+def test_cli_no_second_try_unless_the_first_has_ended(fake_cli, tmp_path, simulated_time, capsys, step, how):
+    """It could still end during the second try, and would cancel or silence that one."""
+    async def fault():
+        await asyncio.sleep(3600 if how == "hangs" else 0)
+        raise RuntimeError("GATT error")
+
+    class Dev(FakeDevice):
+        async def write(self, uuid, data, response):
+            if step == "SERVICE_EXIT" and data == P.u32(P.CMD_SERVICE_EXIT):
+                await fault()
+            await super().write(uuid, data, response)
+
+        async def stop_notify(self, uuid):
+            if step == "unsubscribe":
+                await fault()
+    argv = ["--address", "X", "--image", write_img(tmp_path, STOCK_A), "--yes", "--bank", "1"]
+    fake_cli["dev"] = dev = Dev(bank1=damaged(STOCK_A), bank2=bank(NEW, 2), boot_status=OTHER_DAMAGED)
+    assert U.main(argv) == 1
+    assert [d for n, d in dev.log if n == "MEM_DEV" and d[3] == 0x13] == [STARTS[0]]
+    assert "run the same command again" in capsys.readouterr().err
+    fake_cli["dev"] = FakeDevice(bank1=dev.banks[1], bank2=dev.banks[2], boot_status=OTHER_DAMAGED)
+    assert U.main(argv) == 0
+
+
+def test_cli_second_try_without_reboot(fake_cli, tmp_path, capsys):
+    fake_cli["dev"] = dev = FakeDevice(bank1=damaged(STOCK_A), bank2=bank(NEW, 2), boot_status=OTHER_DAMAGED)
+    assert U.main(["--address", "X", "--image", write_img(tmp_path, STOCK_A), "--yes", "--bank", "1",
+                   "--no-reboot"]) == 0
+    assert "not rebooted" in capsys.readouterr().out and dev.banks[1]["valid"] and not dev.rebooted
+
+
+def test_srv_exit_after_the_start_is_an_error():
+    s = FakeDevice()
+    real = s._block
+    s._block = lambda blk: s._n(0x03) if s.img_idx else real(blk)
+    with pytest.raises(P.SuotaError, match="SRV_EXIT"):
+        upload(s, session_for(NEW, s))
+
+
+def assert_same_image_refused(fake_cli, tmp_path, dev, *options):
+    before = bytes(dev.banks[1]["data"])
+    fake_cli["dev"] = dev
+    rc = U.main(["--address", "X", "--image", write_img(tmp_path, STOCK_A), "--yes", "--bank", "1", *options])
+    starts = [d for n, d in dev.log if n == "MEM_DEV" and d[3] == 0x13]
+    assert rc == 1
+    assert len(starts) == 1
+    assert not dev.rebooted
+    assert bytes(dev.banks[1]["data"]) == before
+
+
+@pytest.mark.parametrize("status", [
+    None,                                                       # stock firmware: nothing known
+    bs_bytes(running=2, rid=2, oid=1),                          # format 1: no CRC result
+    bs2_bytes(running=2, rid=2, oid=1, gflags=0x41),            # an intact duplicate
+])
+def test_cli_same_image_not_retried(fake_cli, tmp_path, capsys, status):
+    dev = FakeDevice(bank1=bank(STOCK_A, 1), bank2=bank(NEW, 2), boot_status=status)
+    assert_same_image_refused(fake_cli, tmp_path, dev, "--allow-overwrite-other")
+    assert "SAME_IMG_ERR" in capsys.readouterr().err
+
+
+def test_cli_damaged_bank_with_another_version_not_retried(fake_cli, tmp_path, capsys):
+    """BOOT_STATUS names another version than the image, so the refusal is not understood."""
+    status = bytearray(OTHER_DAMAGED)
+    status[5:9] = b"0090"
+    dev = FakeDevice(bank1=damaged(STOCK_A), bank2=bank(NEW, 2), boot_status=bytes(status))
+    assert_same_image_refused(fake_cli, tmp_path, dev)
+    assert "SAME_IMG_ERR" in capsys.readouterr().err
+
+
+def test_is_damaged_copy_and_other_timestamp():
+    img = P.parse_image(STOCK_A)
+    twin = P.with_other_timestamp(img)
+    assert twin.info.timestamp == img.info.timestamp ^ 1 and twin.info.crc32 == img.info.crc32
+    assert twin.data[32:] == img.data[32:] and P.with_other_timestamp(twin).data == img.data
+    st = P.parse_boot_status(OTHER_DAMAGED)
+    assert P.is_damaged_copy(img, st) and not P.is_damaged_copy(P.parse_image(NEW), st)
+    for other in (None, P.parse_boot_status(bs_bytes()), P.parse_boot_status(bs2_bytes(gflags=0x41)),
+                  P.parse_boot_status(bs2_bytes(gflags=0x01)),
+                  P.parse_boot_status(bs2_bytes(gflags=0x81, other_valid=0)),
+                  P.parse_boot_status(bs2_bytes(gflags=0x81, running=0))):     # which bank is it?
+        assert not P.is_damaged_copy(img, other)
+
+
+TWINS = b"00\x0197", b"00\x0297"               # both are printed as "00?97"
+
+
+def test_is_damaged_copy_compares_the_bytes_of_the_version():
+    status = bytearray(OTHER_DAMAGED)
+    status[5:21] = TWINS[0].ljust(16, b"\xff")  # the padding does not count
+    st = P.parse_boot_status(bytes(status))
+    images = [P.parse_image(synth(version=v)) for v in TWINS]
+    assert {i.info.version for i in images} == {st.other_version} == {"00?97"}
+    assert [P.is_damaged_copy(i, st) for i in images] == [True, False]
+    status[5:21] = b"0097\0" + b"\xff" * 11    # as in the header of the stock image
+    assert P.parse_boot_status(bytes(status)).other_version_raw == b"0097"
+    status[20] = 0x31                           # not padding: another version
+    st = P.parse_boot_status(bytes(status))
+    assert st.other_version.startswith("0097?") and not P.is_damaged_copy(P.parse_image(synth(version=b"0097")), st)
 
 
 def test_cli_malformed_boot_status_and_unknown_bank(fake_cli, tmp_path, capsys):
@@ -1187,6 +1391,25 @@ def test_running_bank_refused_without_verified_fallback(status, msg):
         P.check_upload(P.parse_image(NEW), 2, st)
 
 
+@pytest.mark.parametrize("status,why", [
+    (bs2_bytes(running=2, gflags=0x81), "FAILED its CRC"),
+    (bs2_bytes(running=2, gflags=0x01, other_valid=0), "holds no valid image"),
+    (bs_bytes(running=2, other_valid=0), "holds no valid image"),
+])
+def test_cli_safe_refused_names_what_works(fake_cli, tmp_path, capsys, status, why):
+    """The other bank holds nothing bootable: `safe` is refused, and the options that the message
+    names are accepted and leave the running bank alone."""
+    argv = ["--address", "X", "--image", write_img(tmp_path), "--yes"]
+    fake_cli["dev"] = dev = FakeDevice(boot_status=status)
+    assert U.main(argv) == 2 and dev.log == []
+    err = capsys.readouterr().err
+    assert why in err and "Use --bank 1 or --bank auto" in err
+    for option in ("1", "auto"):
+        fake_cli["dev"] = dev = FakeDevice(bank2=bank(STOCK_B, 2), boot_status=status)
+        assert U.main([*argv, "--bank", option]) == 0
+        assert bytes(dev.banks[1]["data"]) == NEW and bytes(dev.banks[2]["data"]) == STOCK_B
+
+
 def test_running_bank_allowed_with_bit6():
     st = P.parse_boot_status(bs2_bytes(running=2, gflags=0x41))
     notes = P.check_upload(P.parse_image(NEW), 2, st)
@@ -1279,18 +1502,415 @@ def test_rollback_clean_write_no_reset_still_ours(fake_cli, capsys):
     assert dev.disconnects == 1 and "did not drop" in capsys.readouterr().out
 
 
-def test_rollback_stock_name_check_and_reset_pending(fake_cli, capsys):
-    fake_cli["dev"] = FakeDevice(boot_status=bs2_bytes(), rollback_mode="ok")
-    fake_cli["queue"] = [FakeDevice(name="LYWSD02-rec")]  # no vendor service but our name
-    assert U.main(["rollback", "--address", "X", "--yes"]) == 1
-    capsys.readouterr()
-    fake_cli["dev"] = FakeDevice(boot_status=bs2_bytes(), rollback_mode="ok")
-    fake_cli["queue"] = [FakeDevice(boot_status=bs2_bytes(reason=7)), stock_dev()]
-    assert U.main(["rollback", "--address", "X", "--yes"]) == 0
-    assert "reset pending" in capsys.readouterr().out
-    fake_cli["dev"] = FakeDevice(boot_status=bs2_bytes(), rollback_mode="ok")
-    fake_cli["queue"] = [FakeDevice(boot_status=b"\x02\x01")]  # vendor service, malformed
-    assert U.main(["rollback", "--address", "X", "--yes"]) == 1
+@pytest.fixture
+def rollback(fake_cli, monkeypatch, simulated_time, capsys):
+    """ROLLBACK, then three attempts to reconnect that find ``later`` (devices or exceptions; the
+    last one repeats): (exit code, output, attempts)."""
+    monkeypatch.setattr(U, "ROLLBACK_FIRST_DELAY", 3.0)
+    monkeypatch.setattr(U, "ROLLBACK_RETRY_DELAY", 3.0)
+
+    def run_it(*later, status=bs2_bytes()):
+        fake_cli["dev"] = FakeDevice(boot_status=status)
+        fake_cli["queue"] = [*later, *[later[-1]] * 3]
+        rc = U.main(["rollback", "--address", "X", "--yes", "--verify-timeout", "10"])
+        return rc, capsys.readouterr().out, fake_cli["connects"] - 1
+    return run_it
+
+
+def ours(**kw):
+    return FakeDevice(boot_status=bs2_bytes(**kw))
+
+
+class Unreadable(FakeDevice):
+    """The list of services is that of our firmware, but BOOT_STATUS cannot be read or is no
+    BOOT_STATUS: stock has something else, or nothing, at that handle."""
+
+    def __init__(self, value=None):
+        super().__init__(services={P.SERVICE_UUID, P.VENDOR_SERVICE_UUID}, name="LYWSD02-open")
+        self.boot_status = value
+
+
+GONE = ConnectionError("not found")
+
+
+def our_name():
+    return FakeDevice(services=set(), name="LYWSD02-rec")       # all from before the rollback
+
+
+NOT_SHOWN = {               # each makes a new device
+    "wrong version": lambda: FakeDevice(revisions=(b"1.1.2_0085", b"0085")),
+    "the version is only a part": lambda: FakeDevice(revisions=(b"1.1.2_10097", b"10097")),
+    "more than padding after the NUL": lambda: FakeDevice(revisions=(b"1.1.2_0097\0" + b"85", b"0097\0" + b"85")),
+    "more than padding after 0xFF": lambda: FakeDevice(revisions=(b"1.1.2_0097\xff" + b"85", b"0097\xff\0" + b"8")),
+    "unreadable versions": lambda: FakeDevice(revisions=(None, None)),
+    "no Xiaomi service": lambda: FakeDevice(services={P.SERVICE_UUID}),
+    "empty list of services": lambda: FakeDevice(services=set()),
+    "empty list and our name": our_name,
+    "BOOT_STATUS cannot be read": Unreadable,
+    "BOOT_STATUS malformed": lambda: Unreadable(b"\x02\x01"),
+}
+
+
+@pytest.mark.parametrize("name", NOT_SHOWN)
+def test_rollback_unclear_is_retried_then_uncertain(rollback, name):
+    rc, out, attempts = rollback(NOT_SHOWN[name]())
+    assert rc == 4 and attempts == 3, "it must try again until the time is up"
+    assert "UNCERTAIN after 10 s" in out and "VERIFIED" not in out and "FAILED" not in out
+    assert "could not reconnect" not in out
+    assert ("BOOT_STATUS cannot be read" if name.startswith("BOOT") else "'0097'") in out
+    assert ("version 'unreadable'" in out) == (name.startswith(("unreadable", "empty")))
+
+
+@pytest.mark.parametrize("name", NOT_SHOWN)
+def test_rollback_unclear_first_then_stock(rollback, name):
+    rc, out, attempts = rollback(NOT_SHOWN[name](), stock_dev())
+    assert rc == 0 and attempts == 2 and "VERIFIED" in out and "UNCERTAIN" not in out
+
+
+@pytest.mark.parametrize("name", NOT_SHOWN)
+def test_rollback_unclear_first_then_still_ours(rollback, name):
+    rc, out, attempts = rollback(NOT_SHOWN[name](), ours())
+    assert rc == 1 and attempts == 2 and "FAILED: the device still runs the open firmware" in out
+
+
+def test_rollback_reset_pending(rollback):
+    pending = ours(reason=7)
+    rc, out, attempts = rollback(pending, stock_dev())
+    assert rc == 0 and attempts == 2 and "reset pending" in out and "VERIFIED" in out
+    rc, out, attempts = rollback(pending)
+    assert rc == 1 and attempts == 3 and "FAILED after 10 s" in out.splitlines()[-1]
+    # seen once, then nothing more: it may have reset since
+    rc, out, attempts = rollback(pending, GONE)
+    assert rc == 4 and attempts == 3 and "UNCERTAIN after 10 s: could not reconnect" in out
+    rc, out, attempts = rollback(pending, our_name())
+    assert rc == 4 and attempts == 3 and "UNCERTAIN after 10 s: no vendor service" in out
+    assert "FAILED" not in out
+
+
+def test_rollback_never_verified_without_an_expected_version(rollback):
+    status = bytearray(bs2_bytes())
+    status[5:21] = bytes(16)
+    for revisions in ((b"", b""), (b"1.1.2_", b"0097")):
+        rc, out, _ = rollback(FakeDevice(revisions=revisions), status=bytes(status))
+        assert rc == 4 and "VERIFIED" not in out
+
+
+def test_rollback_stock_at_once(rollback):
+    rc, out, attempts = rollback(stock_dev())
+    assert rc == 0 and attempts == 1
+    assert "VERIFIED" in out and "1.1.2_0097" in out and "Xiaomi service found" in out
+    # one revision is enough, and a name that the host remembers from before says nothing
+    assert rollback(FakeDevice(revisions=(b"1.1.2_0097", None), name="LYWSD02-open"))[0] == 0
+    for padding in (b"\0", b"\0" * 12, b"\0" + b"\xff" * 11):
+        assert rollback(FakeDevice(revisions=(None, b"0097" + padding)))[0] == 0
+
+
+def test_rollback_failed_disconnect_does_not_undo_the_answer(rollback, monkeypatch):
+    real = U.connect_transport
+
+    @contextlib.asynccontextmanager
+    async def ct(a):
+        async with real(a) as t:
+            yield t
+        if t.control == []:
+            raise ConnectionError("disconnect failed")
+    monkeypatch.setattr(U, "connect_transport", ct)
+    assert rollback(stock_dev())[::2] == (0, 1) and rollback(ours())[::2] == (1, 1)
+
+
+def test_rollback_compares_the_bytes_of_the_version(rollback):
+    status = bytearray(bs2_bytes())
+    status[5:21] = TWINS[0].ljust(16, b"\0")
+    for ours_, other in (TWINS, (TWINS[0], TWINS[0] + b" ")):
+        for prefix in (b"", b"1.1.2_"):
+            rc, out, _ = rollback(FakeDevice(revisions=(prefix + other, other)), status=bytes(status))
+            assert rc == 4 and "VERIFIED" not in out and "00?97" in out
+            rc, out, _ = rollback(FakeDevice(revisions=(prefix + ours_, ours_)), status=bytes(status))
+            assert rc == 0 and "VERIFIED" in out and "00?97" in out
+
+
+@pytest.fixture
+def slow(fake_cli, monkeypatch, simulated_time, capsys):
+    """ROLLBACK with no time to verify it, and a clock that is slow to answer: what it waits for
+    before and after its answer -> (exit code, output)."""
+    def run_it(before, after):
+        @contextlib.asynccontextmanager
+        async def ct(a):
+            fake_cli["connects"] += 1
+            if fake_cli["connects"] == 1:
+                yield FakeDevice(boot_status=bs2_bytes())
+                return
+            await before
+            yield stock_dev()
+            await after
+        monkeypatch.setattr(U, "connect_transport", ct)
+        rc = U.main(["rollback", "--address", "X", "--yes", "--verify-timeout", "0"])
+        return rc, capsys.readouterr().out
+    return run_it
+
+
+def test_rollback_attempt_that_hangs_is_given_up(slow):
+    rc, out = slow(asyncio.sleep(60), None)
+    assert rc == 4 and "UNCERTAIN" in out and "TimeoutError" in out
+
+
+def test_rollback_late_answer_counts(slow):
+    rc, out = slow(asyncio.sleep(15), asyncio.sleep(0))     # after the timeout, within the last attempt
+    assert rc == 0 and "VERIFIED" in out
+    rc, out = slow(asyncio.sleep(0), asyncio.sleep(60))     # the answer is there, the disconnect hangs
+    assert rc == 0 and "VERIFIED" in out.splitlines()[-1]
+
+
+async def stuck(seconds=1000):
+    """A Bluetooth library that does not answer for so long, not even to a cancellation."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while loop.time() < end:
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(end - loop.time())
+
+
+def test_rollback_one_verdict(slow, simulated_time):
+    """An attempt that was given up gets its answer while the program ends."""
+    after = []
+
+    async def answered():
+        after.append(simulated_time[-1].time())
+    rc, out = slow(stuck(U.ROLLBACK_LAST_ATTEMPT + U.CLOSE_TIMEOUT + 5), answered())
+    assert rc == 4 and len(after) == 1 and simulated_time.passed() == after[0]
+    assert "UNCERTAIN after 0 s" in out and "VERIFIED" not in out
+
+
+@pytest.fixture
+def ends_in_time(simulated_time):
+    """Calls something with a limit for the whole; it must not wait for stuck()."""
+    def call(function, *a, limit=30):
+        try:
+            return function(*a)
+        finally:
+            assert simulated_time.passed() < limit + 1
+    return call
+
+
+REVISIONS = P.FW_REV_UUID, P.SW_REV_UUID
+
+
+class HangingClient:
+    """BleakClient of a clock that takes ROLLBACK. Afterwards the reads named in ``reads_hang``
+    wait until they are cancelled; the connect may get stuck, the disconnects named in ``hang`` do."""
+    hang, reads_hang, connects, disconnects, connect_hangs, mode = (), (), 0, 0, False, "ok"
+
+    def __init__(self, dev, timeout):
+        cls = type(self)
+        cls.connects += 1
+        self.dev = FakeDevice(boot_status=bs2_bytes(), rollback_mode=cls.mode) if cls.connects == 1 else stock_dev()
+        self.mtu_size = 247
+
+    services = property(lambda self: [types.SimpleNamespace(uuid=u, characteristics=[]) for u in
+                                      (P.VENDOR_SERVICE_UUID, P.XIAOMI_SERVICE_UUID) if self.dev.has_service(u)])
+    is_connected = property(lambda self: self.dev.is_connected())
+
+    async def connect(self):
+        if type(self).connects > 1 and type(self).connect_hangs:
+            await stuck()
+
+    async def disconnect(self):
+        cls = type(self)
+        cls.disconnects += 1
+        n = cls.disconnects
+        if n in cls.hang:
+            await stuck()
+        await asyncio.sleep(0.01)
+        cls.ended.append(n)
+
+    async def read_gatt_char(self, uuid):
+        if type(self).connects > 1 and uuid in type(self).reads_hang:
+            await asyncio.sleep(3600)
+        return await self.dev.read(uuid)
+
+    async def write_gatt_char(self, uuid, data, response):
+        await self.dev.write(uuid, data, response)
+
+
+@pytest.fixture
+def hanging(monkeypatch, capsys, ends_in_time):
+    """rollback with the real connect_transport() -> (exit code, stdout)."""
+    class Scanner:
+        @staticmethod
+        async def find_device_by_filter(match, timeout):
+            dev = types.SimpleNamespace(address="X", name="LYWSD02")
+            return dev if match(dev, types.SimpleNamespace(local_name=None)) else None
+
+    def run_it(limit=30, **kw):
+        client = type("Client", (HangingClient,), {**kw, "ended": []})
+        monkeypatch.setitem(sys.modules, "bleak", types.SimpleNamespace(BleakScanner=Scanner, BleakClient=client))
+        for name in ("ROLLBACK_DROP_WAIT", "ROLLBACK_FIRST_DELAY", "ROLLBACK_RETRY_DELAY"):
+            monkeypatch.setattr(U, name, 0.0)
+        rc = ends_in_time(U.main, ["rollback", "--address", "X", "--yes", "--verify-timeout", "0"],
+                          limit=limit)
+        assert client.connects == 2
+        assert client.ended == [n + 1 for n in range(client.disconnects) if n + 1 not in client.hang]
+        return rc, capsys.readouterr().out
+    return run_it
+
+
+@pytest.mark.parametrize("hang", [(), (1,), (2,), (1, 2)])
+def test_rollback_ends_although_nothing_answers(hanging, hang):
+    """A read hangs until the time is up, and then the disconnect of any connection."""
+    rc, out = hanging(hang=hang, reads_hang=REVISIONS, limit=40)
+    assert rc == 4 and "UNCERTAIN after 0 s" in out and "VERIFIED" not in out
+
+
+@pytest.mark.parametrize("hang", [(), (1,), (2,), (1, 2)])
+def test_rollback_answer_stands_although_the_disconnect_hangs(hanging, hang):
+    rc, out = hanging(hang=hang)
+    assert rc == 0 and "VERIFIED" in out.splitlines()[-1]
+
+
+@pytest.mark.parametrize("hangs,version", [(REVISIONS[1:], "1.1.2_0097"), (REVISIONS[:1], "0097")])
+def test_rollback_one_revision_is_enough(hanging, hangs, version):
+    """No answer for the other one."""
+    rc, out = hanging(reads_hang=hangs)
+    assert rc == 0 and "VERIFIED" in out and f"version '{version}'" in out
+
+
+def test_rollback_clock_that_does_not_reset_and_no_disconnect_ends(hanging):
+    assert hanging(hang=(1, 2, 3), reads_hang=REVISIONS, mode="ignore", limit=60)[0] == 4
+    assert hanging(hang=(1, 2, 3), mode="ignore", limit=40)[0] == 0
+
+
+def test_rollback_connect_that_hangs_while_it_is_given_up_ends(hanging):
+    rc, out = hanging(connect_hangs=True, limit=40)
+    assert rc == 4 and "UNCERTAIN after 0 s: could not reconnect" in out
+
+
+def test_rejected_rollback_ends_although_nothing_answers(fake_cli, ends_in_time, capsys):
+    dev = ours()
+    dev.rollback_mode, read = "att", dev.read
+
+    async def first_only(uuid):
+        return await (stuck() if dev.control else read(uuid))
+    dev.read = first_only
+    fake_cli["dev"] = dev
+    assert ends_in_time(U.main, ["rollback", "--address", "X", "--yes"]) == 1
+    assert "rejected ROLLBACK" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("step,rc", [("REBOOT", 0), ("unsubscribe", 0), ("SERVICE_EXIT", 1)])
+def test_upload_result_stands_although_the_last_steps_hang(fake_cli, tmp_path, ends_in_time, capsys, step, rc):
+    class Stuck(FakeDevice):
+        async def write(self, uuid, data, response):
+            last = {"REBOOT": P.CMD_REBOOT, "SERVICE_EXIT": P.CMD_SERVICE_EXIT}.get(step)
+            if last is not None and data == P.u32(last):
+                await stuck()
+            await super().write(uuid, data, response)
+
+        async def stop_notify(self, uuid):
+            if step == "unsubscribe":
+                await stuck()
+    fake_cli["dev"] = Stuck(fail_write_at=9 if rc else None)
+    assert ends_in_time(U.main, ["--address", "X", "--image", write_img(tmp_path), "--yes"]) == rc
+    captured = capsys.readouterr()
+    assert ("upload failed" in captured.err) if rc else ("SUCCESS" in captured.out)
+
+
+@pytest.mark.parametrize("tool,argv", [(U, ["status", "--address", "X"]), (R, [])],
+                         ids=["suota_upload", "recover"])
+def test_program_ends_although_a_task_does_not(monkeypatch, ends_in_time, tool, argv):
+    tasks = []
+
+    async def amain(a):
+        tasks.append(asyncio.ensure_future(stuck()))
+        await asyncio.sleep(0)
+        return 7
+    monkeypatch.setattr(tool, "amain", amain)
+    assert ends_in_time(tool.main, argv) == 7 and not tasks[0].done()
+
+
+def test_ctrl_c_still_cleans_up():
+    done = []
+
+    def ctrl_c():
+        raise KeyboardInterrupt
+
+    async def connected():
+        asyncio.get_running_loop().call_soon(ctrl_c)
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(0.01)           # the disconnect
+            done.append(True)
+    with pytest.raises(KeyboardInterrupt):
+        U.run(connected())
+    assert done == [True]
+
+
+def test_give_up_after(ends_in_time):
+    done = []
+
+    async def work(seconds, cleanup=0.0):
+        try:
+            await asyncio.sleep(seconds)
+            return "result"
+        finally:
+            await asyncio.sleep(cleanup)
+            done.append(cleanup)
+
+    async def fails():
+        raise ValueError("its own error")
+
+    async def scenario():
+        assert await U.give_up_after(3600, work(0)) == "result"
+        with pytest.raises(ValueError, match="its own error"):
+            await U.give_up_after(3600, fails())
+        with pytest.raises(asyncio.TimeoutError):               # it has cleaned up when this returns
+            await U.give_up_after(0.01, work(3600, 0.02), cleanup=3600)
+        assert done == [0, 0.02]
+        with pytest.raises(asyncio.TimeoutError):               # or is left behind
+            await U.give_up_after(0.01, stuck(), cleanup=0.01)
+        wait = asyncio.ensure_future(U.give_up_after(3600, work(3600)))
+        await asyncio.sleep(0.01)
+        wait.cancel()                                           # the wait itself is cancelled
+        await asyncio.wait({wait})
+        await asyncio.sleep(0.01)
+        assert wait.cancelled() and done == [0, 0.02, 0]
+    ends_in_time(U.run, scenario())
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1", "1e999", "soon"])
+@pytest.mark.parametrize("parse,argv,option", [
+    (U.parse_args, ["rollback", "--address", "X"], "--verify-timeout"),
+    (U.parse_args, ["rollback", "--address", "X"], "--connect-timeout"),
+    (R.build_parser().parse_args, [], "--verify-timeout"),
+    (R.build_parser().parse_args, [], "--connect-timeout"),
+    (R.build_parser().parse_args, [], "--timeout")])
+def test_a_time_limit_must_be_a_time(capsys, parse, argv, option, value):
+    with pytest.raises(SystemExit) as e:
+        parse([*argv, f"{option}={value}"])
+    assert e.value.code == 2 and f"argument {option}" in capsys.readouterr().err
+    assert getattr(parse([*argv, f"{option}=0"]), option[2:].replace("-", "_")) == 0
+
+
+ESCAPE = b"\x1b]0;x\x07\x9b2J"
+
+
+def test_no_control_characters_from_the_device(fake_cli, tmp_path, capsys):
+    """Versions and names come from the device or an image: they must not steer the terminal."""
+    status = bytearray(bs2_bytes(gflags=0x41))
+    status[5:21] = ESCAPE.ljust(16, b"\0")
+    fake_cli["dev"] = FakeDevice(boot_status=bytes(status))
+    assert U.main(["status", "--address", "X"]) == 0
+    name = ESCAPE.decode("latin-1")
+    fake_cli["then"] = FakeDevice(revisions=(ESCAPE, ESCAPE), name=name)
+    assert U.main(["rollback", "--address", "X", "--yes", "--verify-timeout", "0"]) == 0
+    fake_cli["then"] = FakeDevice(services=set(), name="LYWSD02-open" + name)
+    fake_cli["dev"] = FakeDevice(boot_status=bytes(status))
+    assert U.main(["rollback", "--address", "X", "--yes", "--verify-timeout", "0"]) == 4
+    img = write_img(tmp_path, synth(1500, version=ESCAPE))
+    fake_cli["dev"] = FakeDevice(bank2=bank(STOCK_B, 2), boot_status=bytes(status))
+    assert U.main(["--address", "X", "--image", img, "--yes"]) == 0
+    text = "".join(capsys.readouterr())
+    assert text.count("?]0;x?") >= 6 and [c for c in text if not c.isprintable() and c != "\n"] == []
 
 
 @pytest.mark.parametrize("rid,oid,auto", [(0, 0xFF, 2), (0xFF, 0, 1), (5, 3, 2), (3, 5, 1), (0xFF, 0xFF, 1)])
@@ -1308,6 +1928,19 @@ def test_auto_follows_sdk_find_old_img(rid, oid, auto):
 
 # --------------------------------------------------------------------------
 # write allowlist (fafafa01 is never written)
+
+def test_bleak_transport_finds_characteristics():
+    """In any service: images up to 0.1.0 declared the vendor service with a 2-byte UUID."""
+    for service in (P.VENDOR_SERVICE_UUID, "00005999-0000-1000-8000-00805f9b34fb"):
+        chars = [types.SimpleNamespace(uuid=u) for u in (P.BOOT_STATUS_UUID, P.DUMP_REQ_UUID.upper())]
+        client = types.SimpleNamespace(services=[
+            types.SimpleNamespace(uuid=P.SERVICE_UUID, characteristics=[]),
+            types.SimpleNamespace(uuid=service, characteristics=chars)])
+        t = U.BleakTransport(client)
+        assert t.has_service(P.VENDOR_SERVICE_UUID)
+        assert t.has_characteristic(P.BOOT_STATUS_UUID) and t.has_characteristic(P.DUMP_REQ_UUID)
+        assert not t.has_characteristic(D.DUMP_DATA_UUID)
+
 
 def test_write_allowlist_refuses_fafafa01_and_unknown():
     import pytest as _pt

@@ -12,7 +12,8 @@ Properties:
      the first block holds the 64-byte header, PATCH_LEN precedes every size change.
   P4 resolve_bank: with a valid other bank and no --allow-overwrite-other, the bank the
      receiver will actually write (SDK app_find_old_img for bank 0) is never the other
-     (valid) bank.
+     (valid) bank; with an unknown running bank nothing is written. Only a bank that failed
+     its CRC, next to a known running bank, is not protected.
 """
 import os
 import struct
@@ -172,15 +173,22 @@ IMAGE_ID = st.one_of(st.sampled_from([0, 1, 2, 0xFE, 0xFF]), st.integers(0, 255)
 
 
 @CFG
-@given(running=st.integers(1, 2), run_id=IMAGE_ID, other_id=IMAGE_ID,
+@given(running=st.integers(0, 2), run_id=IMAGE_ID, other_id=IMAGE_ID,
+       flags=st.one_of(st.none(), st.integers(0, 255)),         # None: format 1 has no flags
        req=st.sampled_from(["safe", "auto", "1", "2"]))
-def test_resolve_bank_never_overwrites_valid_other(running, run_id, other_id, req):
+def test_resolve_bank_never_overwrites_valid_other(running, run_id, other_id, flags, req):
     status = P.BootStatus(running_bank=running, running_imageid=run_id, other_valid=True,
-                          other_imageid=other_id, other_version="x", gesture_armed=False,
-                          survived=True)
+                          other_imageid=other_id, other_version_raw=b"x", gesture_armed=False,
+                          survived=True, fmt=1 if flags is None else 2, guard_flags=flags)
+    free = running != 0 and flags is not None and bool(flags & P.GUARD_OTHER_CRC_FAILED)
     try:
         bank, _ = P.resolve_bank(req, status, allow_overwrite_other=False)
     except P.BankPolicyError:
+        assert not free, f"--bank {req} refused, but the other bank failed its CRC"
+        return
+    assert running, f"--bank {req} accepted, but either bank may be the valid other one"
+    if free:
+        assert bank == {"safe": running, "auto": 0}.get(req) or str(bank) == req
         return
     other = 3 - running
     if bank == 0:

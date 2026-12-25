@@ -28,14 +28,12 @@ counter counts it); production images answer ATT 0x80.
 
 Exit codes: 0 done, 1 failure (not found, HOLD refused when --require-hold,
 command rejected, rollback failed), 3 aborted by the user, 4 rollback outcome
-uncertain (see suota_upload.py).
+uncertain: not reached again, or not shown to be stock (see suota_upload.py).
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
-import contextlib
 import os
 import sys
 from typing import Callable, Optional
@@ -75,7 +73,7 @@ async def find_recovery_device(scan: Callable, address: Optional[str], timeout: 
         rc = P.parse_recovery_adv(service_data)
         if rc is None and not any_advert:
             return False
-        found.update(rc=rc, name=name, addr=addr)
+        found.update(rc=rc, name=P.printable(name or ""), addr=addr)
         return True
 
     what = "an advert" if any_advert else "a recovery advert"
@@ -88,8 +86,8 @@ async def find_recovery_device(scan: Callable, address: Optional[str], timeout: 
     rc = found["rc"]
     state = (f"recovery mode {rc.mode_name}, crash counter {rc.crash_count}" if rc
              else "no recovery flag in the advert")
-    out(f"Found {found['addr']} {found.get('name') or ''}: {state}")
-    return dev, rc, found.get("name")
+    out(f"Found {found['addr']} {found['name']}: {state}")
+    return dev, rc, found["name"]
 
 
 async def read_diag(t: U.Transport) -> Optional[P.Diag]:
@@ -137,10 +135,10 @@ async def send_simple(t: U.Transport, cmd: bytes, out=print) -> bool:
     return True
 
 
-async def run_action(t: U.Transport, action: str, *, yes: bool, ask, out, connect) -> Optional[int]:
+async def run_action(t: U.Transport, action: str, out, rollback: Callable) -> Optional[int]:
     """Run one action; returns an exit code to stop with, or None to continue the menu."""
     if action == "rollback":
-        return await U.cmd_rollback(t, yes, ask=ask, out=out, connect=connect)
+        return await rollback()
     if action == "reboot":
         return RC_OK if await send_simple(t, P.CONTROL_REBOOT, out) else RC_FAIL
     if action == "resume":
@@ -163,14 +161,14 @@ async def run_action(t: U.Transport, action: str, *, yes: bool, ask, out, connec
     return RC_OK                       # quit / none
 
 
-async def recover(t: U.Transport, *, hold: bool, require_hold: bool, action: str, yes: bool,
-                  ask=input, out=print, connect: Optional[Callable] = None) -> int:
+async def recover(t: U.Transport, *, hold: bool, require_hold: bool, action: str, ask, out,
+                  rollback: Callable) -> int:
     held = await send_hold(t, out) if hold else False
     if hold and not held and require_hold:
         return RC_FAIL
     await show_state(t, out)
     if action != "menu":
-        rc = await run_action(t, action, yes=yes, ask=ask, out=out, connect=connect)
+        rc = await run_action(t, action, out, rollback)
         return RC_OK if rc is None else rc
     while True:
         try:
@@ -185,7 +183,7 @@ async def recover(t: U.Transport, *, hold: bool, require_hold: bool, action: str
             if held:
                 out("Disconnecting: the device starts its peripherals 10 s from now.")
             return RC_OK
-        rc = await run_action(t, act, yes=yes, ask=ask, out=out, connect=connect)
+        rc = await run_action(t, act, out, rollback)
         if rc is not None:
             return rc
 
@@ -200,19 +198,12 @@ async def bleak_scan(match, timeout: float):
         timeout=timeout)
 
 
-@contextlib.asynccontextmanager
-async def bleak_connect(dev, name: Optional[str], timeout: float):
-    from bleak import BleakClient
-    async with BleakClient(dev, timeout=timeout) as client:
-        yield U.BleakTransport(client, name)
-
-
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--address", help="only this device (MAC on Linux, CoreBluetooth UUID on macOS)")
-    ap.add_argument("--timeout", type=float, default=120.0,
+    ap.add_argument("--timeout", type=U.seconds, default=120.0,
                     help="how long to wait for the recovery advert (s, default 120)")
-    ap.add_argument("--connect-timeout", type=float, default=30.0)
+    ap.add_argument("--connect-timeout", type=U.seconds, default=30.0)
     ap.add_argument("--action", choices=ACTIONS, default="menu",
                     help="run one action instead of the menu ('none': HOLD, show state, quit)")
     ap.add_argument("--no-hold", action="store_true", help="do not send HOLD (MINIMAL image)")
@@ -221,11 +212,14 @@ def build_parser():
     ap.add_argument("--require-hold", action="store_true",
                     help="stop with exit code 1 if HOLD is refused")
     ap.add_argument("--yes", action="store_true", help="no confirmation prompt for rollback")
-    ap.add_argument("--verify-timeout", type=float, default=None)
+    ap.add_argument("--verify-timeout", type=U.seconds, default=U.ROLLBACK_VERIFY_TIMEOUT,
+                    help="rollback: seconds to keep trying to reconnect after the reset "
+                         "(default %(default)s); the last try "
+                         f"gets {U.ROLLBACK_LAST_ATTEMPT:.0f} s at least")
     return ap
 
 
-async def amain(a, scan=bleak_scan, connect_dev=bleak_connect, ask=input, out=print) -> int:
+async def amain(a, scan=bleak_scan, connect_dev=U.bleak_connect, ask=input, out=print) -> int:
     if a.no_wait and not a.address:
         out("ERROR: --no-wait needs --address")
         return RC_FAIL
@@ -239,14 +233,18 @@ async def amain(a, scan=bleak_scan, connect_dev=bleak_connect, ask=input, out=pr
         def reconnect():
             return U.connect_transport(argparse.Namespace(address=getattr(dev, "address", a.address),
                                                           connect_timeout=a.connect_timeout))
+
+        def rollback():
+            return U.cmd_rollback(t, a.yes, ask=ask, out=out, connect=reconnect,
+                                  verify_timeout=a.verify_timeout)
         return await recover(t, hold=not a.no_hold, require_hold=a.require_hold, action=a.action,
-                             yes=a.yes, ask=ask, out=out, connect=reconnect)
+                             ask=ask, out=out, rollback=rollback)
 
 
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
     try:
-        return asyncio.run(amain(a))
+        return U.run(amain(a))
     except KeyboardInterrupt:
         return RC_ABORTED
     except Exception as e:  # noqa: BLE001

@@ -457,6 +457,7 @@ handlers (`Gatt`), with the kernel's message functions stubbed.
 | a valid image in the other bank, the peer asks for bank 0, 1 or 2 | — | the image lands in our own bank and boots; no status register write, nothing refused |
 | header with byte 33 = `0x00` / with all attempts used | — | the reserved bytes are stored as `0xFF`; the next boot runs the image, no rollback |
 | an image that is in the target bank already | — | refused at the header block (`0x15`), no erase, no program; accepted with another time stamp |
+| the exact copy of an image whose body is damaged in the other bank | — | the same, although the bank failed its CRC: the receiver compares the headers only. The copy that the uploader sends then (`with_other_timestamp()`) is accepted in the same connection, after a new background check, and boots |
 | header with the encryption flag set (`0x01`, `0xFF`) | — | refused at the header block (`0x12`), no erase, no program |
 | versions `0.0.0.1`, `0097`, 16 characters without an end | — | accepted, boot |
 | flash busy for 500 status reads after an erase | — | every erase is waited for, the kernel's scheduler never runs; after a disconnect the flash is in deep power-down |

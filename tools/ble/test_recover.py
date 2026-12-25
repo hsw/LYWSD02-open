@@ -192,10 +192,13 @@ class FakeClock(U.Transport):
 
 class Stock(U.Transport):
     def has_service(self, uuid):
-        return uuid != P.VENDOR_SERVICE_UUID
+        return uuid in (P.SERVICE_UUID, P.XIAOMI_SERVICE_UUID)
 
     def adv_name(self):
         return "LYWSD02"
+
+    async def read(self, uuid):
+        return {P.FW_REV_UUID: b"1.1.2_0097", P.SW_REV_UUID: b"0097"}[uuid]
 
 
 def scanner(adverts):
@@ -318,6 +321,32 @@ def test_rollback_from_held_verified(monkeypatch, capsys):
                      connect_dev=connector(dev), ask=answers()))
     assert rc == 0 and dev.writes == [P.CONTROL_HOLD, P.CONTROL_ROLLBACK]
     assert "VERIFIED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action,keys", [("rollback", ()), ("menu", ("r",))])
+def test_verify_timeout_reaches_the_check_after_the_rollback(monkeypatch, capsys, action, keys):
+    for k in ("ROLLBACK_DROP_WAIT", "ROLLBACK_FIRST_DELAY", "ROLLBACK_RETRY_DELAY"):
+        monkeypatch.setattr(U, k, 0.0)
+    monkeypatch.setattr(U, "ROLLBACK_VERIFY_TIMEOUT", 1.0)
+
+    @contextlib.asynccontextmanager
+    async def reconnect(a, timeout=None):
+        raise ConnectionError("not found")
+        yield
+    monkeypatch.setattr(U, "connect_transport", reconnect)
+    rc = run(R.amain(args("--action", action, "--yes", "--verify-timeout", "0"),
+                     scan=scanner([ADV_WINDOW]), connect_dev=connector(FakeClock()), ask=answers(*keys)))
+    out = capsys.readouterr().out
+    assert rc == 4 and "UNCERTAIN after 0 s" in out and out.count("reconnect attempt 1 ...") == 1
+    assert "reconnect attempt 2" not in out
+
+
+def test_no_control_characters_in_the_advertised_name(capsys):
+    advert = ("AA:BB", "LYWSD02\x1b[2J\x9b", {P.VENDOR_SERVICE_UUID: bytes([1, 0])})
+    rc = run(R.amain(args("--action", "none"), scan=scanner([advert]),
+                     connect_dev=connector(FakeClock()), ask=answers()))
+    out = capsys.readouterr().out
+    assert rc == 0 and "Found AA:BB LYWSD02?[2J?:" in out and "\x1b" not in out and "\x9b" not in out
 
 
 def test_rollback_rejected_and_aborted(monkeypatch):
