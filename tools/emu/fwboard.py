@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Callable
 
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R2, UC_ARM_REG_SP
+from unicorn.unicorn_const import UC_HOOK_CODE
 
 import rommodel
 from bootloader_model import CODE_OFFSET
@@ -135,6 +136,42 @@ def elf_payload(elf: ElfImage) -> bytes:
     return bytes(buf)
 
 
+FLASH_PINS = ((0, 0), (0, 3), (0, 5), (0, 6))       # SPI bus and CS#
+
+
+def fast_reads(e: Emu, elf: ElfImage, flash: SpiNorFlash):
+    """Most of a boot's run time is the guard's CRC check of both banks, byte by byte through
+    the SPI registers. So of a sequence of reads, each going on where the last one ended, only
+    the first runs in the SDK's driver; the next ones copy the bytes and leave the same marks
+    (opcodes, chip select edges). The driver runs again as soon as anything is different: the
+    chip sleeps or is busy, another command came between, or the pins or the SPI set-up changed.
+    Off: e.fast_reads = False, or LYWSD02_EMU_FAST_READS=off."""
+    a = elf.addr("spi_flash_read_data") & ~1
+    e.fast_reads = os.environ.get("LYWSD02_EMU_FAST_READS", "on") != "off"
+    e.fast_read_count = 0
+    last = [None]
+    marks = [0x05, 0x03]                            # the driver reads the status first
+
+    def hook(_uc, addr, _size, _ud):
+        if addr != a:
+            return
+        buf, src, n, got = (e.arg(i) for i in range(4))
+        state = (src, len(flash.opcodes), e.spi.ctrl, [e.gpio.mode[p] for p in FLASH_PINS])
+        prev, end = last[0], src + n
+        last[0] = (end, len(flash.opcodes) + 2, *state[2:])
+        if not (e.fast_reads and state == prev and flash.opcodes[-2:] == marks and n
+                and end <= flash.size and not (flash.dpd or flash.busy_left or flash.selected)):
+            return
+        e.write(buf, bytes(flash.data[src:end]))
+        e.w32(got, n)
+        flash.opcodes += marks
+        flash.cs_transactions += 2
+        e.events += [("gpio", 0, 3, 0), ("gpio", 0, 3, 1)] * 2
+        e.fast_read_count += 1
+        e._return(0)
+    e.uc.hook_add(UC_HOOK_CODE, hook, begin=a, end=a)
+
+
 def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = None,
             power_on: bool = True, rom_init: bool = True) -> Emu:
     """rom_init=False: leave arch_rom_init() to the firmware (a run from its reset vector)."""
@@ -172,6 +209,8 @@ def new_emu(payload: bytes, flash: SpiNorFlash | None, elf: ElfImage | None = No
     if flash is not None:
         e.attach_spi(Da14585Spi(flash))
         wire_cs(e, flash)
+        if elf.has("spi_flash_read_data"):
+            fast_reads(e, elf, flash)
         # every emulated reset records whether the flash is left in deep power-down
         e.dpd_at_reset = []
         e.reset_listeners.append(lambda how: e.dpd_at_reset.append((how, flash.dpd)))
@@ -212,16 +251,17 @@ def default_handler(e: Emu, structs: dict, name: str, msg_id: int) -> int:
 def count_insns(e: Emu, fn: Callable[[], int]) -> tuple[int, int]:
     """Run fn() (one or more Emu.call()s) and count the instructions it executes, ROM
     included; returns (fn's result, count). The code hook is removed afterwards (it slows
-    the emulation down)."""
-    from unicorn import UC_HOOK_CODE
+    the emulation down). Every flash read runs in the driver meanwhile."""
     n = [0]
 
     def hook(_uc, _addr, _size, _ud):
         n[0] += 1
     h = e.uc.hook_add(UC_HOOK_CODE, hook, begin=1, end=0)
+    fast, e.fast_reads = getattr(e, "fast_reads", False), False
     try:
         r = fn()
     finally:
+        e.fast_reads = fast
         e.uc.hook_del(h)
     return r, n[0]
 

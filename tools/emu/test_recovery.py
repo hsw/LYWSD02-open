@@ -47,6 +47,7 @@ from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP
 
 from emu_core import RET_MAGIC, SYSRAM_BASE, SYSRAM_SIZE, Emu, dwarf_lookup
 from fwboard import build_id, elf_payload, fcall, is_minimal, new_emu, our_elf
+from i2cmodel import DwI2c
 from fwstatus import decode_diag
 from test_boot_guard import BANK_B, Device, build_flash, gatt_reset, gatt_write
 
@@ -87,7 +88,7 @@ class Run:
     """One emulated boot with the kernel-timer / advertising model."""
 
     def __init__(self, dev: Device, reset_kind: str, uninit: bytes | None,
-                 fast_flash: bool = False):
+                 i2c_answers: bool = True):
         self.dev = dev
         f = dev.flash
         if reset_kind == "power":
@@ -154,14 +155,8 @@ class Run:
         e.stub(elf.addr("app_easy_timer"), "app_easy_timer", timer)
         e.stub(elf.addr("app_easy_timer_cancel"), "app_easy_timer_cancel", cancel)
         e.stub(elf.addr("app_easy_timer_modify"), "app_easy_timer_modify", modify)
-        if fast_flash:
-            def read_data(em):              # (data, address, uint32_t size, *actual_size)
-                n = em.arg(2)
-                assert not f.dpd and em.arg(1) + n <= len(f.data)
-                em.write(em.arg(0), f.data[em.arg(1):em.arg(1) + n])
-                em.w32(em.arg(3), n)
-                return 0
-            e.stub(elf.addr("spi_flash_read_data"), "spi_flash_read_data", read_data)
+        if i2c_answers:
+            e.attach_i2c(DwI2c(status_stop=False))
         if elf.has("default_app_on_init"):
             e.stub(elf.addr("default_app_on_init"), "default_app_on_init", lambda em: None)
 
@@ -320,20 +315,20 @@ def rc_ad(adv: bytes) -> tuple[int, int] | None:
 
 
 class Unit:
-    """Device with retained-RAM carry-over between boots. fast_flash: flash reads skip the
-    SPI bus (the guard's CRC checks are most of a boot's run time), for suites that do not
-    test the flash."""
+    """Device with retained-RAM carry-over between boots. No sensor and no RTC chip answers on
+    the I2C bus. i2c_answers=False: the I2C controller does not either, so every transfer ends
+    with the timeout of our HAL (slow to emulate)."""
 
-    def __init__(self, name: str, fast_flash: bool = False, **flash):
+    def __init__(self, name: str, i2c_answers: bool = True, **flash):
         """flash: build_flash() options, e.g. hwcfg= the 9-byte hardware record."""
-        self.fast_flash = fast_flash
+        self.i2c_answers = i2c_answers
         self.dev = Device(name, build_flash(**flash))
         self.dev.boots = []
         self.uninit: bytes | None = None
         self.runs: list[Run] = []
 
     def boot(self, kind: str = "power") -> Run:
-        r = Run(self.dev, kind, self.uninit, self.fast_flash)
+        r = Run(self.dev, kind, self.uninit, self.i2c_answers)
         self.runs.append(r)
         return r
 
@@ -427,7 +422,7 @@ def scenario_startup():
 
 def scenario_window():
     print("\n== window: no peripheral access in the first 10 s; fast advert with the flag ==")
-    u = Unit("window")
+    u = Unit("window", i2c_answers=False)
     r = u.boot()
     adv, intv = r.advert()
     st0 = r.adv_starts[0]

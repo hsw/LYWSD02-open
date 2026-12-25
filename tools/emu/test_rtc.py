@@ -113,7 +113,7 @@ class Bench:
 
     def __init__(self, name: str, rec: bytes, start: dt.datetime = START, vl: bool = False,
                  ptype: int = PTYPE):
-        self.u = Unit(f"rtc-{name}", fast_flash=True, hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
+        self.u = Unit(f"rtc-{name}", hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
         r = self.r = self.u.boot()
         e = self.e = r.e
         if ptype == A1:

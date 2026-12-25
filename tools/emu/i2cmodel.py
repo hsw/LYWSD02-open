@@ -5,7 +5,8 @@
 """I2C master (DA14585 DesignWare block at 0x50001300) and two slaves, for the bench.
 
 Opt-in: Emu.attach_i2c(DwI2c(...)). Without it the I2C registers stay a plain register
-file (what test_recovery.py expects: our HAL sees "no answer").
+file: the controller never answers and our HAL runs into its timeouts (slow to emulate).
+Without slaves, DwI2c(status_stop=False), every address is refused at once.
 
 Master model:
   * every command completes at once: STATUS reads ACTIVITY = MST_ACTIVITY = 0,

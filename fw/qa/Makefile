@@ -168,7 +168,7 @@ STOCK_REF  := $(if $(HAVE_STOCK),$(GEN)/eink_stock_ref.c)
 $(GEN)/eink_lut.c: $(FW)/third_party/xiaomi-lywsd02-waveforms/eink_lut.c
 	@mkdir -p $(GEN)
 	@cp $< $@
-$(GEN)/eink_stock_ref.c:
+$(GEN)/eink_stock_ref.c: $(HAVE_STOCK) $(FW)/drivers/eink/tools/extract_tables.py
 	@mkdir -p $(GEN)/stock
 	@$(PY) $(FW)/drivers/eink/tools/extract_tables.py '$(STOCK_IMG)' $(GEN)/stock > /dev/null
 	@cp $(GEN)/stock/eink_stock_ref.c $@

@@ -88,7 +88,7 @@ The tests exit with status 0 only if every check passes.
 |---|---|
 | `emu_core.py` | Unicorn harness: memory map, ROM trap (off) or native ROM with BKPT stubs (ROM mode), `call()`, `probe()`, MMIO (GPIO model, register file), polling/budget guard, printf capture, ELF/DWARF symbol lookup |
 | `rommodel.py` | ROM mode: dump selection and verification, ROM symbols, trampoline decoding, patch hooks, stub tables with reasons, BLE core and patch unit register models (`uv run --script tools/emu/rommodel.py` lists trampolines and hooks) |
-| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_rtc.py`, `test_meas.py` and `test_eink_panels.py` |
+| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_rtc.py`, `test_meas.py` and `test_eink_panels.py`, and without slaves by `test_recovery.py` |
 | `overlay_windows.py` | puts the real words of the patch windows over the ROM dump (see "ROM mode in detail") |
 | `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
 | `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
@@ -104,8 +104,8 @@ The tests exit with status 0 only if every check passes.
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | the ROM fixes the image installs (both modes); ROM mode: dump checks, trampolines, patch unit, replaced message handlers, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
 | `test_sdk_fixes.py` | ROM mode only: the ROM fixes a client reaches before pairing (connection request, channel map update, data packet while an encryption starts, L2CAP packet in fragments), each input with the fix and with the ROM's own code; and that our application always advertises again |
-| `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins) |
-| `test_rtc.py` | the RTC (`i2cmodel.Bm8563`) and the values a client writes and reads: settings record at boot, answers to clock and units writes when transfers fail, writes that repeat, an RTC that answers again (panel types WF, LN and A1; `--type N` runs every scenario on one type), the clock and units values at a new connection. Connections and writes go through the SDK's handlers (application task, CUSTS1); the ATT layer and its database in the ROM are not run, a table of stored values stands in; flash reads skip the SPI bus (`Unit(fast_flash=True)`) to keep it short |
+| `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins); no I2C slave answers, in one scenario the controller does not either |
+| `test_rtc.py` | the RTC (`i2cmodel.Bm8563`) and the values a client writes and reads: settings record at boot, answers to clock and units writes when transfers fail, writes that repeat, an RTC that answers again (panel types WF, LN and A1; `--type N` runs every scenario on one type), the clock and units values at a new connection. Connections and writes go through the SDK's handlers (application task, CUSTS1); the ATT layer and its database in the ROM are not run, a table of stored values stands in |
 
 ## What is emulated, modelled, stubbed
 
@@ -285,6 +285,14 @@ rebuilt.
 
 For stock, Keil `__scatterload` runs until `main`. That initialises RW/ZI the same way
 the real startup does. The few function addresses it needs are in `stock_symbols.tsv`.
+
+## Flash reads
+
+The guard checks the CRC of both banks at every boot. Of a sequence of flash reads, each going on
+where the last one ended, only the first runs in the SDK's SPI driver; the next ones copy the bytes
+(`fwboard.fast_reads()`). The driver runs again when the chip sleeps or is busy, after any other
+command, and after a change of the pins or the SPI set-up. `test_boot_guard.py` checks that a boot
+ends in the same state either way. `LYWSD02_EMU_FAST_READS=off` runs every read in the driver.
 
 ## test_boot_guard.py
 

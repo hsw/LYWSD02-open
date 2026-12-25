@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
 from bootloader_model import select_boot_bank
-from emu_core import REPO, dwarf_lookup
+from emu_core import REPO, SYSRAM_BASE, SYSRAM_SIZE, dwarf_lookup
 from flashmodel import JEDEC_UNKNOWN_4MBIT, JEDEC_W25X20CL, FlashOp, SpiNorFlash
 from emu_core import EmuError
 from fwboard import (BOOT_END, ELF_PATH, EMU_LAYOUT, IMG_PATH, OUR_OFF,
@@ -346,6 +346,34 @@ def finish(dev: Device):
                 print(f"      | {line}")
         for op in dev.flash.log:
             print(f"      flash: {op} {op.sent[:16].hex()}")
+
+
+def scenario_fast_reads():
+    print("\n== the short cut for flash reads (fwboard.fast_reads) changes nothing ==")
+    runs, before = [], os.environ.get("LYWSD02_EMU_FAST_READS")
+    for mode in ("off", "on"):
+        os.environ["LYWSD02_EMU_FAST_READS"] = mode
+        dev = Device(f"fast-reads-{mode}", build_flash())
+        runs.append((dev, dev.boot(20).emu))
+    if before is None:
+        del os.environ["LYWSD02_EMU_FAST_READS"]
+    else:
+        os.environ["LYWSD02_EMU_FAST_READS"] = before
+
+    def ram(e) -> bytes:                        # without the stack: old frames differ
+        lo, hi = (e.elf.addr(n) - SYSRAM_BASE for n in ("__StackLimit", "__StackTop"))
+        r = e.read(SYSRAM_BASE, SYSRAM_SIZE)
+        return r[:lo] + r[hi:]
+    (d0, e0), (d1, e1) = runs
+    n = d0.flash.opcodes.count(0x03)
+    check("one boot without it, one with more than 90 % of the reads cut short",
+          e0.fast_read_count == 0 and e1.fast_read_count > 0.9 * n, f"{e1.fast_read_count} of {n}")
+    check("the same flash contents and operations",
+          d0.flash.data == d1.flash.data and d0.flash.log == d1.flash.log)
+    check("the same commands on the bus", d0.flash.opcodes == d1.flash.opcodes
+          and d0.flash.cs_transactions == d1.flash.cs_transactions, f"{len(d1.flash.opcodes)}")
+    check("the same pin changes and delays", e0.events == e1.events, f"{len(e1.events)}")
+    check("the same SysRAM", ram(e0) == ram(e1))
 
 
 def scenario_survive():
@@ -913,6 +941,7 @@ def main():
     stock = stock_image()
     assert zlib.crc32(stock[64:]) & 0xFFFFFFFF == struct.unpack_from("<I", stock, 8)[0]
 
+    scenario_fast_reads()
     scenario_survive()
     scenario_rollback_gesture()
     scenario_bounce()

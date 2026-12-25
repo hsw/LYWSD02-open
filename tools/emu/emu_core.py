@@ -448,6 +448,8 @@ class Emu:
             return self.spi.read(addr - SPI_REGS)     # modelled device: not guarded
         if self.i2c is not None and I2C_REGS <= addr < I2C_REGS + 0x100:
             v = self.i2c.read(addr - I2C_REGS)
+            if self.mmio_log is not None:
+                self.mmio_log.append(("r", addr, v))
             self._poll_guard(addr, v)
             return v
         v = self._mmio_read_value(addr, size)
@@ -478,6 +480,8 @@ class Emu:
             self.spi.write(addr - SPI_REGS, value & 0xFFFF)
             return
         if self.i2c is not None and I2C_REGS <= addr < I2C_REGS + 0x100:
+            if self.mmio_log is not None:
+                self.mmio_log.append(("w", addr, value))
             self.i2c.write(addr - I2C_REGS, value & 0xFFFF)
             return
         if GPIO_REGS <= addr < GPIO_REGS + 0x100 and self.gpio.write(addr - GPIO_REGS, value):
