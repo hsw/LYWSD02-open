@@ -28,11 +28,13 @@
  * boot-guard arm at 1 s, so a hang in a peripheral driver is a counted failed boot. */
 
 /* Survived mark: checked at BOOT_GUARD_SURVIVE_MS; it needs BLE up (database with the
- * vendor and SUOTA services complete, advertising started) and, in FULL, the
- * peripherals started and run for BOOT_GUARD_SURVIVE_MS (about 25 s after a reset). While
- * BLE is not up it is re-checked every APP_BLE_UP_RETRY_MS; if BLE is still not up at
- * APP_BLE_UP_DEADLINE_MS while the guard counts, the firmware resets itself: that boot
- * then counts as failed. */
+ * vendor and SUOTA services complete, advertising started and not refused, or a client
+ * connected) and, in FULL, the peripherals started and run for BOOT_GUARD_SURVIVE_MS (about
+ * 25 s after a reset). While BLE is not up it is re-checked every APP_BLE_UP_RETRY_MS; a start
+ * of advertising counts from the check after the next. If BLE is still not up at
+ * APP_BLE_UP_DEADLINE_MS while the guard counts, the firmware resets itself: that boot then
+ * counts as failed. The same if BLE was up, goes down before the mark and stays down for
+ * APP_BLE_UP_DEADLINE_MS, also in held and safe mode. */
 #define APP_BLE_UP_RETRY_MS       1000u
 #define APP_BLE_UP_DEADLINE_MS    60000u
 

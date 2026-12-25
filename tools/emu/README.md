@@ -461,13 +461,15 @@ else but the stack must be as it was, the reset mark and the crash record includ
 Scenarios (both images): advertising that ends without a connection starts again for each of the
 256 statuses, the interval of the tries when all of them fail, one timer at most, a connection
 before and after the end, the stack reset during the wait; FULL also in the recovery window and
-after a HOLD session. An upload whose link is lost before the survived mark: the flash is in deep
-power-down, also after the bank check that the guard timer starts later.
+after a HOLD session. Every start refused, from the boot on, just after a check, or later in held
+and safe mode: a reset after 60 s without BLE and no survived mark; no reset if it comes back in
+time, or without another firmware. An upload whose link is lost before the survived mark: the
+flash is in deep power-down, also after the bank check that the guard timer starts later.
 
 Scenarios (FULL): layout; no peripheral access in the first 10 s, fast advert with the
 recovery AD, peripherals at 10.01 s, normal advert, survived at 25.01 s and not before;
 a plain connection does not delay; HOLD keeps the peripherals off for 2 min, debounce,
-reconnect + HOLD extends, start at disconnect + 10 s, survived 15 s later; ROLLBACK and
+reconnect + HOLD extends, start at disconnect + 10 s, survived 16 s later; ROLLBACK and
 REBOOT from held mode; crash at minute 5 three times → safe mode (no peripheral access,
 mode-4 advert, no rollback, HOLD works, REBOOT keeps it, RESUME leaves it); POR clears
 the counter; the 35 min clean run clears it, also when the BLE stack is reset during one of its

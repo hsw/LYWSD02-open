@@ -305,6 +305,7 @@ def section_advertising(s: Stack):
           whats() == ["end 0x44", "start"] and seen[-1][0] <= 1 and follows(), str(seen))
 
     s.case(s.advertising)
+    e.w8(addr("guard_phase"), 2)            # this boot is marked survived: no reset after 60 s
     seen.clear()
     refuse[0] = True
     new_interval()
@@ -313,13 +314,16 @@ def section_advertising(s: Stack):
     starts = [t for t, w in seen if w == "start"]
     gaps = [round((b - a) / 1000) for a, b in zip(starts, starts[1:])]
     ends = {w for w in whats()[2:] if w != "start"}
+    late = max(b[0] - a[0] for a, b in zip(seen[1:], seen[2:]) if a[1] == "start")
     check("the controller refuses every start: tried again after 1 s five times, then every 60 s",
           gaps == [1] * 5 + [60, 60] and len(ends) == 1 and not ends & {"end 0x0", "end 0x44"},
           f"{gaps} s, {ends}")
+    check("... each refusal comes within 10 ms, and then the boot guard does not count BLE as up",
+          late <= 10 and e.u8(addr("adv_started")) == 0, f"{late} ms")
     seen.clear()
     s.run(60_000)
     check("... and advertising is back with the first start that is not refused",
-          whats() == ["start"] and follows(), str(seen))
+          whats() == ["start"] and follows() and e.u8(addr("adv_started")) == 1, str(seen))
 
     for n in range(1, 10):
         s.case(s.advertising)

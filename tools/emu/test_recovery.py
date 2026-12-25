@@ -116,6 +116,8 @@ class Run:
         self.adv_starts: list[tuple[int, int, bytes]] = []  # (t, interval, data)
         self.adv_updates: list[tuple[int, bytes]] = []
         self.stop_pending = False
+        self.refuse: int | None = None             # the status every start ends with
+        self.refused = False                       # ... of the last start: still on its way
         self.periph_at: int | None = None
         self.periph_access: list[tuple[int, str]] = []
         self.crashed = False
@@ -180,6 +182,7 @@ class Run:
             intv = em.u16(b + cmd["intv_min"][0])
             assert em.u16(b + cmd["intv_max"][0]) == intv
             self.adv_starts.append((self.now, intv, data))
+            self.refused = self.refuse is not None
             return None
 
         def adv_stop(em):
@@ -247,8 +250,12 @@ class Run:
 
     def run_until(self, t_ms: int):
         e = self.e
-        while not self.crashed:
+        while not self.crashed and not e.resets:
             due = [(d, s, h) for h, (d, s, _) in self.timers.items() if d <= t_ms]
+            if self.refused and (not due or min(due)[0] > self.now):
+                self.refused = False    # after everything else that is due at the same time
+                self.call("user_app_adv_undirect_complete", self.refuse)
+                continue
             if not due:
                 break
             d, _, h = min(due)
@@ -258,7 +265,8 @@ class Run:
             e.call(cb)
             self._scan()
             self._settle_adv()
-        self.now = max(self.now, t_ms)
+        if not e.resets:
+            self.now = max(self.now, t_ms)
 
     def stack_reset(self):
         """The BLE stack reset drops every kernel timer, then recovery.c sets its own again."""
@@ -512,8 +520,8 @@ def scenario_hold():
           and r.first_access() == t_p, f"{r.periph_at}")
     r.run_until(t_p + SURVIVE_MS - 10)
     check("survived not before peripheral start + 15 s", not r.survived())
-    r.run_until(t_p + SURVIVE_MS)
-    check("survived at peripheral start + 15 s", r.survived(), r.dev.counters()[2])
+    r.run_until(t_p + SURVIVE_MS + 1000)    # advertising started anew since the last check
+    check("survived at peripheral start + 16 s", r.survived(), r.dev.counters()[2])
     finish(u)
 
     print("\n== ROLLBACK, REBOOT, DIAG while held ==")
@@ -823,6 +831,199 @@ def scenario_adv_return():
     finish(u)
 
 
+def scenario_adv_refused():
+    """A boot that nobody can reach is not marked survived."""
+    print("\n== every start of advertising is refused: the boot does not count as survived ==")
+    survive = BOOT_SURVIVE if is_minimal() else PERIPH_T + SURVIVE_MS
+
+    def refused_boot(u: Unit, kind: str) -> Run:
+        r = u.boot(kind)
+        r.refuse, r.refused = 0x0C, True            # the start at the boot too
+        return r
+
+    def reset_time(r: Run, t_ms: int) -> int | None:
+        """When the boot guard resets the clock, None: not until t_ms."""
+        with r.e.reset_expected():
+            r.run_until(t_ms)
+        return r.now if r.e.resets else None
+
+    u = Unit("adv-refused")
+    got = []
+    for kind in ("power", "sw", "sw"):
+        r = refused_boot(u, kind)
+        got.append((reset_time(r, 600_000), r.survived()))
+        u.end(r)
+    check("three boots: each ends with a reset at 60 s, none survived", got == [(60_000, False)] * 3,
+          f"{got} {u.dev.counters()}")
+    r = u.boot("sw")
+    check("... then the other firmware is back", r.reset_at_boot and u.dev.header()[2] == 0
+          and u.dev.next_bank(rom_releases_dpd=False).bank == 1)
+    finish(u)
+
+    u = Unit("adv-refused-first")
+    r = refused_boot(u, "power")
+    r.run_until(2500)
+    r.refuse = None
+    t = survive + 1000 * is_minimal()       # the first check since that start is the one at 15 s
+    r.run_until(t - 10)
+    before = r.survived()
+    r.run_until(t)
+    check("refused for 2.5 s only: survived at the usual time, MINIMAL 1 s later",
+          not before and r.survived(), u.dev.counters()[2])
+    finish(u)
+
+    u = Unit("adv-refused-later")
+    r = u.boot()
+    t = survive - 2500
+    r.run_until(t)
+    r.refuse = 0x0C
+    r.call("user_app_adv_undirect_complete", 0x0C)
+    r.run_until(survive + 500)
+    before, r.refuse = r.survived(), None
+    r.run_until(survive + 4000)             # the start 1.5 s after the check, then two checks
+    check("refused around the check: survived after the next start that is not",
+          not before and r.survived(), f"{before} {u.dev.counters()}")
+    finish(u)
+
+    u = Unit("adv-refused-late")
+    r = u.boot()
+    r.run_until(survive - 10)
+    r.call("user_app_adv_undirect_complete", GAP_ERR_CANCELED)
+    r.run_until(survive)                            # the check, then the refusal of that start
+    r.refuse = 0x0C
+    r.call("user_app_adv_undirect_complete", 0x0C)
+    t = reset_time(r, 600_000)
+    check("started just before the check, refused just after it, and so on: a reset, not survived",
+          t is not None and 45_000 <= t - survive <= 60_000 and not r.survived(),
+          f"{t} {u.dev.counters()}")
+    finish(u)
+
+    u = Unit("adv-restart")
+    r = u.boot()
+    r.run_until(survive - 10)
+    r.call("user_app_adv_undirect_complete", GAP_ERR_CANCELED)
+    r.run_until(survive + 1000)
+    check("started just before the check, not refused: survived 1 s later", r.survived(),
+          u.dev.counters()[2])
+    finish(u)
+
+    u = Unit("adv-refused-deadline")
+    r = refused_boot(u, "power")
+    r.run_until(59_990)
+    r.refuse = None
+    r.call("user_app_adv_start")
+    t = reset_time(r, 61_000)
+    check("the first start that is not refused comes just before the deadline: survived, no reset",
+          t is None and r.survived(), f"{t} {u.dev.counters()}")
+    finish(u)
+
+    u = Unit("adv-refused-client")
+    r = u.boot()
+    for f in ("default_app_on_connection", "app_easy_gap_param_update_start"):
+        r.e.stub(r.e.elf.addr(f), f, lambda _e: None)
+    param = r.e.alloc(32)
+    r.e.write(param, bytes(32))
+    r.run_until(5000)
+    r.call("user_app_adv_undirect_complete", 0x0C)
+    r.call("user_app_connection", 0, param)         # app_env is all zero: a valid connection index
+    r.run_until(survive)
+    check("the end, then a client: survived at the usual time", r.survived(), u.dev.counters()[2])
+    finish(u)
+
+    u = Unit("adv-client-leaves")
+    r = u.boot()
+    for f in ("default_app_on_connection", "app_easy_gap_param_update_start"):
+        r.e.stub(r.e.elf.addr(f), f, lambda _e: None)
+    param = r.e.alloc(32)
+    r.e.write(param, bytes(32))
+    r.run_until(5000)
+    r.call("user_app_connection", 0, param)
+    r.run_until(survive - 10)
+    r.call("user_app_disconnect", param)
+    t = reset_time(r, survive + 1000)
+    check("a client leaves just before the check: survived 1 s later", t is None and r.survived(),
+          f"{t} {u.dev.counters()}")
+    finish(u)
+
+    u = Unit("adv-refused-alone", other_valid=False)
+    r = refused_boot(u, "power")
+    check("no other firmware to go back to: no reset", reset_time(r, 600_000) is None)
+    finish(u)
+
+    if is_minimal():
+        return
+    u = Unit("adv-refused-hold")
+    r = u.boot()
+    r.connect()
+    r.command(b"HOLD")
+    r.run_until(120_000)
+    r.refuse = 0x0C
+    r.disconnect()
+    t = reset_time(r, 600_000)
+    check("refused after a HOLD session: a reset 60 s later, not survived",
+          t == 180_000 and not r.survived(), f"{t} {u.dev.counters()}")
+    finish(u)
+
+    u = Unit("adv-refused-safe")
+    crash_boot(u, "power", 60_000)
+    for _ in range(2):
+        crash_boot(u, "wdog", 60_000)
+    r = refused_boot(u, "wdog")
+    mode, t = r.diag()["mode"], reset_time(r, 600_000)
+    check("refused in safe mode: a reset at 60 s, not survived",
+          mode == MODE["safe"] and t == 60_000 and not r.survived(), f"mode {mode}, {t}")
+    finish(u)
+
+    def safe_boot(name: str, **flash) -> tuple[Unit, Run]:
+        """In safe mode, BLE up at the first check: no guard timer runs any more."""
+        u = Unit(name, **flash)
+        crash_boot(u, "power", 60_000)
+        for _ in range(2):
+            crash_boot(u, "wdog", 60_000)
+        r = u.boot("wdog")
+        r.run_until(300_000)
+        assert r.diag()["mode"] == MODE["safe"] and not r.timers
+        return u, r
+
+    def down(r: Run):
+        r.refuse = 0x0C
+        r.call("user_app_adv_undirect_complete", 0x0C)
+
+    u, r = safe_boot("adv-lost-safe")
+    down(r)
+    got = [(reset_time(r, 900_000), r.survived())]
+    for _ in range(2):
+        u.end(r)
+        r = u.boot("sw")
+        r.run_until(20_000)
+        down(r)
+        got.append((reset_time(r, 900_000), r.survived()))
+    u.end(r)
+    check("safe mode, advertising ends after the check and does not come back: a reset 60 s later",
+          got == [(360_000, False)] + [(80_000, False)] * 2, f"{got} {u.dev.counters()}")
+    r = u.boot("sw")
+    check("... after three such boots the other firmware is back", r.reset_at_boot
+          and u.dev.next_bank(rom_releases_dpd=False).bank == 1)
+    finish(u)
+
+    u, r = safe_boot("adv-back-safe")
+    for t in (300_000, 400_000):                    # the time without BLE counts anew
+        r.run_until(t)
+        down(r)
+        r.run_until(t + 40_000)
+        r.refuse = None
+        r.call("user_app_adv_start")
+        r.run_until(t + 50_000)
+    check("... back after 40 s, twice: no reset, no timer left, still not survived",
+          not r.e.resets and not r.timers and not r.survived(), f"{r.timers} {u.dev.counters()}")
+    finish(u)
+
+    u, r = safe_boot("adv-lost-alone", other_valid=False)
+    down(r)
+    check("... no other firmware to go back to: no reset", reset_time(r, 900_000) is None)
+    finish(u)
+
+
 def scenario_upload_aborted():
     print("\n== an upload that ends before the boot is marked survived: flash back in deep power-down ==")
     u = Unit("upload-aborted")
@@ -924,6 +1125,7 @@ def main():
         scenario_crash_loop()
         scenario_por_and_clean()
     scenario_adv_return()
+    scenario_adv_refused()
     scenario_upload_aborted()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

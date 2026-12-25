@@ -51,10 +51,10 @@ control service) comes up before any peripheral driver runs.
    3 and 6; on any other type, or without a readable record, no display pin is touched),
    minute tick.
 5. Survived bit at the first guard check (15 s, then every second while BLE is not up)
-   where the database holds the vendor and SUOTA services, advertising was started
-   and, in FULL, the peripherals have run 15 s (`BOOT_GUARD_SURVIVE_MS`): normally
-   ≈ 25 s after reset. At 60 s without BLE the firmware resets itself so the boot counts
-   as failed. MINIMAL keeps the 15 s mark.
+   where the database holds the vendor and SUOTA services, advertising was started before the
+   previous check and not refused (or a client is connected) and, in FULL, the peripherals have
+   run 15 s (`BOOT_GUARD_SURVIVE_MS`): normally ≈ 25 s after reset. After 60 s without BLE the
+   firmware resets itself so the boot counts as failed. MINIMAL keeps the 15 s mark.
 
 A hang or fault in a peripheral driver therefore happens with BLE already advertising
 and with the attempt already recorded (non-power-on boots at step 2, power-on boots at
@@ -100,7 +100,7 @@ All periodic work hangs off a few kernel timers (`app_easy_timer`, 10 ms ticks):
 |---|---|---|
 | minute | aligned to the RTC: fires 50 ms after the next full minute (computed from the RTC seconds, re-read and re-aligned every minute, after an accepted clock write, and when the time comes back after `--:--`; 60 s after the last tick if the RTC does not answer or holds no valid date. A date with the VL flag set is not shown, but its seconds still align the timer) | read RTC, measure (every 60 s), request a display update |
 | e-ink | per driver step (`eink_job_step` returns the delay to the next step); on WF the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job, the CPU sleeps between steps. WF: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s). Other types: see the table in "Display" |
-| boot guard | 1 s, then 15 s (re-checked every 1 s while BLE is not up) after boot | arm (power-on boots only; other resets arm at boot) / survived mark, once BLE is up and (FULL) the peripherals ran 15 s, ≈ 25 s after reset; no BLE after 60 s → reset (counted as a failed boot). See "Rollback & recovery" |
+| boot guard | 1 s, then 15 s (re-checked every 1 s while BLE is not up) after boot | arm (power-on boots only; other resets arm at boot) / survived mark, once BLE is up and (FULL) the peripherals ran 15 s, ≈ 25 s after reset; 60 s without BLE before the mark → reset (counted as a failed boot). See "Rollback & recovery" |
 | bank CRC check | every 10 ms from 1 s after boot until done (≈ 36 steps for the 70 KB stock bank, ≈ 0.1 M instructions each); again after a `MEM_DEV` refused with 0x20 | CRC32 of the other bank's code, and of our own bank's when the other one is free; results kept for SUOTA (BOOT_STATUS byte 30 bit6/bit7). See "Self-OTA preconditions" |
 | recovery | 10 s window after every reset (FULL); 10 s debounce after a `HOLD` client disconnects; 15 s after the peripheral start (survive due); 35 min after the peripheral start (crash counter cleared), timed in 5 steps of 7 min | see "Recovery window, HOLD and safe mode" |
 | peripherals | once, at the end of the recovery window + 10 ms (FULL) | RTC, sensor, first measurement, display (panel type check), minute tick |
@@ -164,9 +164,10 @@ advertising to `user_app_adv_undirect_complete()`:
 - any other status, also a start that the stack refuses: starts again from a timer, 1 s later
   after the first five failures in a row, then every 60 s without an end
   (`app_adv_retry_ms()`). The count starts anew when a client connects or when the payload of
-  running advertising is updated. There is no reset: each one would stop the clock for the
-  recovery window and, before the survived mark, count as a failed boot (after three of them the
-  boot guard goes back to stock), while a clock without radio still shows the time;
+  running advertising is updated. A boot that is marked survived is not reset for this: a clock
+  without radio still shows the time. Before the mark, BLE does not count as up until a start is
+  not refused, so a boot guard that counts resets the clock after 60 s and goes back to stock
+  after three such boots (see "Rollback & recovery"). This holds for held and safe mode too;
 - refused because advertising runs already (`0x43`): the running one has an old payload, so it is
   stopped, and starts again with the current one;
 - a client is connected: nothing. The disconnect starts advertising. A client can connect in the
@@ -754,9 +755,13 @@ an upload). The guard uses two 120-bit arrays in them: `attempts[]` (header byte
   the kernel, BLE, RTC, sensor and display — a crash or hang anywhere after that point
   is counted too (see "Boot order" for what runs before it).
 * At **15 s** the survived bit is programmed only if BLE is up (database with the
-  vendor and SUOTA services, advertising started); without BLE the check repeats every
-  second and at 60 s the firmware resets itself, so a boot without a working recovery
-  path counts as failed.
+  vendor and SUOTA services, advertising started and not refused, or a client connected);
+  without BLE the check repeats every second and at 60 s the firmware resets itself, so a
+  boot without a working recovery path counts as failed. A refusal comes milliseconds after
+  the start, so a start counts only when a later check finds that it was not refused: if
+  advertising was started anew just before a check, the mark comes 1 to 2 s later.
+* If BLE was up and advertising ends with an error before the mark, the checks go on, and 60 s
+  without BLE from then on reset the clock too, also in held and safe mode.
 * The matching `survived` bit is programmed at that point. A deliberate reset inside the
   window does not count as a failure: the `REBOOT` command and the start of a SUOTA
   upload program the survived bit first.
@@ -902,7 +907,7 @@ start. `ROLLBACK`, `REBOOT`, `RESUME`, BOOT_STATUS, DIAG and SUOTA all work whil
 
 **Survived later.** In FULL the survived mark needs, besides BLE up, the peripherals
 started **and** run for `BOOT_GUARD_SURVIVE_MS` = 15 s: normally at ≈ 25.01 s after
-reset (10 s window + 10 ms + 15 s), or 15 s after the peripheral start that follows a
+reset (10 s window + 10 ms + 15 s), or 15 to 16 s after the peripheral start that follows a
 HOLD/debounce or `RESUME`. Held and safe mode never mark it automatically. The early
 attempt mark is unchanged (1 s, or at boot after a non-power-on reset). An explicit
 `REBOOT` still marks the boot survived first, also from a held session or safe mode:
@@ -936,10 +941,10 @@ A crash at minute 5 (or anywhere up to 35 min after the peripheral start) is the
 counted, and so is a watchdog reset during the window itself.
 
 **Safe mode (FULL).** When the counter is ≥ `RC_CRASH_SAFE` = 3 at boot, the device stays
-in recovery mode indefinitely: BLE, control service and SUOTA only, no peripheral is
+in recovery mode as long as BLE is up: BLE, control service and SUOTA only, no peripheral is
 ever started, no survived mark, normal 5000 ms advert interval with the recovery
 Service Data (mode 4). It leaves safe mode only by `RESUME` (counter 0, peripherals now,
-survived 15 s later), a power-on reset (counter 0), or a SUOTA upload (counter 0 at the
+survived 15 to 16 s later), a power-on reset (counter 0), or a SUOTA upload (counter 0 at the
 start). `REBOOT` keeps safe mode (software reset: neither counts nor clears). `ROLLBACK`
 works. The display shows nothing new (it is never initialised).
 

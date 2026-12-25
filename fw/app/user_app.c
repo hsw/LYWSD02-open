@@ -74,6 +74,8 @@ static uint8_t suota_flash_idle                        __SECTION_ZERO("retention
 
 /* boot progress (recovery-first startup) */
 static uint8_t   db_ok                                 __SECTION_ZERO("retention_mem_area0");
+/* 0: advertising not started, or it ended with an error; 1: started since the last check of the
+ * boot guard; 2: started before that check */
 static uint8_t   adv_started                           __SECTION_ZERO("retention_mem_area0");
 static timer_hnd guard_timer                           __SECTION_ZERO("retention_mem_area0");
 static uint8_t   guard_phase                           __SECTION_ZERO("retention_mem_area0"); /* 0 arm, 1 survive, 2 done */
@@ -196,13 +198,6 @@ static void param_update_request_timer_cb(void)
 
 /* ---- boot guard timers ----------------------------------------------------------- */
 
-/* BLE is up: the attribute database is complete with our vendor service and the SUOTA
- * service, and advertising was started. */
-static bool ble_up(void)
-{
-    return db_ok && adv_started;
-}
-
 static void guard_timer_cb(void);
 
 /* Background CRC check of the banks (boot_guard_check_step(): <= 2 KB per step), one step
@@ -230,6 +225,16 @@ static void guard_timer_start(uint32_t ticks)
 
 static void guard_timer_cb(void)
 {
+    /* A refusal comes milliseconds after the start of advertising. So a start since the last check
+     * proves nothing yet, neither that BLE is up nor that it is not: the next check, a second
+     * later, counts it. */
+    bool adv_new = adv_started == 1;
+    /* the attribute database is complete with our vendor service and the SUOTA service, and a
+     * client is connected or advertising runs */
+    bool ble_up = db_ok && (conn_active || adv_started == 2);
+
+    if (adv_new)
+        adv_started = 2;
     guard_timer = EASY_TIMER_INVALID_TIMER;
     if (guard_phase == 0) {
         boot_guard_arm();
@@ -241,10 +246,11 @@ static void guard_timer_cb(void)
     } else if (guard_phase == 1) {
         /* FULL: survived only once the peripherals started and ran BOOT_GUARD_SURVIVE_MS
          * (recovery_survive_ok), i.e. ~25 s after a reset; never in window, held or safe
-         * mode. Until then RC_G_WAIT leaves no timer running and app_guard_survive_due()
-         * re-enters here. The 60 s deadline applies only while BLE is not up. */
-        switch (rc_guard_step(ble_up(), recovery_survive_ok(), guard_wait_ms,
-                              APP_BLE_UP_DEADLINE_MS, boot_guard_counting())) {
+         * mode. Until then RC_G_WAIT leaves no timer running; app_guard_survive_due()
+         * re-enters here, and an error of advertising starts the timer again. The 60 s deadline
+         * applies only while BLE is not up. */
+        switch (rc_guard_step(ble_up, recovery_survive_ok(), guard_wait_ms,
+                              APP_BLE_UP_DEADLINE_MS, boot_guard_counting() && !adv_new)) {
         case RC_G_SURVIVE:
             boot_guard_survived();
             app_diag_progress(APP_PROG_SURVIVED);
@@ -265,6 +271,7 @@ static void guard_timer_cb(void)
             guard_timer_start(MS_TO_TICKS(APP_BLE_UP_RETRY_MS));
             break;
         default:        /* RC_G_WAIT: BLE up, the peripherals have not run long enough */
+            guard_wait_ms = APP_BLE_UP_RETRY_MS;    /* of the first check after BLE goes down */
             break;
         }
     }
@@ -466,12 +473,17 @@ void user_app_adv_undirect_complete(uint8_t status)
         user_app_adv_start();
         return;
     }
-    /* Any other end: try again, for ever. No reset: each one would stop the clock for the
-     * recovery window and, before the survived mark, count as a failed boot (after three the
-     * boot guard goes back to stock), while a clock without radio still shows the time. */
+    /* Any other end: try again, for ever. No reset from here: a clock without radio still shows
+     * the time. But until a start is not refused this boot does not count as survived: nobody
+     * could reach it. The boot guard resets it after APP_BLE_UP_DEADLINE_MS and goes back to stock
+     * after three such boots. */
+    adv_started = 0;
     arch_printf("adv: ended, status 0x%02x\r\n", status);
     adv_timer_cancel();
     adv_timer = app_easy_timer(MS_TO_TICKS(app_adv_retry_ms(&adv_fails)), adv_timer_cb);
+    /* the guard found BLE up and waits for the peripherals, which safe mode never starts */
+    if (guard_phase == 1 && guard_timer == EASY_TIMER_INVALID_TIMER)
+        guard_timer_start(MS_TO_TICKS(APP_BLE_UP_RETRY_MS));
     /* Refused because advertising runs already, started just before a connection that is over
      * now: its content is old. End it; the completion (cancelled) starts it with the new one. */
     if (status == GAP_ERR_COMMAND_DISALLOWED)

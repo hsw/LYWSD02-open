@@ -1019,6 +1019,9 @@ def scenario_client_abort():
     lv.upload(make_image(3000, seed="client"), stop=lambda: len(blocks) == 3 or blocks.append(0))
     awake = not lv.flash.dpd
     ended = e.now_us
+    # the connection was put in above the controller, which still advertises here and would refuse
+    # the start at the disconnect: a boot without advertising is not marked survived
+    e.stub(e.elf.addr("app_easy_gap_undirected_advertise_start"), "adv_start", lambda _em: None)
     c.disconnected()
     c.run(500)
     down = lv.flash.dpd
