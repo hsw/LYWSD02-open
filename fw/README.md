@@ -216,7 +216,7 @@ default), applied immediately while advertising, else at the next adv start.
 
 | Image | text | data | bss | `.bin` | `.img` |
 |---|---|---|---|---|---|
-| FULL `lywsd02-open` | 53870 | 1180 | 7892 | 55132 | 55196 |
+| FULL `lywsd02-open` | 54230 | 1180 | 7896 | 55492 | 55556 |
 | MINIMAL `lywsd02-rec` | 41554 | 1172 | 7984 | 42808 | 42872 |
 | FULL + `DIAG_DUMP=1` | ≈ +1.4 KB | | | | |
 
@@ -226,9 +226,9 @@ FULL layout:
 |---|---|---|
 | vectors `ER_IROM1` + patch table `ER_IROM2` | 0x07FC0000 | 0xC0 + 0x50 |
 | TRNG buffer `LR_TRNG_ZI` (must be < 64 KB) | 0x07FC0110 | 0x400 |
-| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCD75C |
-| `.bss` + non-retained heap `ER_ZI` | 0x07FCD75C | ends 0x07FCDC8C |
-| free for growth | 0x07FCDC8C–0x07FD3BD4 | ~24 KB |
+| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCD8C4 |
+| `.bss` + non-retained heap `ER_ZI` | 0x07FCD8C4 | ends 0x07FCDDF8 |
+| free for growth | 0x07FCDDF8–0x07FD3BD4 | ~23.5 KB |
 | `RET_DATA_UNINIT` (reset-cause mark + crash record; not in the zero table, below the stack and below the bootloader's RAM at 0x07FD4000, `sdk-edits/03`) | 0x07FD3BD4 | 0x14 (of 0x18) |
 | stack | 0x07FD3BEC–0x07FD41EC | 0x600 |
 | retained `RET_DATA` + `RET_HEAP` | 0x07FD41EC | 0x944 + 0xFFC |
@@ -238,10 +238,10 @@ All four RAM blocks are retained in extended sleep (`CFG_CUSTOM_SCATTER_FILE`);
 `tools/check_ram_layout.py` checks it after every link and prints what the SDK's
 automatic sizing would have retained.
 
-Our code (`size` of the objects, text): app ≈ 17.4 KB (app_main 2.5, boot_guard 3.0 + 2.4
+Our code (`size` of the objects, text): app ≈ 17.7 KB (app_main 2.8, boot_guard 3.0 + 2.4
 logic, app_logic 1.6, user_app 1.5, flash firewall 1.5, recovery 1.4, app_gatt 1.0, SUOTA
 checks 0.9, diag 0.9, GATT table 0.6), CUSTS1 SDK sources 3.2 KB, HAL 1.7 KB, drivers ≈
-6.2 KB (eink 3.9, its font and segment maps 0.5, bm8563 1.2, shtc3 0.6) plus generated
+6.2 KB (eink 3.9, its font and segment maps 0.5, bm8563 1.1, shtc3 0.6) plus generated
 e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
 
 ## Deviations from the stock SDK setup
@@ -269,8 +269,10 @@ e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
 * Stock GATT not implemented: history (`ebe0ccb9`/`ba`/`bb`/`bc`/`d1`, flash ring at
   0x4C000), display-refresh settings `ebe0ccc3`, disconnect `ebe0ccc8`,
   `ebe0ccc2`/`d2`/`d3`/`d4`, Mi Home/MIBLE.
-* The RTC settings record (tz, units) uses the BM8563 alarm/timer registers; verify on
-  hardware that they read back as written (bit 6 of reg 0x0A is masked as unimplemented).
+* The RTC settings record (tz, units) uses the BM8563 alarm/timer registers and is written at
+  boot only if they do not hold it (bits the PCF8563 family does not implement are ignored).
+  Verify on hardware that they read back as written: a `UART_LOG=1` build must not print
+  `rtc: settings record written` at every boot.
 * Battery thresholds are the stock chip-side ones (behind the D8/D9 diodes); calibrate
   the % curve against real cells if needed.
 * P2_0 (`BOARD_FLASH_PWR`): stock samples it at boot with the pull-down on, as a

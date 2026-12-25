@@ -28,6 +28,7 @@ uv run --script tools/emu/test_eink_diff.py      # e-ink bus: stock vs our drive
 uv run --script tools/emu/test_eink_busy.py      # refresh waits end on BUSY (wake-up controller model), fallback, DIAG counters
 uv run --script tools/emu/test_eink_panels.py    # boot, updates, sleep and lost jobs on a clock of each panel type (~40 s)
 uv run --script tools/emu/test_meas.py           # SHTC3 read in the e-ink job's step 1 (no busy wait), timer path
+uv run --script tools/emu/test_rtc.py            # RTC time and settings: boot, clock and units writes with bus faults, a new connection
 LYWSD02_ELF=fw/out-einktest/lywsd02-open.elf uv run --script tools/emu/test_eink_job.py   # EINK_TEST jobs (make EINK_TEST=1)
 uv run --script tools/emu/test_rom.py            # native mask ROM: load, guard, kernel timer on the real path
 uv run --script tools/emu/bootloader_model.py <flash.bin>   # which bank would boot
@@ -84,7 +85,7 @@ The tests exit with status 0 only if every check passes.
 |---|---|
 | `emu_core.py` | Unicorn harness: memory map, ROM trap (off) or native ROM with BKPT stubs (ROM mode), `call()`, `probe()`, MMIO (GPIO model, register file), polling/budget guard, printf capture, ELF/DWARF symbol lookup |
 | `rommodel.py` | ROM mode: dump selection and verification, ROM symbols, trampoline decoding, patch hooks, stub tables with reasons, BLE core and patch unit register models (`uv run --script tools/emu/rommodel.py` lists trampolines and hooks) |
-| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_meas.py` |
+| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_rtc.py`, `test_meas.py` and `test_eink_panels.py` |
 | `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
 | `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
 | `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop` |
@@ -97,6 +98,7 @@ The tests exit with status 0 only if every check passes.
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | ROM mode: dump checks, trampolines, patch unit, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
 | `test_recovery.py` | recovery window / HOLD / debounce / survived timing / crash counter / safe mode on the real `user_app_init()` with a kernel-timer and advertising model; peripheral access trace (I2C, GPADC, e-ink/I2C/sensor pins) |
+| `test_rtc.py` | the RTC (`i2cmodel.Bm8563`) and the values a client writes and reads: settings record at boot, answers to clock and units writes when transfers fail, writes that repeat, an RTC that answers again (panel types WF, LN and A1; `--type N` runs every scenario on one type), the clock and units values at a new connection. Connections and writes go through the SDK's handlers (application task, CUSTS1); the ATT layer and its database in the ROM are not run, a table of stored values stands in; flash reads skip the SPI bus (`Unit(fast_flash=True)`) to keep it short |
 
 ## What is emulated, modelled, stubbed
 
@@ -450,11 +452,11 @@ Instruction time between delays is not counted.
 `test_eink_diff.py` compares the driver with stock; this suite checks what the application
 does with the driver on each panel type (0 WF, 1 LN, 2 W2, 3 W3, 6 A1). It uses
 `test_meas.py`'s boot harness (kernel-timer model, real `app_main_periph_init`, SHTC3 with
-new values every minute), a hardware record that names the type, and P0_7 (BUSY) high unless
-a scenario pulls it low. Before every timer callback the chip "wakes up": the GPIO model goes
-back to its reset state and the real `set_pad_functions()` runs. The pad latch hides this from
-the panel, so it is not in the trace, but every panel pin must come back with the mode and
-level it had.
+new values every minute), an RTC without a valid time, a hardware record that names the type,
+and P0_7 (BUSY) high unless a scenario pulls it low. Before every timer callback the chip "wakes
+up": the GPIO model goes back to its reset state and the real `set_pad_functions()` runs. The pad
+latch hides this from the panel, so it is not in the trace, but every panel pin must come back
+with the mode and level it had.
 
 Each update is compared (words, resets, timer waits) with the driver alone in a second emulator,
 for the same frame and kind of refresh, and the panel's pins must be outputs in every word and

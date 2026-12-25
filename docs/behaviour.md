@@ -98,13 +98,13 @@ All periodic work hangs off a few kernel timers (`app_easy_timer`, 10 ms ticks):
 
 | Timer | Period | Work |
 |---|---|---|
-| minute | aligned to the RTC: fires 50 ms after the next full minute (computed from the RTC seconds, re-read and re-aligned every minute; 60 s free-running if the RTC does not answer) | read RTC, measure (every 60 s), request a display update |
+| minute | aligned to the RTC: fires 50 ms after the next full minute (computed from the RTC seconds, re-read and re-aligned every minute, after an accepted clock write, and when the time comes back after `--:--`; 60 s after the last tick if the RTC does not answer or holds no valid date. A date with the VL flag set is not shown, but its seconds still align the timer) | read RTC, measure (every 60 s), request a display update |
 | e-ink | per driver step (`eink_job_step` returns the delay to the next step); on WF the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job, the CPU sleeps between steps. WF: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s). Other types: see the table in "Display" |
 | boot guard | 1 s, then 15 s (re-checked every 1 s while BLE is not up) after boot | arm (power-on boots only; other resets arm at boot) / survived mark, once BLE is up and (FULL) the peripherals ran 15 s, ≈ 25 s after reset; no BLE after 60 s → reset (counted as a failed boot). See "Rollback & recovery" |
 | bank CRC check | every 10 ms from 1 s after boot until done (≈ 36 steps for the 70 KB stock bank, ≈ 0.1 M instructions each); again after a `MEM_DEV` refused with 0x20 | CRC32 of the other bank's code, and of our own bank's when the other one is free; results kept for SUOTA (BOOT_STATUS byte 30 bit6/bit7). See "Self-OTA preconditions" |
 | recovery | 10 s window after every reset (FULL); 10 s debounce after a `HOLD` client disconnects; 15 s after the peripheral start (survive due); 35 min after the peripheral start (crash counter cleared) | see "Recovery window, HOLD and safe mode" |
 | peripherals | once, at the end of the recovery window + 10 ms (FULL) | RTC, sensor, first measurement, display (panel type check), minute tick |
-| connection | 1 s while a central is connected | refresh the clock characteristic, notify T/RH (if enabled by the central) |
+| connection | 1 s while a central is connected (the clock and units characteristics also at the connection itself) | refresh the clock characteristic, and units if they changed; notify T/RH (if enabled by the central) |
 | reset | 500 ms after a `REBOOT`/`ROLLBACK` write | reset (lets the write response go out first) |
 
 Display requests are coalesced: a request while a job runs is remembered (a full
@@ -198,14 +198,35 @@ Assistant `lywsd02` time flow and `tools/ble/*.py` keep working.
 
 | Char | Props | Format |
 |---|---|---|
-| `ebe0ccb7` clock | read, write, write-without-response | 5 B: uint32 LE Unix time (UTC) + int8 timezone hours. A write sets the BM8563 (UTC; clears its VL flag) and stores the timezone; 4-byte writes keep the timezone. Rejected with ATT error `0x80` for a time outside 2000–2099 or a tz outside −12…+14, `0x0D` for other lengths |
+| `ebe0ccb7` clock | read, write, write-without-response | 5 B: uint32 LE Unix time (UTC) + int8 timezone hours. A write sets the BM8563 (UTC; clears its VL flag) and stores the timezone; 4-byte writes keep the timezone. Answered after the RTC took it: the time is read back first, the settings are acknowledged by the RTC. ATT error `0x80` for a time outside 2000–2099, a tz outside −12…+14, or if the RTC did not take the time or the timezone; `0x0D` for other lengths. After `0x80` from the RTC the time may have changed, fully or in part: write it again |
 | `ebe0ccc1` T/RH | read, notify | 3 B: int16 LE 0.01 °C + uint8 %RH. Notified every 1 s while enabled and the reading is valid |
-| `ebe0ccbe` units | read, write, write-without-response | 1 B: `0xFF` = °C, `0x01` = °F (`0x00` accepted as °C); other values ATT error `0x80`. Display only; adverts and GATT stay °C |
+| `ebe0ccbe` units | read, write, write-without-response | 1 B: `0xFF` = °C, `0x01` = °F (`0x00` accepted as °C). Answered after the RTC took it; ATT error `0x80` if it did not (then the new unit can come into effect at the next reset: write it again), and for other values; `0x0D` for other lengths. Display only; adverts and GATT stay °C |
 | `ebe0ccc4` battery | read | 1 B: percent |
 
-The clock value is a stored value refreshed every second while connected (the CUSTS1
-profile cannot combine "read on request" with writes); a read returns the time of the
-last refresh, at most 1 s old.
+The clock value is a stored value refreshed when a client connects and every second while
+connected (the CUSTS1 profile cannot combine "read on request" with writes); a read returns
+the time of the last refresh, about 1 s old at most. The first refresh is queued right behind
+the confirmation of the connection. Before the peripherals have started the clock value is 0;
+if the RTC does not answer, it is the last known time. The units value is refreshed together
+with the clock if the unit changed: an RTC that did not answer at boot gives its settings later.
+
+A write without response gets no answer: read the value back to check it. A clock write that
+broke off can leave a mix of old and new time in the RTC. The clock shows it like any other
+time (also after a reset: the chip has no mark for it) until a write succeeds; if the mix is
+no valid date, it shows `--:--`.
+
+Every accepted clock write sets the RTC and aligns the minute timer to it, so a client that
+writes one fixed time again and again, less than a minute apart, holds the clock at that time
+and can keep the minute updates and measurements from coming. Writes of the right time never
+put them off. Refused writes do not either, with one exception: one fixed time that the RTC
+takes every time, while only the read-back fails and a connected client's next refresh works.
+
+A settings write that broke off (`0x80` after a units write or a clock write with a new
+timezone) changes nothing until the next reset: the clock goes on with the old settings. But
+the record in the RTC can be changed in part. The unit is its first byte, so after a reset the
+new unit can be in effect although the write was refused; after a broken-off timezone change
+the record can be invalid, and a reset then gives the defaults (UTC+0, °C). The next clock or
+units write that succeeds stores the complete record again.
 
 Not implemented (TODO): history (`ebe0ccb9`/`ba`/`bb`/`bc`/`d1`), display-refresh settings
 (`ebe0ccc3`), disconnect command (`ebe0ccc8`), `ebe0ccc2`/`d2`/`d3`/`d4`, and the
@@ -413,7 +434,9 @@ The four experimental types were checked in the emulator only, against the stock
 What an owner can report: [`install.md`](install.md#if-your-display-is-not-wf). On any other
 type the screen keeps its last picture, and everything else works.
 
-Rendered every minute (and after a time or unit write):
+Rendered every minute, after a time or unit write, and when the RTC answers again while the
+display shows `--:--` (noticed at a connection and with every 1 s refresh while connected,
+otherwise with the next minute; if that update is lost, see below, the next minute brings it):
 
 * **Clock** `HH:MM` local time; `--:--` while the RTC time is unset (VL flag set:
   the RTC lost power) or the RTC does not answer.
@@ -618,9 +641,13 @@ Timezone and units live in the BM8563's unused alarm/timer registers (0x09–0x0
 enable bits stay set (alarms disabled), the timer stays off, a signature and a check
 byte reject garbage. The RTC is powered by B3 independently of the MCU, so the settings
 survive MCU resets and CR2032 swaps. Without a valid record the defaults are UTC+0, °C.
-The boot path re-writes these registers after `bm8563_init` but **never writes the time
-registers**: a valid RTC time is never overwritten at boot. With VL set the time shows
-as unset (and is still advertised); the next clock write sets the time and clears VL.
+The record is written only when it is not right: at boot if the registers do not hold a valid
+one, later when a client changes the timezone or the units; a clock write also repairs a record
+that an earlier failed write damaged. A normal boot only reads it, so
+power lost during a boot (the battery-pull gesture) cannot damage it. The boot path **never
+writes the time registers**: a valid RTC time is never overwritten at boot. With VL set
+the time shows as unset (and is still advertised); the next clock write sets the time and
+clears VL.
 
 ## Power considerations
 
