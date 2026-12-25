@@ -356,9 +356,10 @@ def rc_ad(adv: bytes) -> tuple[int, int] | None:
 
 class Unit:
     """Device with retained-RAM carry-over between boots, all chips and the panel working.
-    fault: "absent" no RTC chip and no sensor answers, "dead_bus" the I2C controller does not
-    either: the methods of devices.Devices, called at each reset. wave: the BUSY line of the
-    panel, by default a new Wave() with the measured times; None: the test drives the line."""
+    fault: a method of devices.Devices, called at each reset: "no_rtc", "no_sensor", "absent"
+    (neither chip answers) or "dead_bus" (the I2C controller does not either). wave: the BUSY
+    line of the panel, by default a new Wave() with the measured times; None: the test drives
+    the line."""
 
     def __init__(self, name: str, fault: str = "", wave: Wave | str | None = "measured", **flash):
         """flash: build_flash() options, e.g. hwcfg= the 9-byte hardware record."""

@@ -103,66 +103,26 @@ def layout():
     return LAYOUT
 
 
-class Rx:
-    """Our firmware booted (POR) on a flash, SUOTA receiver initialised; with checked=True
-    (default) the background CRC check of the banks has run to the end, as on a device
-    that has been up for a few seconds."""
+class Receiver:
+    """The SUOTA receiver of our firmware in the emulator `e`: what a client writes to it, its
+    answers, and what the flash got."""
 
-    def __init__(self, name, flash=None, payload=None, win=WIN, kept=None, our_bank=2,
-                 boot_end=BOOT_END, checked=True):
-        self.name = name
-        self.flash = flash or build_flash()
-        self.initial = bytes(self.flash.data)
+    def __init__(self, e, flash, win=WIN, kept=None, boot_end=BOOT_END):
+        self.e, self.flash = e, flash
+        self.initial = bytes(flash.data)
         self.win = win               # window of the upload target bank
         # the bank that must survive: stock, or ours when the target is the other bank
         self.kept = kept or (BANK_A, BANK_A + 0x12000)
         self.boot_end = boot_end
-        if payload is None:
-            d = select_boot_bank(self.flash)
-            assert d.bank == our_bank, d
-            payload = d.payload
-        e = new_emu(payload, self.flash, power_on=True)
-        self.e = e
         self.status: list[int] = []
         self.mem_info: list[int] = []
         e.stub(e.elf.addr("suotar_send_status_update_req"), "status",
                lambda em: self.status.append(em.arg(0) & 0xFF))
         e.stub(e.elf.addr("suotar_send_mem_info_update_req"), "mem_info",
                lambda em: self.mem_info.append(em.arg(0)))
-        e.stub(e.elf.addr("user_app_adv_start"), "user_app_adv_start", lambda em: None)
-        # app_easy_timer: recorded (callback addresses, run by run_timers())
-        self.timers: list[int] = []
-        self.timer_calls = 0
-
-        def timer(em):
-            self.timers.append(em.arg(1))
-            self.timer_calls += 1
-            return self.timer_calls             # a valid (non-zero) handle
-        e.stub(e.elf.addr("app_easy_timer"), "app_easy_timer", timer)
-        fcall(e, "periph_init")              # app_diag_early + boot_guard_boot
-        fcall(e, "app_suotar_init")          # what app init does: mem_dev = INVAL
         self.st_addr = e.elf.addr("suota_state")
         self.pd = e.elf.addr("suota_all_pd")
-        if checked:
-            fcall(e, "app_guard_check_start")    # what the 1 s guard timer does
-            self.run_timers()
-        self.log0 = len(self.flash.log)
-        self.refused0 = self.refused()
-
-    def run_timers(self, count=False, limit=1000) -> list[int]:
-        """Fire the pending app_easy_timer callbacks (the background CRC check re-arms its
-        timer until it is done); with count=True return the instructions of each call."""
-        insns = []
-        n = 0
-        while self.timers and n < limit:
-            cb = self.timers.pop(0)
-            if count:
-                insns.append(count_insns(self.e, lambda: self.e.call(cb))[1])
-            else:
-                self.e.call(cb)
-            n += 1
-        assert not self.timers, f"{self.name}: timers still pending after {limit} calls"
-        return insns
+        self.log0 = len(flash.log)
 
     # ---- receiver state ---------------------------------------------------------------
     def field(self, name):
@@ -251,6 +211,55 @@ class Rx:
             bad.append(f"{len(diff)} bytes outside the window, first {diff[0]:#x}")
         return bad
 
+
+class Rx(Receiver):
+    """Our firmware booted (POR) on a flash, SUOTA receiver initialised; with checked=True
+    (default) the background CRC check of the banks has run to the end, as on a device
+    that has been up for a few seconds."""
+
+    def __init__(self, name, flash=None, payload=None, win=WIN, kept=None, our_bank=2,
+                 boot_end=BOOT_END, checked=True):
+        self.name = name
+        flash = flash or build_flash()
+        if payload is None:
+            d = select_boot_bank(flash)
+            assert d.bank == our_bank, d
+            payload = d.payload
+        e = new_emu(payload, flash, power_on=True)
+        super().__init__(e, flash, win, kept, boot_end)
+        e.stub(e.elf.addr("user_app_adv_start"), "user_app_adv_start", lambda em: None)
+        # app_easy_timer: recorded (callback addresses, run by run_timers())
+        self.timers: list[int] = []
+        self.timer_calls = 0
+
+        def timer(em):
+            self.timers.append(em.arg(1))
+            self.timer_calls += 1
+            return self.timer_calls             # a valid (non-zero) handle
+        e.stub(e.elf.addr("app_easy_timer"), "app_easy_timer", timer)
+        fcall(e, "periph_init")              # app_diag_early + boot_guard_boot
+        fcall(e, "app_suotar_init")          # what app init does: mem_dev = INVAL
+        if checked:
+            fcall(e, "app_guard_check_start")    # what the 1 s guard timer does
+            self.run_timers()
+        self.log0 = len(self.flash.log)
+        self.refused0 = self.refused()
+
+    def run_timers(self, count=False, limit=1000) -> list[int]:
+        """Fire the pending app_easy_timer callbacks (the background CRC check re-arms its
+        timer until it is done); with count=True return the instructions of each call."""
+        insns = []
+        n = 0
+        while self.timers and n < limit:
+            cb = self.timers.pop(0)
+            if count:
+                insns.append(count_insns(self.e, lambda: self.e.call(cb))[1])
+            else:
+                self.e.call(cb)
+            n += 1
+        assert not self.timers, f"{self.name}: timers still pending after {limit} calls"
+        return insns
+
     def finish(self):
         bad = self.protected_intact()
         out = self.outside_window()
@@ -263,6 +272,24 @@ class Rx:
                 print(f"      | {line}")
             for op in self.ops():
                 print(f"      flash: {op} {op.sent[:16].hex()}")
+
+
+class RunRx(Receiver):
+    """The same receiver in a running boot, a test_recovery.Run `r` with a client: the clock goes
+    on with everything else it does between the blocks."""
+    BLOCK_MS = 250                      # from one block to the next: 512 bytes, 2 KB/s
+
+    def __init__(self, r):
+        super().__init__(r.e, r.dev.flash)
+        self.r = r
+        self.blocks: list[int] = []     # t of every block
+        r.call("app_suotar_init")       # what app init does: mem_dev = INVAL
+
+    def block(self, data, wrapped=True):
+        self.blocks.append(self.r.now)
+        out = super().block(data, wrapped)
+        self.r.run_until(self.r.now + self.BLOCK_MS)
+        return out
 
 
 def xor_all(b: bytes) -> int:

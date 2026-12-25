@@ -71,6 +71,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under py
 import i2cmodel as im
 from emu_core import dwarf_lookup, pack_struct
 from fwboard import build_id, default_handler, is_minimal, msg_handler, our_elf
+from devices import Wave
 from i2cmodel import Bm8563, DwI2c
 from test_recovery import ATT_ERR_APP_ERROR, PERIPH_T, RESULTS, Unit, check, finish
 
@@ -112,8 +113,9 @@ class Bench:
     """One power-on boot with RTC and SHTC3 on the bus; the peripherals start at PERIPH_T."""
 
     def __init__(self, name: str, rec: bytes, start: dt.datetime = START, vl: bool = False,
-                 ptype: int = PTYPE):
-        self.u = Unit(f"rtc-{name}", hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
+                 ptype: int = PTYPE, fault: str = "", wave: Wave | str | None = "measured"):
+        """fault, wave: of the Unit."""
+        self.u = Unit(f"rtc-{name}", fault, wave, hwcfg=bytes([0xF2, ptype << 4]) + bytes(7))
         r = self.r = self.u.boot()
         e = self.e = r.e
         rtc = self.rtc = e.devices.rtc
@@ -998,14 +1000,11 @@ def scenario_connect():
     finish(b.u)
 
 
-def main():
-    print(f"build under test: {build_id()}")
-    if is_minimal():
-        print("  (no RTC code in this build)")
-        print("\n0/0 checks passed")
-        return 0
+def load_ids():
+    """Fill IDX, which Bench needs."""
     _, enums = dwarf_lookup(our_elf().path, ("app_gatt.c",),
-                            enumerators=("ENV_IDX_TIME_VAL", "ENV_IDX_UNITS_VAL"))
+                            enumerators=("ENV_IDX_TIME_VAL", "ENV_IDX_UNITS_VAL", "ENV_IDX_TH_VAL",
+                                         "ENV_IDX_BATT_VAL", "CTRL_IDX_CMD_VAL", "CTRL_IDX_DIAG_VAL"))
     IDX.update(enums)
     _, enums = dwarf_lookup(our_elf().path, ("custs1_task.c",),
                             enumerators=("CUSTS1_VAL_SET_REQ", "CUSTS1_VAL_WRITE_IND",
@@ -1017,6 +1016,15 @@ def main():
                                          "GAPC_CONNECTION_CFM", "TASK_ID_GAPC",
                                          "APP_CONNECTABLE", "APP_CONNECTED"))
     IDX.update(enums)
+
+
+def main():
+    print(f"build under test: {build_id()}")
+    if is_minimal():
+        print("  (no RTC code in this build)")
+        print("\n0/0 checks passed")
+        return 0
+    load_ids()
     scenario_model()
     scenario_boot()
     scenario_store()

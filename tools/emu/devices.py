@@ -12,10 +12,10 @@ it breaks something itself:
   Emu.devices.battery_mv   what the ADC measures on the battery input
   Emu.devices.clock    the time the chips see, in ms; default: the fake clock of the emulator
 
-Faults: absent() no chip answers on the I2C bus; dead_bus() the I2C controller does not finish
-a transfer either, so each one ends with the timeout of our HAL (slow to emulate); repair() ends
-both. Meanwhile the chips keep their state and the time runs. The slaves have finer faults
-(refuse, nack, refuse_readback).
+Faults: no_rtc() and no_sensor() this chip does not answer on the I2C bus, absent() neither does;
+dead_bus() the I2C controller does not finish a transfer either, so each one ends with the
+timeout of our HAL (slow to emulate); repair() ends them all. Meanwhile the chips keep their
+state and the time runs. The slaves have finer faults (refuse, nack, refuse_readback).
 
 The SPI flash is given to new_emu() by the test, because it outlives a reset. The other
 devices are new, as after a power loss with a set clock, in every emulated boot.
@@ -54,6 +54,12 @@ class Devices:
         self.battery_mv = BATTERY_MV
         self.repair()
         e.attach_adc(self.adc_result)
+
+    def no_rtc(self):
+        self.i2c.slaves.pop(self.rtc.addr, None)
+
+    def no_sensor(self):
+        self.i2c.slaves.pop(self.sensor.addr, None)
 
     def absent(self):
         self.i2c.slaves = {}
