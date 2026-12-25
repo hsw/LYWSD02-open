@@ -88,7 +88,8 @@ typedef struct {
     uint8_t  batt_pct;
 } app_snapshot_t;
 
-/* Reads the RTC (I2C) for a fresh utc. */
+/* Reads the RTC (I2C) for a fresh utc. If the display shows no time although there is one
+ * now, or the other unit, this starts a display update. */
 void app_main_snapshot(app_snapshot_t *s);
 
 /* GATT writes, syntax already checked, only after app_main_ready(). Return 0 only if the RTC
@@ -133,7 +134,9 @@ void app_gatt_update_readings(void);
 void app_gatt_update_boot_status(void);
 /* Push DIAG alone (e.g. after an e-ink job, for its refresh-wait counters). */
 void app_gatt_update_diag(void);
-/* Connected tick: refresh the clock value, notify T/RH. */
+/* Push the RTC's time to the database (reads the RTC over I2C), and the units if they changed. */
+void app_gatt_update_time(void);
+/* Connected tick: the same, and notify T/RH. */
 void app_gatt_conn_tick(void);
 /* Disconnect: stop a running DUMP stream and forget its notification state. */
 void app_gatt_dump_reset(void);

@@ -1,7 +1,8 @@
 /* LYWSD02-open GATT layer on top of the SDK custom profile CUSTS1.
  * Database: user_custs1_def.c/.h. Values are stored in the attribute database and
- * refreshed by the application (clock: every APP_CONN_TICK_MS while connected, so a
- * read is at most ~1 s stale; readings: after every measurement). */
+ * refreshed by the application (clock: at the connection and every APP_CONN_TICK_MS while
+ * connected, so a read is at most ~1 s stale; units: with the clock, if they changed;
+ * readings: after every measurement). */
 #include <string.h>
 
 #include "rwip_config.h"
@@ -89,22 +90,32 @@ static void th_notify(const uint8_t *val, uint16_t len)
     notify(ENV_IDX_TH_VAL, val, len);
 }
 
+static uint8_t units_val;       /* the units value sent last; .bss, all RAM is retained */
+
+static void update_units(const app_snapshot_t *s)
+{
+    units_val = app_units_encode(s->fahrenheit);
+    db_set(ENV_IDX_UNITS_VAL, &units_val, 1);
+}
+
 static void update_time(const app_snapshot_t *s)
 {
     uint8_t v[APP_TIME_PAYLOAD_LEN];
     app_time_encode(s->utc, s->tz_hours, v);
     db_set(ENV_IDX_TIME_VAL, v, sizeof(v));
+    /* an RTC that did not answer at boot: the settings came with this read */
+    if (app_units_encode(s->fahrenheit) != units_val)
+        update_units(s);
 }
 
 static void update_readings(const app_snapshot_t *s, bool notify)
 {
     uint8_t th[APP_TH_PAYLOAD_LEN];
-    uint8_t units = app_units_encode(s->fahrenheit);
 
     /* no valid reading yet: 0 degC / 0 % (stock has no "invalid" encoding) */
     app_th_encode(s->th_valid ? s->t_centi_c : 0, s->th_valid ? s->rh_pct : 0, th);
     db_set(ENV_IDX_TH_VAL, th, sizeof(th));
-    db_set(ENV_IDX_UNITS_VAL, &units, 1);
+    update_units(s);
     db_set(ENV_IDX_BATT_VAL, &s->batt_pct, 1);
     if (notify && db_ready && app_is_connected() && s->th_valid)
         th_notify(th, sizeof(th));
@@ -217,6 +228,13 @@ void app_gatt_update_boot_status(void)
 }
 
 #if !APP_MINIMAL
+void app_gatt_update_time(void)
+{
+    app_snapshot_t s;
+    app_main_snapshot(&s);
+    update_time(&s);
+}
+
 void app_gatt_conn_tick(void)
 {
     app_snapshot_t s;
@@ -390,8 +408,7 @@ static void on_write(struct custs1_val_write_ind const *w)
 #endif
 #if !APP_MINIMAL
     case ENV_IDX_TIME_VAL:
-        app_main_snapshot(&s);
-        update_time(&s);          /* also restores a 5-byte value after a 4-byte write */
+        app_gatt_update_time();   /* also restores a 5-byte value after a 4-byte write */
         break;
     case ENV_IDX_UNITS_VAL:
         app_main_snapshot(&s);

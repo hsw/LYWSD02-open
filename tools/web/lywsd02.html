@@ -495,7 +495,8 @@ async function refreshAll() {
 async function readTime() {
   if (!ch.time) return;
   try {
-    // the open firmware refreshes the value 1 s after a connection; before that it is the old one
+    // older versions of the open firmware refresh the value only 1 s after a connection; before
+    // that it is the old one
     if (ch.boot) await new Promise(r => setTimeout(r, Math.max(0, connectedAt + 1300 - Date.now())));
     const v = await ch.time.readValue();
     devUtc = v.getUint32(0, true);

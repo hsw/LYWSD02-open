@@ -74,7 +74,8 @@ static uint8_t  eink_busy           __SECTION_ZERO("retention_mem_area0");
 static uint8_t  eink_pending        __SECTION_ZERO("retention_mem_area0"); /* 1 = update, 2 = full */
 static uint8_t  boot_screen         __SECTION_ZERO("retention_mem_area0"); /* gesture hint shown */
 /* What the last frame was built with (see display_follow_rtc), also if its update was lost
- * (no free timer, A1 gave up). Plain .bss, see below. */
+ * (no free timer, A1 gave up): that one waits for the next request, at the latest the minute
+ * tick, and is not tried again with every refresh of a connection. Plain .bss, see below. */
 static uint8_t  frame_time;                       /* a time, not "--:--" */
 static uint8_t  frame_fahrenheit;
 /* refresh wait on BUSY (see eink_wake_start): the wake-up controller is armed for this
@@ -522,6 +523,8 @@ static void eink_advance(void)
         measure_end();
         build_frame(frame);
         (void)eink_job_set_frame(DISP_JOB, frame);
+        if (eink_pending == 1u)
+            eink_pending = 0;              /* this frame has what that update would show */
     }
     ms = eink_job_step(DISP_JOB);
     if (ms) {
@@ -943,6 +946,10 @@ void app_main_periph_init(void)
 void app_main_connected(void)
 {
     connected = 1;
+    /* the database still holds the time of the last connection, and a client can read it
+     * before the first tick */
+    if (periph_ready)
+        app_gatt_update_time();
     if (conn_timer == EASY_TIMER_INVALID_TIMER)
         conn_timer = app_easy_timer(MS_TO_TICKS(APP_CONN_TICK_MS), conn_timer_cb);
 }
@@ -966,6 +973,7 @@ void app_main_snapshot(app_snapshot_t *s)
         return;
     }
     (void)rtc_read();
+    display_follow_rtc();
     s->rtc_ok = (rtc_state != RTC_FAIL);
     s->time_valid = (rtc_state == RTC_OK);
     s->utc = last_utc;

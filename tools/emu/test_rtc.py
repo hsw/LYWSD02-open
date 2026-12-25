@@ -31,7 +31,18 @@ Checks:
   units    the same for a units write; a store that failed half-way is repaired by writing
            the old value again, or by any clock write;
   late     a write to an RTC that did not work at boot: refused, or the record is read
-           first, so the setting that was not sent is kept.
+           first, so the setting that was not sent is kept;
+  back     an RTC that answers again outside the minute tick (at a connection, at the 1 s
+           connection tick): the display shows the time and the unit at once, with one
+           update, and the units value in the database follows. One failed read that the
+           display never showed starts none. On three panel types with different sequences
+           (WF, LN, A1). With a panel that is not driven, connection ticks leave the minute
+           tick alone;
+  dropped  the same, but the update that shows the time is lost (no free timer; A1: BUSY stays
+           low): the connection ticks do not try again, the next minute tick does;
+  connect  a new connection puts the current time into the attribute database at once, not
+           only with the first connection tick; before the peripherals are up it does
+           nothing. After an accepted write the database gets the complete value.
 Connections and disconnections go through the SDK's message handlers of the application
 task and the callbacks of user_app.c. A client's write goes through the SDK's handler of
 the profile task (CUSTS1), found in its message table; the answer is the ATT status in the
@@ -782,6 +793,203 @@ def scenario_late():
             finish(b.u)
 
 
+def scenario_back(ptype: int):
+    print(f"\n== back: the RTC answers again outside the minute tick, panel type {ptype} ==")
+    rec = record(-7, True)
+    for name, boot, late in (("no answer since the boot, back at a connection", True, False),
+                             ("no answer since the boot, back while connected", True, True),
+                             ("no answer at a minute tick, back at a connection", False, False),
+                             ("no answer at a minute tick, back while connected", False, True)):
+        b = Bench(f"back{ptype}-{int(boot)}{int(late)}", rec, ptype=ptype)
+        r = b.r
+        if boot:
+            b.fault()
+        r.run_until(WRITE_T)
+        b.fault()
+        r.run_until(WRITE_T + 65_000)       # past a minute tick and its display update
+        check(f"back: {name}: before it no time is shown",
+              b.state() == RTC_FAIL and not b.updating()
+              and b.shown() == (NO_TIME, "C" if boot else "F"), f"{b.state()} {b.shown()}")
+        if late:
+            b.connect()
+            r.run_until(r.now + 2 * CONN_TICK_MS + 500)
+        b.heal()
+        if late:
+            r.run_until(r.now + 500)        # the next connection tick
+        else:
+            b.connect()
+        want = local(b.rtc.now(), -7), "F"
+        check("back: ... the display shows the time and the unit now, the tick is aligned",
+              b.settings() == (-7, True) and b.redrawn(*want) and b.tick_aligned(),
+              f"{b.settings()}, {b.shown()}, want {want}, tick in {b.tick_ms()} ms")
+        got = b.read("ENV_IDX_UNITS_VAL")
+        check("back: ... and the units value in the database is the same unit", got == b"\x01",
+              got.hex())
+        r.run_until(r.now + 8_000)
+        rc = b.write_units(True)
+        check("back: ... it stays so, and a units write of that unit changes nothing",
+              rc == 0 and not b.updating() and b.shown()[1] == "F" and not b.stored(),
+              f"rc {rc:#x}, updating {b.updating()}, {b.shown()}")
+        finish(b.u)
+
+    # the read at the minute tick fails, the one with the measurement 100 ms later does not:
+    # the update that runs has not sent its frame yet
+    b = Bench(f"back{ptype}-measure", rec, ptype=ptype)
+    b.r.run_until(WRITE_T)
+    b.fault()
+    b.r.run_until(b.r.now + b.tick_ms())
+    n, state = len(b.updates), b.state()
+    b.heal()
+    b.r.run_until(b.r.now + 10_000)
+    want = local(b.rtc.now(), -7), "F"
+    check("back: during an update, before its frame is sent: that one shows the time, no second",
+          state == RTC_FAIL and n == len(b.updates) and not b.updating()
+          and b.shown() == want and b.on_panel() and b.tick_aligned(),
+          f"state {state}, updates {b.updates[n - 1:]}, {b.shown()}, want {want}")
+    finish(b.u)
+
+    b = Bench(f"back{ptype}-glitch", rec, ptype=ptype)
+    b.r.run_until(WRITE_T)                  # RTC second 14, the next tick is far
+    b.connect()
+    seen, updates = [], 0
+    for i in range(20):
+        (b.heal if i % 2 else b.fault)()
+        b.r.run_until(b.r.now + CONN_TICK_MS)
+        seen.append(b.state())
+        updates += b.updating()
+    check("back: every second read fails, the display shows the time: no display update",
+          seen == [RTC_FAIL, RTC_OK] * 10 and not updates, f"{seen}, {updates}")
+    finish(b.u)
+
+    b = Bench(f"back{ptype}-vl", rec, vl=True, ptype=ptype)
+    b.fault()
+    b.r.run_until(WRITE_T)
+    b.heal()
+    rc = b.write_units(True)
+    check("back: RTC back without a valid time, units write: the unit is shown",
+          rc == 0 and b.state() == RTC_UNSET and b.redrawn(NO_TIME, "F"),
+          f"rc {rc:#x}, state {b.state()}, {b.shown()}")
+    finish(b.u)
+
+
+def scenario_back_no_panel():
+    b = Bench("back-no-panel", record(-7, True), ptype=4)
+    b.r.run_until(WRITE_T)
+    tick = b.r.timers[b.e.u8(b.e.elf.addr("minute_timer"))]
+    b.connect()
+    b.r.run_until(b.r.now + 20 * CONN_TICK_MS)
+    check("back: a panel that is not driven: connection ticks do not set the minute tick again",
+          b.state() == RTC_OK and not b.updates
+          and b.r.timers[b.e.u8(b.e.elf.addr("minute_timer"))] == tick,
+          f"state {b.state()}, updates {b.updates}, timer {tick}")
+    finish(b.u)
+
+
+def scenario_dropped():
+    print("\n== dropped: the update that shows the time again is lost ==")
+    for name, ptype in (("no free timer", WF), ("no free timer", LN), ("BUSY stays low", A1)):
+        b = Bench(f"dropped-{ptype}", record(-7, True), ptype=ptype)
+        r, eink_cb = b.r, b.e.elf.addr("eink_timer_cb") & ~1
+        b.fault()
+        r.run_until(WRITE_T)                # RTC second 15
+        b.connect()
+        b.heal()
+        if ptype == A1:
+            b.busy(False)
+        else:
+            r.no_timer = lambda cb, eink_cb=eink_cb: cb & ~1 == eink_cb
+        n, t = len(b.updates), r.now
+        r.run_until(t + 30 * CONN_TICK_MS)
+        want = local(b.rtc.now(), -7), "F"
+        check(f"dropped: type {ptype}, {name}: one update, never shown, no more in 30 s connected",
+              b.updates[n:] == [t + CONN_TICK_MS] and not b.updating() and not b.on_panel()
+              and b.shown() == want and b.tick_aligned(),
+              f"{b.updates[n:]}, {b.shown()}, want {want}, on the panel: {b.on_panel()}")
+        b.busy(ptype == A1)
+        r.no_timer = lambda cb: False
+        tick = r.now + b.tick_ms()
+        r.run_until(tick + 10_000)
+        want = local(b.rtc.now(), -7), "F"
+        check("dropped: ... the next minute tick shows the time and the unit",
+              b.updates[n + 1:] == [tick] and b.on_panel() and b.shown() == want
+              and b.rtc.now().second == 10, f"{b.updates[n:]}, tick {tick}, {b.shown()}")
+        finish(b.u)
+
+
+def scenario_connect():
+    print("\n== connect: the clock value is right from the start of a connection ==")
+    b = Bench("connect", record(-5, True))
+    r, sent = b.r, b.sent
+    s, _ = dwarf_lookup(b.e.elf.path, ("app_main.c",), structs=("app_readings_t",))
+    th_valid = s["app_readings_t"]["th_valid"][0]
+
+    def clock() -> list[tuple[int, bytes]]:
+        return [(t, v) for t, h, v in sent if h == IDX["ENV_IDX_TIME_VAL"]]
+
+    def now() -> bytes:
+        return struct.pack("<Ib", epoch(b.rtc.now()), -5)
+    r.run_until(3_000)
+    confirm = -IDX["GAPC_CONNECTION_CFM"]       # the SDK handler's own message
+    n = len(sent)
+    b.connect()
+    check("connect: in the recovery window: no value sent, no peripheral access",
+          [h for _, h, _ in sent[n:]] == [confirm] and b.quiet(),
+          f"{sent[n:]} {b.bus.log[:3]} {r.periph_access[:3]}")
+    r.run_until(r.now + 2 * CONN_TICK_MS)
+    check("connect: ... no peripheral access with the connection tick either", b.quiet())
+    b.disconnect()
+
+    r.run_until(WRITE_T)
+    b.connect()
+    r.run_until(r.now + 2 * CONN_TICK_MS + 500)
+    b.disconnect()
+    last = clock()[-1:]
+    r.run_until(r.now + 90_000)
+    check("connect: without a connection the value is not refreshed", clock()[-1:] == last)
+    n, t = len(sent), r.now
+    b.connect()
+    # queued right behind the confirmation of the connection: any message sent later is
+    # handled after it
+    check("connect: a new connection sends the current time and zone at once, nothing else",
+          sent[n:] == [(t, confirm, b""), (t, IDX["ENV_IDX_TIME_VAL"], now())],
+          f"{[(h, v.hex()) for _, h, v in sent[n:]]}, RTC {now().hex()}")
+    check("connect: ... to the profile task, which stores it",
+          b.read("ENV_IDX_TIME_VAL") == now(),
+          f"{b.read('ENV_IDX_TIME_VAL').hex()}, RTC {now().hex()}")
+    check("connect: ... although a T/RH notification could be sent",
+          b.e.u8(b.e.elf.addr("rd") + th_valid) == 1)
+    n = len(clock())
+    r.run_until(t + CONN_TICK_MS)
+    check("connect: ... and the tick refreshes it after 1 s",
+          clock()[n:] == [(t + CONN_TICK_MS, now())], str(clock()[n:]))
+    b.disconnect()
+
+    want = now()
+    b.fault()
+    n = len(clock())
+    b.connect()
+    check("connect: no answer from the RTC: the last known time",
+          [v for _, v in clock()[n:]] == [want] and b.state() == RTC_FAIL,
+          f"{clock()[n:]}, want {want.hex()}")
+    b.heal()
+    r.run_until(r.now + CONN_TICK_MS)
+    check("connect: ... RTC back: right again with the next tick",
+          clock()[-1] == (r.now, now()) and b.state() == RTC_OK, str(clock()[-1]))
+
+    for name, attribute, value, want in (
+            ("a clock write without a time zone", "ENV_IDX_TIME_VAL", now()[:4], now()),
+            ("a units write of 0x00", "ENV_IDX_UNITS_VAL", b"\x00", b"\xff")):
+        rc, got = b.write(attribute, value), b.read(attribute)
+        check(f"connect: {name}: a read gets the complete value {want.hex()}",
+              rc == 0 and got == want, f"rc {rc:#x}, {got.hex()}")
+    b.fault()
+    old = b.read("ENV_IDX_UNITS_VAL")
+    rc, got = b.write_units(True), b.read("ENV_IDX_UNITS_VAL")
+    check("connect: a refused units write: a read gets the old value",
+          rc == ATT_ERR_APP_ERROR and got == old == b"\xff", f"rc {rc:#x}, {got.hex()}")
+    finish(b.u)
+
+
 def main():
     print(f"build under test: {build_id()}")
     if is_minimal():
@@ -812,6 +1020,11 @@ def main():
     scenario_write_often()
     scenario_units()
     scenario_late()
+    for ptype in (PTYPE,) if "--type" in sys.argv else (WF, LN, A1):
+        scenario_back(ptype)
+    scenario_back_no_panel()
+    scenario_dropped()
+    scenario_connect()
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     return 1 if failed else 0
