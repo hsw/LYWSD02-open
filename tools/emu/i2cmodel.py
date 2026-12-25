@@ -17,15 +17,26 @@ Master model:
     transfer is a repeated START. Our HAL polls STATUS (TFNF) before every byte and
     enables / disables the controller around every transaction: build the model with
     status_stop=False for it, so only ENABLE / TAR writes end a transfer;
-  * TX_ABRT_SOURCE bit 0 (7-bit address NACK) when TAR names no slave; reading
-    CLR_TX_ABRT clears it;
+  * TX_ABRT_SOURCE bit 0 (7-bit address NACK) when TAR names no slave or one that
+    refuses, bit 3 (data NACK) when the slave does not take a byte: the rest of that
+    transfer does not reach the slave. Reading CLR_TX_ABRT clears both;
   * the other registers are a register file.
 Not modelled: timing, clock stretching, interrupts, DMA, slave mode, 10-bit addresses.
 
-Slaves:
+`log` holds (slave address, kind, byte) of every byte written ("w") or read ("r"), and of
+every try that got no answer to the address ("n").
+
+Slaves (`refuse`, a fault, off by default: no answer to the address):
   * Bm8563 (0x51): 16 registers, auto-incrementing pointer (the first byte of a write
-    transfer); time registers 2..8 in BCD run from a start time on the bench's fake
-    clock (Emu.now_us);
+    transfer); time registers 2..8 in BCD run from a start time on `clock` (ms). A
+    transfer sees them frozen, and what it wrote takes effect together at its end; a set
+    that is no valid time is held as written.
+    `vl` is bit 7 of the seconds register, cleared by writing it as 0. `writes` logs
+    (register, value) of every byte taken. Fault `nack` = (register, n): of a write
+    transfer that starts at this register only the first n bytes, the pointer included,
+    are taken. Fault `refuse_readback`: the first transfer after a write to the time
+    registers gets no answer. Not modelled: STOP, alarms, timer, the century bit and a
+    weekday that does not fit the date;
   * Shtc3 (0x70): 16-bit commands; 0x7CA2 (stock: measure, T first, clock stretching)
     loads 6 bytes T, CRC, RH, CRC (CRC-8 0x31, init 0xFF) from a set temperature and
     humidity at once. 0x7866 (ours: the same without clock stretching) does the same,
@@ -46,9 +57,17 @@ ENABLE_STATUS = 0x9C
 
 class I2cSlave:
     addr = 0
+    refuse = False                      # fault: NACK the address
 
     def start(self):
         """START (or repeated START) addressed to this slave."""
+
+    def stop(self):
+        """The transfer ended."""
+
+    def takes(self, n: int) -> bool:
+        """Is the next written byte acknowledged? n = bytes written in this transfer so far."""
+        return True
 
     def write(self, b: int, first: bool):
         """A data byte; first = the first byte of a write transfer."""
@@ -68,37 +87,74 @@ def _unbcd(v: int) -> int:
 class Bm8563(I2cSlave):
     addr = 0x51
 
-    def __init__(self, emu, start: _dt.datetime = _dt.datetime(2026, 12, 19, 12, 34, 0)):
-        self.emu = emu
+    def __init__(self, start: _dt.datetime, clock):
+        self.clock = clock
         self.regs = bytearray(16)
         self.ptr = 0
         self.base = start
-        self.base_us = 0
+        self.base_ms = clock()
+        self.vl = False
+        self.held: bytes | None = None               # time registers that hold no valid time
+        self.xfer: bytearray | None = None           # time registers as this transfer sees them
+        self.time_written = False
+        self.start_reg = 0                           # the pointer this transfer began with
+        self.nack: tuple[int, int] | None = None
+        self.refuse_readback = False                 # fault, see above
+        self.refuse_once = False                     # it refuses the transfer that comes now
         self.writes: list[tuple[int, int]] = []      # (register, value)
 
     def now(self) -> _dt.datetime:
-        return self.base + _dt.timedelta(microseconds=self.emu.now_us - self.base_us)
+        return self.base + _dt.timedelta(milliseconds=self.clock() - self.base_ms)
+
+    def written(self, first: int, last: int) -> list[tuple[int, int]]:
+        """The logged writes to registers first..last."""
+        return [w for w in self.writes if first <= w[0] <= last]
 
     def _time_regs(self) -> bytes:
         t = self.now()
-        return bytes([_bcd(t.second), _bcd(t.minute), _bcd(t.hour), _bcd(t.day),
-                      (t.weekday() + 1) % 7, _bcd(t.month), _bcd(t.year % 100)])
+        r = self.held or bytes([_bcd(t.second), _bcd(t.minute), _bcd(t.hour), _bcd(t.day),
+                                (t.weekday() + 1) % 7, _bcd(t.month), _bcd(t.year % 100)])
+        return bytes([r[0] & 0x7F | (0x80 if self.vl else 0)]) + r[1:]
+
+    def _set_time(self, r: bytes):
+        """The time registers after a transfer that wrote to them."""
+        self.vl = self.vl and bool(r[0] & 0x80)
+        v = [r[6], r[5] & 0x1F, r[3] & 0x3F, r[2] & 0x3F, r[1] & 0x7F, r[0] & 0x7F]
+        try:
+            if any(x & 0xF > 9 or x >> 4 > 9 for x in v):
+                raise ValueError("not BCD")
+            y, *rest = map(_unbcd, v)
+            self.base = _dt.datetime(2000 + y, *rest)
+            self.base_ms = self.clock()
+            self.held = None
+        except ValueError:
+            self.held = bytes(r)
+
+    def start(self):
+        if self.xfer is None:
+            self.xfer = bytearray(self._time_regs())
+            self.time_written = False
+
+    def stop(self):
+        if self.refuse_once:
+            self.refuse_once = self.refuse = False
+        if self.xfer is not None and self.time_written:
+            self._set_time(self.xfer)
+            self.refuse_once = self.refuse = self.refuse_readback
+        self.xfer = None
+
+    def takes(self, n: int) -> bool:
+        # n = 0 is the register pointer: the start register is not known yet
+        return self.nack is None or n == 0 or self.start_reg != self.nack[0] or n < self.nack[1]
 
     def write(self, b: int, first: bool):
         if first:
-            self.ptr = b & 0xF
+            self.ptr = self.start_reg = b & 0xF
             return
         self.writes.append((self.ptr, b))
         if 2 <= self.ptr <= 8:
-            tr = bytearray(self._time_regs())
-            tr[self.ptr - 2] = b
-            try:
-                self.base = _dt.datetime(2000 + _unbcd(tr[6]), _unbcd(tr[5] & 0x1F),
-                                         _unbcd(tr[3] & 0x3F), _unbcd(tr[2] & 0x3F),
-                                         _unbcd(tr[1] & 0x7F), _unbcd(tr[0] & 0x7F))
-                self.base_us = self.emu.now_us
-            except ValueError:
-                pass                                 # partial update: invalid until done
+            self.xfer[self.ptr - 2] = b
+            self.time_written = True
         else:
             self.regs[self.ptr] = b
         self.ptr = (self.ptr + 1) & 0xF
@@ -107,7 +163,7 @@ class Bm8563(I2cSlave):
         p = self.ptr
         self.ptr = (p + 1) & 0xF
         if 2 <= p <= 8:
-            return self._time_regs()[p - 2]
+            return self.xfer[p - 2]
         return self.regs[p]
 
 
@@ -182,14 +238,20 @@ class DwI2c:
         self.rx: list[int] = []
         self.in_xfer = False
         self.last_write = False
+        self.sent = 0                               # bytes the slave took in this transfer
+        self.nacked = False                         # it did not take one: transfer over
         self.abort = 0
-        self.log: list[tuple[int, str, int]] = []   # (slave address, "w"/"r", byte)
+        self.log: list[tuple[int, str, int]] = []   # (slave address, "w"/"r"/"n", byte)
 
     def _slave(self) -> I2cSlave | None:
         return self.slaves.get(self.regs.get(TAR, 0) & 0x7F)
 
     def _stop(self):
-        self.in_xfer = False
+        s = self._slave()
+        if self.in_xfer and s is not None:
+            s.stop()
+        self.in_xfer = self.nacked = False
+        self.sent = 0
 
     def read(self, off: int) -> int:
         if off == STATUS:
@@ -223,8 +285,14 @@ class DwI2c:
         s = self._slave()
         is_read = bool(v & 0x100)
         new = not self.in_xfer or (is_read and self.last_write)
-        if s is None:
+        absent = s is None or s.refuse
+        if absent:
             self.abort |= 1
+            self.log.append((self.regs.get(TAR, 0) & 0x7F, "n", v & 0xFF))
+        elif not is_read and not self.nacked and not s.takes(self.sent):
+            self.abort |= 8
+            self.nacked = True
+        if absent or self.nacked:
             if is_read:
                 self.rx.append(0xFF)
             self.in_xfer, self.last_write = True, not is_read
@@ -238,4 +306,5 @@ class DwI2c:
         else:
             s.write(v & 0xFF, first=not self.in_xfer or not self.last_write)
             self.log.append((s.addr, "w", v & 0xFF))
+            self.sent += 1
         self.in_xfer, self.last_write = True, not is_read

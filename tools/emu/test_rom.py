@@ -278,11 +278,7 @@ def section_kernel_timer():
                 cb_names.setdefault(v & ~1, n)
 
     dev, e = booted_emu()
-    extra = {}
-    if not is_minimal():
-        extra["adc_get_sample"] = ("GPADC: waits for the conversion-done bit; no ADC model "
-                                   "(FULL battery reading after the recovery window)")
-    stubs = system_init_native(e, extra)         # raises if it resets the chip
+    stubs = system_init_native(e)                # raises if it resets the chip
     timers0 = app_timers(e, ke_env, task_app, mes0, cb_names)
     guard0 = [t for t in timers0 if t[1] == "guard_timer_cb"]
     check("user_app_init armed kernel timers through the real app_easy_timer -> "

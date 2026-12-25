@@ -235,24 +235,24 @@ SYSINIT_STUBS = {
 }
 
 
-def stub_sysinit(e: Emu, extra_stubs: dict[str, str] | None = None) -> dict[str, str]:
-    """Stub SYSINIT_STUBS (and extra_stubs). Returns the stubs used: name -> reason."""
+def stub_sysinit(e: Emu) -> dict[str, str]:
+    """Stub SYSINIT_STUBS. Returns the stubs used: name -> reason."""
     used = {}
-    for name, why in {**SYSINIT_STUBS, **(extra_stubs or {})}.items():
+    for name, why in SYSINIT_STUBS.items():
         if e.elf.has(name):
             e.stub(e.elf.addr(name), name, lambda _e: 0)
             used[name] = why
     return used
 
 
-def system_init_native(e: Emu, extra_stubs: dict[str, str] | None = None) -> dict[str, str]:
+def system_init_native(e: Emu) -> dict[str, str]:
     """ROM mode: run the SDK's own system_init() natively: watchdog, GPIO, reset cause,
     arch_rom_init, periph_init (patch_func, boot guard), ble_init (rwip_init: kernel,
     heaps, BLE host and controller init), app_init, user_app_init (real app_easy_timer
     -> ke_timer_set), lld_sleep_init. Returns the stubs used: name -> reason."""
     if e.rom is None:
         raise RuntimeError("system_init_native needs ROM mode")
-    used = stub_sysinit(e, extra_stubs)
+    used = stub_sysinit(e)
     fcall(e, "system_init")
     return used
 

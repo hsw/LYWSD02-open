@@ -9,7 +9,8 @@ What is emulated
   * peripherals at 0x50000000-0x5000FFFF through a Unicorn MMIO map: GPIO (P0..P3 data,
     set, reset and mode registers, with edge listeners), the SPI controller (via
     flashmodel.Da14585Spi), SYS_CTRL_REG (a software reset ends the run, see ChipReset),
-    SYS_STAT_REG (every power domain reports "up"); every other register is a plain register file
+    SYS_STAT_REG (every power domain reports "up"), GP_ADC_CTRL_REG (a conversion is over at
+    once, its result is the register file's: 0); every other register is a plain register file
     that accepts writes and reads back the last value written, plus the bits a test
     declares as always set (Emu.status_bits, e.g. a clock-ready flag);
   * the mask ROM, in one of two modes (rommodel.rom_config(), env LYWSD02_ROM):
@@ -47,6 +48,7 @@ import sys
 from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
@@ -76,6 +78,7 @@ RET_MAGIC = 0x07FBFFF0
 SYS_CTRL_REG = 0x50000012
 SYS_STAT_REG = 0x50000014
 POR_TIMER_REG = 0x50000042
+GP_ADC_CTRL_REG, GP_ADC_START = 0x50001500, 0x0002
 SPI_REGS = 0x50001200
 I2C_REGS = 0x50001300
 GPIO_REGS = 0x50003000
@@ -485,6 +488,8 @@ class Emu:
         word = (value & ((1 << 8 * size) - 1)) << 8 * (addr & 3)
         if addr & ~3 == SYS_CTRL_REG & ~3 and word >> 16 & SW_RESET:
             self.request_reset("SYS_CTRL_REG.SW_RESET")
+        if addr == GP_ADC_CTRL_REG:
+            value &= ~GP_ADC_START      # done; else the driver polls until its timeout
         if size == 4:
             self.regs[addr] = value & 0xFFFF
             self.regs[addr + 2] = (value >> 16) & 0xFFFF
@@ -1021,6 +1026,7 @@ def c_format(emu: Emu, fmt: str, first_arg: int) -> str:
 # DWARF helpers (our ELF only)
 # ------------------------------------------------------------------------------------
 
+@lru_cache(maxsize=None)                # a suite asks for the same names at every boot
 def dwarf_lookup(elf_path: Path, cu_suffixes: tuple[str, ...], structs=(), enumerators=()):
     """Member offsets of typedef'd (or plain named) structs and values of enumerators, from the DWARF of
     the compile units whose name ends with one of cu_suffixes.

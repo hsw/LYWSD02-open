@@ -80,7 +80,8 @@ def check(name: str, cond: bool, detail: str = ""):
 class Run:
     """One emulated boot with the kernel-timer / advertising model."""
 
-    def __init__(self, dev: Device, reset_kind: str, uninit: bytes | None):
+    def __init__(self, dev: Device, reset_kind: str, uninit: bytes | None,
+                 fast_flash: bool = False):
         self.dev = dev
         f = dev.flash
         if reset_kind == "power":
@@ -114,8 +115,10 @@ class Run:
         def timer(em):
             if self.no_timer(em.arg(1)):
                 return 0                           # EASY_TIMER_INVALID_TIMER
-            h = self.next_h
-            self.next_h += 1
+            h = self.next_h                        # timer_hnd has 8 bits
+            while h in self.timers:
+                h = h % 255 + 1
+            self.next_h = h % 255 + 1
             self.seq += 1
             self.timers[h] = (self.now + 10 * em.arg(0), self.seq, em.arg(1))
             return h
@@ -125,6 +128,14 @@ class Run:
             return None
         e.stub(elf.addr("app_easy_timer"), "app_easy_timer", timer)
         e.stub(elf.addr("app_easy_timer_cancel"), "app_easy_timer_cancel", cancel)
+        if fast_flash:
+            def read_data(em):              # (data, address, uint16_t size, *actual_size)
+                n = em.arg(2) & 0xFFFF
+                assert not f.dpd and em.arg(1) + n <= len(f.data)
+                em.write(em.arg(0), f.data[em.arg(1):em.arg(1) + n])
+                em.write(em.arg(3), n.to_bytes(2, "little"))
+                return 0
+            e.stub(elf.addr("spi_flash_read_data"), "spi_flash_read_data", read_data)
         for name in ("xtal16m_trim_keep", "default_app_on_init"):
             if elf.has(name):
                 e.stub(elf.addr(name), name, lambda em: None)
@@ -271,17 +282,20 @@ def rc_ad(adv: bytes) -> tuple[int, int] | None:
 
 
 class Unit:
-    """Device with retained-RAM carry-over between boots."""
+    """Device with retained-RAM carry-over between boots. fast_flash: flash reads skip the
+    SPI bus (the guard's CRC checks are most of a boot's run time), for suites that do not
+    test the flash."""
 
-    def __init__(self, name: str, **flash):
+    def __init__(self, name: str, fast_flash: bool = False, **flash):
         """flash: build_flash() options, e.g. hwcfg= the 9-byte hardware record."""
+        self.fast_flash = fast_flash
         self.dev = Device(name, build_flash(**flash))
         self.dev.boots = []
         self.uninit: bytes | None = None
         self.runs: list[Run] = []
 
     def boot(self, kind: str = "power") -> Run:
-        r = Run(self.dev, kind, self.uninit)
+        r = Run(self.dev, kind, self.uninit, self.fast_flash)
         self.runs.append(r)
         return r
 

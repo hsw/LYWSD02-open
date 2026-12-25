@@ -26,7 +26,7 @@ uv run --script tools/emu/test_recovery.py       # recovery window, HOLD, surviv
 
 uv run --script tools/emu/test_eink_diff.py      # e-ink bus: stock vs our driver, every panel type  (-v: full decoded traces, --types 0,2: only these)
 uv run --script tools/emu/test_eink_busy.py      # refresh waits end on BUSY (wake-up controller model), fallback, DIAG counters
-uv run --script tools/emu/test_eink_panels.py    # boot, updates, sleep and lost jobs on a clock of each panel type (~90 s)
+uv run --script tools/emu/test_eink_panels.py    # boot, updates, sleep and lost jobs on a clock of each panel type (~40 s)
 uv run --script tools/emu/test_meas.py           # SHTC3 read in the e-ink job's step 1 (no busy wait), timer path
 LYWSD02_ELF=fw/out-einktest/lywsd02-open.elf uv run --script tools/emu/test_eink_job.py   # EINK_TEST jobs (make EINK_TEST=1)
 uv run --script tools/emu/test_rom.py            # native mask ROM: load, guard, kernel timer on the real path
@@ -84,7 +84,7 @@ The tests exit with status 0 only if every check passes.
 |---|---|
 | `emu_core.py` | Unicorn harness: memory map, ROM trap (off) or native ROM with BKPT stubs (ROM mode), `call()`, `probe()`, MMIO (GPIO model, register file), polling/budget guard, printf capture, ELF/DWARF symbol lookup |
 | `rommodel.py` | ROM mode: dump selection and verification, ROM symbols, trampoline decoding, patch hooks, stub tables with reasons, BLE core and patch unit register models (`uv run --script tools/emu/rommodel.py` lists trampolines and hooks) |
-| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the fake clock) and the SHTC3 sensor (`0x70`, measurement with CRC), for your own experiments |
+| `i2cmodel.py` | opt-in I2C: the DesignWare master at `0x50001300` (`DwI2c`), the BM8563 RTC (`0x51`, time on the kernel-timer clock, a log of register writes) and the SHTC3 sensor (`0x70`, measurement with CRC); either can refuse transfers. Used by `test_meas.py` |
 | `flashmodel.py` | `SpiNorFlash` (SPI NOR chip) + `Da14585Spi` (SPI controller registers at `0x50001200`) + `wire_cs()` (CS# = GPIO P0_3) |
 | `bootloader_model.py` | SDK secondary bootloader `loadActiveImage()`/`findlatest()` in Python, reading through the flash model |
 | `fwboard.py` | our firmware on the emulated board: payload load, stubs, `periph_init()`; FULL or MINIMAL build. ROM mode: `arch_rom_init()` at load, `system_init_native()`, `MainLoop` |
@@ -106,10 +106,10 @@ The tests exit with status 0 only if every check passes.
 | Mask ROM `0x07F00000–0x07FBFFFF`, off mode | **not available.** A code hook traps every fetch in this range and looks up the name in the SDK `da14585_symbols.lds`. Emulated in Python: `__aeabi_(u)idiv(mod)`, `memcpy`/`memset`/`memclr`/`memcmp`, `__aeabi_uread4/uwrite4/llsl/lmul`, and Keil's `__ARM_common_switch8` (the stock jump tables). `platform_reset` acts as a reset. Every other ROM call is logged and returns 0. The window is filled with `BKPT` so that an untrapped fetch cannot run silently |
 | Mask ROM, ROM mode | the verified dump runs natively at `0x07F00000–0x07F1FFFF` (`0x07F20000–0x07FBFFFF`, the OTP window and the return magic stay trapped as in off mode). See "ROM mode in detail" |
 | SysRAM at address 0 | opt-in `Emu.map_remap0()`: SysRAM is shown at `0x00000000` as well (the chip remaps address 0 to SysRAM after boot), so a NULL-pointer access lands in `0x07FC0000 + addr`; writes through it are recorded in `Emu.remap0_writes`. Without it address 0 is unmapped and such an access stops the run |
-| Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write ends the run as a reset (see "Chip resets"). **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value; `Emu.status_bits` (opt-in) names bits that always read as set, e.g. a clock-ready flag |
+| Peripherals `0x50000000–0x5000FFFF` | Unicorn `mmio_map` callbacks (one read and one write callback per access; this is the MMIO form of memory hooks, and the read value is returned directly instead of being written to backing RAM first). **GPIO** P0..P3: DATA/SET/RESET/MODE, the latch, edge listeners. **SPI controller**: 8/16/32-bit words, MSB first; a write to `RX_TX_REG0` completes the transfer at once and sets `SPI_INT_BIT`; 9-bit mode is not modelled. **SYS_CTRL_REG**: a `SW_RESET` write ends the run as a reset (see "Chip resets"). **SYS_STAT_REG**: every domain is reported up. Everything else (watchdog, CLK_*, PMU, UART, POR_TIMER_REG, …) is a register file that accepts writes and reads back the last value; `Emu.status_bits` (opt-in) names bits that always read as set, e.g. a clock-ready flag. **GP_ADC_CTRL_REG**: a conversion is over at once, with the result 0 |
 | SPI flash | `SpiNorFlash` (every transaction's opcode is also kept in `opcodes`): `9F`, `90`, `05`, `06`/`04`, `01` (logged), `02` page program (AND semantics, wraps within the 256-byte page), `20/52/D8/60/C7` erase, `03`/`0B` read, `B9` deep power-down, `AB` release (+ RES ID). In deep power-down every command except `AB` is ignored and logged, and MISO reads `0xFF`. Programs and erases take effect when CS goes high and are logged with their address ranges. After a write operation the status register reports BUSY for one read, which exercises the driver's polling. JEDEC: `856013` (an unknown 4-Mbit ID, P25Q40H) or `EF3012` (W25X20CL) |
 | BLE core `0x40000000` | off mode: plain RAM. ROM mode: `rommodel.BleCore` (see below) |
-| Not modelled | interrupts/NVIC (the ROM-mode main loop calls `rwble_isr` itself), SysTick, timers, sleep, clocks, radio, I2C, ADC, UART output (I2C and GPADC are plain registers: I2C enable never reads back, so the HAL's bounded handshake fails and the drivers report "no answer"; `i2cmodel.py` is an opt-in model) |
+| Not modelled | interrupts/NVIC (the ROM-mode main loop calls `rwble_isr` itself), SysTick, timers, sleep, clocks, radio, I2C, ADC, UART output (I2C is plain registers: I2C enable never reads back, so the HAL's bounded handshake fails and the drivers report "no answer"; `i2cmodel.py` is an opt-in model. ADC: no input values, see GP_ADC_CTRL_REG above) |
 | Guard (both modes) | a peripheral or BLE register (the SPI flash controller excepted: it is a modelled device) read 200 000 times with the same value and no MMIO write in between stops the run with `PollingLoop`; a call that uses up its instruction budget (`max_insns`, 20 M) raises `EmuError`. Both messages name the PC and its symbol (ROM symbol in ROM mode, else the ELF function), e.g. `MMIO polling loop: pc=0x7f0c8be (ROM ea_time_get_slot_rounded+0x6) read 0x400000fc = 0x1 200000 times`. `Emu.call(timeout_s=…)` adds a wall-clock limit |
 | Stack | the image's own `__StackTop` (from the ELF), so emulated calls do not overwrite the retained sections |
 | Peripheral access trace | `Emu.mmio_log` (optional): every register access outside the SPI controller and the GPIO model |
@@ -195,9 +195,9 @@ ROM mode only (in off mode it prints why and passes 0/0).
   timers armed in `user_app_init` (probed: pending at `ke_flush`, gone at
   `user_app_on_set_dev_config_complete`). The app re-arms them there; `guard_timer_cb`
   fires at 1.0 s (attempt bit, DIAG `0x20|0x40`), the boot survives at 15 s (MINIMAL) or
-  25 s (FULL, after the peripherals start at 10 s; `adc_get_sample` stubbed: no ADC
-  model). An early build without the re-arm failed here the way the device did: the guard
-  timer never fired and DIAG progress stayed `0x07`.
+  25 s (FULL, after the peripherals start at 10 s). An early build without the re-arm
+  failed here the way the device did: the guard timer never fired and DIAG progress stayed
+  `0x07`.
 
 ### SDK init (how a function is called without running `main`)
 
