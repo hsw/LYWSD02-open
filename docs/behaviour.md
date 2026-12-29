@@ -99,7 +99,7 @@ All periodic work hangs off a few kernel timers (`app_easy_timer`, 10 ms ticks):
 | Timer | Period | Work |
 |---|---|---|
 | minute | aligned to the RTC: fires up to about 1.05 s after the full minute. It is set to 50 ms after the minute, but the RTC gives whole seconds only, so it comes a little later each time, until it finds second 1 and is set back (computed from the RTC seconds, re-read and re-aligned every minute, after an accepted clock write, and when the time comes back after `--:--`; 60 s after the last tick if the RTC does not answer or holds no valid date. A date with the VL flag set is not shown, but its seconds still align the timer) | read RTC, measure (every 60 s), request a display update |
-| e-ink | per driver step (`eink_job_step` returns the delay to the next step); on WF the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job, the CPU sleeps between steps. WF: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s). Other types: see the table in "Display" |
+| e-ink | per driver step (`eink_job_step` returns the delay to the next step); on WF and LN the refresh wait also ends on BUSY (P0_7) high, through the wake-up controller | drives one non-blocking e-ink job, the CPU sleeps between steps. WF: partial ≈ 1.4 s (100 + ~1200 on BUSY + 100 ms; at most 100 + 2500 + 100), full ≈ 4.2 s (at most 8.6 s). Other types: see the table in "Display" |
 | boot guard | 1 s, then 15 s (re-checked every 1 s while BLE is not up) after boot | arm (power-on boots only; other resets arm at boot) / survived mark, once BLE is up and (FULL) the peripherals ran 15 s, ≈ 25 s after reset; 60 s without BLE before the mark → reset (counted as a failed boot). See "Rollback & recovery" |
 | bank CRC check | every 10 ms from 1 s after boot until done (≈ 36 steps for the 70 KB stock bank, ≈ 0.1 M instructions each); again after a `MEM_DEV` refused with 0x20 | CRC32 of the other bank's code, and of our own bank's when the other one is free; results kept for SUOTA (BOOT_STATUS byte 30 bit6/bit7). See "Self-OTA preconditions" |
 | recovery | 10 s window after every reset (FULL); 10 s debounce after a `HOLD` client disconnects; 15 s after the peripheral start (survive due); 35 min after the peripheral start (crash counter cleared), timed in 5 steps of 7 min | see "Recovery window, HOLD and safe mode" |
@@ -119,15 +119,18 @@ request wins over a partial one) and started when the job ends.
   0 % (the stock format has no "invalid") and gets no T/RH notifications until a measurement
   succeeds again. The same holds before the first measurement.
 * **Order, no busy wait.** The minute tick (and the peripheral start) reads the battery
-  first, while the panel is still off, then sends the SHTC3 measure command (`0x7866`,
-  no clock stretching) and starts the display job (WF, W2, W3: panel reset, PON; LN: PON;
+  first, before it starts a display job, then sends the SHTC3 measure command (`0x7866`,
+  no clock stretching) and starts the display job (WF, W2, W3: panel reset, PON; LN: the same;
   A1: its init words). The chip sleeps through the job's first wait of 100 ms; the next step
   reads the SHTC3 result (ready after ≤ 12.1 ms), publishes all readings at once (advert,
   GATT, DIAG battery) and renders the frame with them before sending it. The measurement
-  thus costs no wake of its own. If no job starts on that tick (a job is still running, the
-  panel is not driven, or the face is suspended in the e-ink test image) a 20 ms kernel
-  timer reads the result instead. Until then every reader sees the previous complete set of
-  readings. Each measurement
+  thus costs no wake of its own. The panel is normally off while the battery is read. It may
+  be powered if a job is still running (say, for new units just before the tick), or if the last
+  one did not switch it off: it found no free timer, or the panel ignored the power-off (see
+  "Refresh wait on BUSY" in "Display"). If no job starts on that tick (a
+  job is still running, the panel is not driven, or the face is suspended in the e-ink test
+  image) a 20 ms kernel timer reads the result instead. Until then every reader sees the previous
+  complete set of readings. Each measurement
   is about 100 ms later than the tick (the first one, after a reset, likewise).
 * **Battery**: `adc_get_vbat_sample(false)` (VBAT3V input, 3x attenuator, offset
   calibrated), mV = sample × 3600 / 2047 — the same path as the stock
@@ -401,9 +404,9 @@ byte 0 = 2, format 1 = bytes 0..11 with byte 0 = 1):
 | 30..31 | e-ink refresh waits armed at DRF (BUSY low) but ended by the ceiling timer (BUSY late or stuck low); on panel type A1 the updates given up because BUSY stayed low; uint16 LE |
 | 32..33 | e-ink refresh waits with BUSY already high at DRF: nothing armed, the fixed wait ran (a missing or stuck-high BUSY line), uint16 LE |
 
-Bytes 28..33 (see "Refresh wait on BUSY"): each refresh wait that can use BUSY (WF panel)
+Bytes 28..33 (see "Refresh wait on BUSY"): each refresh wait that can use BUSY (WF and LN panels)
 is counted once, by how it finally ends; a glitch re-arm is part of the same wait. Waits
-that never end early on BUSY (the LN, W2, W3 and A1 panels, the EINK_TEST raw jobs) are not
+that never end early on BUSY (the W2, W3 and A1 panels, the EINK_TEST raw jobs) are not
 counted. On A1 bytes 30..31 count something else: every update that was given up because BUSY
 stayed low for 3 s. Saturating at `0xFFFF`, zero after every reset (like the firewall counters, bytes
 12..18), pushed to the characteristic at the end of each display job. MINIMAL has no e-ink:
@@ -480,10 +483,10 @@ The hardware record names the panel type. The firmware drives the types stock dr
 | seen working on a real clock | yes | **no, experimental** | **no, experimental** | **no, experimental** |
 | first refresh after boot, no gesture hint | full | full | full | full |
 | first refresh after boot, with the gesture hint | partial | partial | **full** | **full** |
-| partial | ≈ 1.4 s, at most 2.7 s | 2.7 s | 1.7 s | ≈ 1.8 s |
-| full | ≈ 4.2 s, at most 8.6 s | 8.6 s | 3.8 s | ≈ 3.8 s |
-| refresh wait | ends on BUSY | fixed | fixed | fixed, then BUSY must be high |
-| panel reset | before every update | before every update | at boot, before a full | at boot, before a full |
+| partial | ≈ 1.4 s, at most 2.7 s | 2.7 s | ≈ 1.4 s, at most 1.7 s | ≈ 1.8 s |
+| full | ≈ 4.2 s, at most 8.6 s | 8.6 s | ≈ 3.1 s, at most 3.7 s | ≈ 3.8 s |
+| refresh wait | ends on BUSY | fixed | ends on BUSY | fixed, then BUSY must be high |
+| panel reset | before every update | before every update | before every update | at boot, before a full |
 | panel pins between updates | inputs | inputs | **driven** | **driven** |
 
 The four experimental types were checked in the emulator only, against the stock firmware
@@ -515,9 +518,9 @@ otherwise with the next minute; if that update is lost, see below, the next minu
   the minutes (cell 4) shows `3`, `2` or `1`: the number of quick power cycles, this one
   included, still needed for a rollback. The humidity field is not touched.
 
-Refresh policy (driver `eink_policy_*`): partial updates, a full two-pass refresh at :00
-and :30. At boot the first frame is a full refresh, which also clears the panel; when the
-gesture hint is shown, the first frame is a fast partial update (LN, A1: a full refresh)
+Refresh policy (driver `eink_policy_*`): partial updates, a full refresh at :00
+and :30 (two passes, on LN one). At boot the first frame is a full refresh, which also clears
+the panel; when the gesture hint is shown, the first frame is a fast partial update (LN, A1: a full refresh)
 and another full refresh follows at the survived mark, when the hint goes. If the minute
 tick at :00 or :30 gets no time from the RTC, its full refresh is left out: this update is a
 partial one, and the next full refresh comes half an hour later.
@@ -530,11 +533,17 @@ update re-inits the panel pins (`eink_init`, which also drives P1_1/BS high thro
 reset sequence); after the job the pins are released to their low-power state
 (`eink_release_pins`).
 
-*LN, A1.* As stock, the controller is not reset between updates and keeps the old image by
-itself, so the pins stay driven, also through sleep: the HAL sets their levels again after
-every wake-up, before the pad latch opens. When the old image is not certain, the driver
-turns a partial into a full refresh, which starts with a reset. That is so after boot and
-after a job that did not reach its end (no free kernel timer, or A1 given up on BUSY).
+*LN.* Each partial starts with a reset and sends the old plane too, as on WF. Stock does neither
+on LN, and there the controller can get stuck on weak cells (about 2.3 V) until the next full
+refresh, says an owner of an LN clock (`docs/eink-controller.md` §8). A full refresh is one pass:
+stock's second one ends in a power-off that the busy panel ignores.
+
+*A1.* As stock, the controller is not reset between updates and keeps the old image by itself.
+
+*LN, A1.* The pins stay driven, also through sleep: the HAL sets their levels again after
+every wake-up, before the pad latch opens. After boot and after a job that did not reach its
+end (no free kernel timer, or A1 given up on BUSY) the driver turns a partial into a full
+refresh, which starts with a reset.
 
 *No free kernel timer* (every type): the running job is dropped. A refresh requested during it
 is not lost and does not cost a second one: the next update serves it, as a full refresh if one
@@ -550,7 +559,9 @@ refresh. A request that came while the job was still running starts it at once.
 
 The job is stepped from a timer on every type, so BLE and sleep continue while it runs.
 
-**Refresh wait on BUSY (WF only).** After DRF the controller holds BUSY (P0_7, input without
+**Refresh wait on BUSY (WF and LN).** The times here are those of WF; we know of no
+measured ones for LN (estimates: `docs/eink-controller.md` §8).
+After DRF the controller holds BUSY (P0_7, input without
 pull, driven by the controller) low while the waveform runs and drives it high when done:
 ~1.2 s for a partial, ~2.45 s and ~1.5 s for the full passes, measured on the WF unit
 (`docs/eink-controller.md` §6). Stock type 0 never reads it and waits 2.5 s / 4.1 s.
@@ -563,12 +574,26 @@ callback; `EXCLUDE_DLG_MSG (0)`, and the callback is set again before every arm 
 the SDK slot is one-shot); in kernel context the handler re-reads BUSY (a glitch re-arms),
 disarms the controller, cancels the timer and runs the POF step. If the timer comes
 first (BUSY stuck low, no BUSY line), the wake source is disarmed and POF follows at the
-old time; if BUSY already reads high at DRF, nothing is armed. DIAG bytes 28..33 count
-which of the three ended each wait. One wake per refresh wait
-either way, as with the fixed wait (no polling); the panel is powered ≈ 1.3 s less per
+old time; if BUSY already reads high at DRF, nothing is armed. If the panel really is still busy
+at the ceiling, it may ignore that POF, as an LN panel does, and stay powered until the reset of
+the next update; LN has the smaller margin. Normally that reset comes with the next minute tick,
+long after the waveform. But an update that still waits when the job ends (a new time or new
+units) starts at once, 100 ms after the POF. Its reset cuts off a waveform that needs more than the
+ceiling plus 100 ms (WF 2.6 s partial, 4.2 s full pass; LN 1.6 s, 3.6 s). If that update is a partial,
+it sends the picture that was cut off as the old one, so a segment that changed in that picture and
+does not change again can stay half drawn until the next full refresh. The firmware does not
+detect this. The first pass of a full refresh on WF needs no such request: the reset of the second
+pass always comes 100 ms after its POF, and cuts it off if it needs more than 4.2 s. How much slower
+than normal the waveform must be: on WF 2.2 times for a partial, 1.7 times for the first full pass,
+2.8 times for the second one; on LN, by the estimates (1.3 s, 2.9 s), about a quarter.
+The handler reads BUSY once, when the chip is awake: a false high pulse that lasts until then ends
+the wait too early, with the same consequences. DIAG bytes 28..33 count
+which of the three ended each wait. One wake per refresh wait either way, as with the fixed wait
+(no polling), and one more for each false pulse that re-arms; the panel is powered ≈ 1.3 s less per
 partial and ≈ 4.2 s less per full refresh. The WKUPCT has no other user (no button).
-Only for panel type WF (`eink_config_t.busy_wait`), because BUSY was measured only there:
-LN, W2 and W3 keep stock's fixed waits and do not read BUSY, A1 has fixed waits and the BUSY
+Only for panel types WF, where we measured BUSY, and LN, where the battery saver project uses it
+(ceilings 1.5 s / 3.5 s, one wait in a full); `eink_config_t.busy_wait` turns it off. W2 and W3
+keep stock's fixed waits and do not read BUSY, A1 has fixed waits and the BUSY
 checks above. The EINK_TEST raw jobs keep the fixed waits too, so the live experiments stay
 comparable; the clock face in that image uses BUSY. Emulator: `tools/emu/test_eink_busy.py`.
 
@@ -996,8 +1021,8 @@ I2C (HAL: enable/disable handshakes with 200 × 1 µs polls instead of the SDK's
 unbounded `i2c_init()`/`i2c_release()` loops; FIFO/idle waits `HAL_I2C_TIMEOUT_US`
 = 2 ms), SysTick delay (iteration cap), SHTC3 (`shtc3_read()`: 6 polls; the app reads once, after
 a kernel-timer or job-step wait), GPADC (SDK `ADC_TIMEOUT`
-loop), e-ink (timer steps; the refresh wait ends at a fixed time, on WF also on the BUSY
-wake-up interrupt if that comes first; A1 looks at BUSY once per 50 ms timer step, 60 times
+loop), e-ink (timer steps; the refresh wait ends at a fixed time, on WF and LN also on the
+BUSY wake-up interrupt if that comes first; A1 looks at BUSY once per 50 ms timer step, 60 times
 at most, then gives the job up). The SDK power-domain wait in
 `periph_init()` (`PER_IS_UP`) and the SDK's SPI flash driver polls are unchanged.
 

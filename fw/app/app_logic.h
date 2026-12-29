@@ -245,7 +245,7 @@ typedef struct {
     uint16_t eink_not_armed;   /* refresh waits with BUSY already high at DRF (fixed wait) */
 } app_diag_t;
 
-/* How an e-ink refresh wait that could use BUSY ended (WF panel, busy_wait on; never the
+/* How an e-ink refresh wait that could use BUSY ended (WF, LN panel, busy_wait on; never the
  * other panel types or the EINK_TEST raw jobs): the DIAG format 4 counters, in this order.
  * On A1 only the second one is used: +1 per update given up because BUSY stayed low. */
 enum {

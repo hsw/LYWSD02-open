@@ -61,9 +61,9 @@ static uint8_t  disp_policy         __SECTION_ZERO("retention_mem_area0"); /* AP
  * as the controller's old plane by every partial) starts all off and survives between
  * updates. The first update after boot is a full refresh, except with the boot-guard hint
  * (a partial from all off, then the full at the end of the window). On panel types LN and
- * A1 the controller itself keeps the old image, and the driver turns a partial into a full
- * refresh whenever that image is not certain: after boot (so the hint comes with a full
- * too) and after a job that did not run to its end. */
+ * A1 the driver turns a partial into a full refresh after boot (so the hint comes with a
+ * full too) and after a job that did not run to its end; A1's controller keeps the old image
+ * by itself. */
 #if !APP_EINK_TEST
 static eink_job_t    eink_job       __SECTION_ZERO("retention_mem_area0");
 #define DISP_JOB     (&eink_job)
@@ -232,8 +232,8 @@ static uint16_t vbat_measure_mv(void)
 }
 
 /* The measurement is split around the e-ink power-up, with no busy wait (the SHTC3 needs
- * up to 12.1 ms). measure_begin() reads the battery ADC while the panel is still off and
- * sends the SHTC3 measure command; measure_end(), at least 20 ms later, reads the sensor
+ * up to 12.1 ms). measure_begin() reads the battery ADC (panel off, unless a job still runs)
+ * and sends the SHTC3 measure command; measure_end(), at least 20 ms later, reads the sensor
  * and publishes every reading at once (advert, GATT, the next frame). If the display job
  * starts right after measure_begin() (the minute tick, the first update), measure_end()
  * runs in the job's step 1, 100 ms after PON while the chip slept, and the frame is
@@ -375,15 +375,15 @@ static void build_frame(uint8_t frame[EINK_FRAME_BYTES])
 static void eink_timer_cb(void);
 static void eink_advance(void);
 
-/* ---- refresh wait on BUSY (panel type WF only) -------------------------------------------
- * After DRF the job step returns the old fixed wait (2.5 s partial, 4.1 s per full pass)
- * and the e-ink timer is set to it, as before: that stays the ceiling. If BUSY (P0_7)
- * reads low then, the controller is running the waveform, and the wake-up controller is
- * armed for BUSY going high as well. The chip stays in extended sleep and wakes once,
- * when the waveform ends (~1.2 s partial, ~2.45 s / ~1.5 s full passes, measured), and
- * the next step (POF) runs at once; the timer is cancelled. If the timer comes first
+/* ---- refresh wait on BUSY (panel types WF and LN) ----------------------------------------
+ * After DRF the job step returns the old fixed wait (WF 2.5 s partial, 4.1 s per full pass;
+ * LN 1.5 s, 3.5 s) and the e-ink timer is set to it, as before: that stays the ceiling. If
+ * BUSY (P0_7) reads low then, the controller is running the waveform, and the wake-up
+ * controller is armed for BUSY going high as well. The chip stays in extended sleep and wakes
+ * once, when the waveform ends (measured on WF: ~1.2 s partial, ~2.45 s / ~1.5 s full passes),
+ * and the next step (POF) runs at once; the timer is cancelled. If the timer comes first
  * (BUSY stuck low, no BUSY), the wake source is disarmed and the step runs as before.
- * One wake per refresh wait either way, as with the fixed wait; no polling.
+ * One wake per refresh wait either way, and one more per glitch that re-arms; no polling.
  * DIAG counts how each such wait ends (app_diag_eink_wait_end): by the BUSY wake, by the
  * timer after arming, or as a fixed wait because BUSY already read high at DRF. A glitch
  * re-arm is part of the same wait; waits BUSY never applies to are not counted.
@@ -481,7 +481,7 @@ static bool display_start(bool force_full)
     eink_pending = 0;
     build_frame(frame);
     full = eink_policy_begin_update(&eink_pol) || force_full;
-    eink_init(NULL);          /* pins -> outputs (driver levels), reset pulse; not LN, A1 */
+    eink_init(NULL);          /* pins -> outputs (driver levels), reset; LN, A1: nothing */
     eink_job_start(DISP_JOB, frame, full);   /* LN, A1: may turn a partial into a full */
     eink_busy = 1;
     eink_schedule(eink_job_step(DISP_JOB));

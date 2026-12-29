@@ -53,7 +53,7 @@
 #define BOARD_EINK_SCL_PORT    2
 #define BOARD_EINK_SCL_PIN     4
 #define BOARD_EINK_BUSY_PORT   0   /* P0_7: input, low = busy; stock reads it on type 6 only,
-                                    * our driver on types 0 and 6 */
+                                    * our driver on types 0, 1 and 6 */
 #define BOARD_EINK_BUSY_PIN    7
 /* panel type 6 "A1": the same pads in other roles (BUSY the same); SCL idles high */
 #define BOARD_EINK_A1_CS_PORT  2

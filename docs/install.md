@@ -173,8 +173,10 @@ through its BTHome integration.
 ## If your display is not WF
 
 The firmware also has code for the display types `LN`, `W2`, `W3` and `A1`. In the emulator the
-updates of `LN` and `A1` are the same as stock's, except that we don't clear the screen at boot and
-don't wait forever for an `A1` display that stays busy. `W2` and `W3` get the sequence that works on
+updates of `LN` and `A1` are the same as stock's, except that we don't clear the screen at boot,
+don't wait forever for an `A1` display that stays busy, and take three changes for `LN` from the
+[battery saver](https://github.com/Rain92/lywsd02-dialog-battery-saver), which runs on a real `LN` clock.
+`W2` and `W3` get the sequence that works on
 `WF`, with stock's own waveforms. **Nobody has tried any of them on a real clock.** The screen may
 stay as it is, show a wrong picture or lose segments. Install only if you can live with that until you
 [go back to stock](#back-to-stock), which needs no screen.
@@ -187,6 +189,7 @@ What to look at, for at least an hour:
 - **The first picture**, about 15 s after the boot. If it has a small digit right of the minutes, a
   second picture without the digit follows about 15 s later.
 - **Minute updates:** do segments turn on but never off, so that old digits stay under the new ones?
+  On `LN` look for the opposite: old segments go, but new ones do not appear.
 - **The full refresh** at :00 and :30: does it clean the picture up?
 - **The picture itself:** is it inverted (light digits on a dark screen), faint or uneven? Are segments
   missing, or lit in the wrong place?

@@ -58,7 +58,7 @@ Type 1 uses the same pins in the same roles. Type 6 uses them in other roles (§
 | SCL (idle low) | **P2_4** | **[C]** |
 | RST (active low) | **P2_2** | **[C]** |
 | P1_1 | output, driven **HIGH** at every reset and never driven low by the type-0 code | **[C]**. Its role is **[?]**: likely the BS1 strap (3-wire SPI select) or a panel enable. It is *not* DC and *not* BUSY. |
-| P0_7 | input, no pull | **[C]**. Stock reads it **only for type 6** (BUSY, active low). **On this WF unit it carries BUSY too [live]:** low from DRF while the waveform runs, high when it is done (timings in §6). Stock type 0 ignores it and waits fixed times; the open firmware ends its refresh waits on it (§6, §9). On types 1, 2 and 3 nobody has measured it **[?]**. |
+| P0_7 | input, no pull | **[C]**. Stock reads it **only for type 6** (BUSY, active low). **On this WF unit it carries BUSY too [live]:** low from DRF while the waveform runs, high when it is done (timings in §6). Stock type 0 ignores it and waits fixed times; the open firmware ends its refresh waits on it (§6, §9). On type 1 another project uses it as BUSY on a real clock (§8), and the open firmware ends its waits on it there too. On types 2 and 3 nobody has measured it **[?]**. |
 
 **Pin configuration.** On every wake-up stock configures P1_1, P1_0, P2_3, P2_4 and P2_2 as `OUTPUT`, driven low, and P0_7 as `INPUT` with no pull. It then pulses reset **[C]**. On a wake from extended sleep the pads are still latched (`PAD_LATCH_EN = 0`) until `periph_init` ends, so the panel sees this pulse only at cold boot; between wakes the pins keep the driven levels they had before sleep **[I: strong]**. All six pins are turned into inputs only once, at boot **[C]**.
 
@@ -182,7 +182,7 @@ A very faint ghost of a large element ("88") can stay after it turns off. It loo
 
 **Controller deep sleep (`07 A5`) [live]**, experiment (8): full refresh then DSLP; partials with reset + `1C` = previous + DSLP after each, stepping "88  " → blank → "  88" → white. Every step was correct and identical to the same sequence without DSLP. A partial without reset while asleep is refused by the test image, as designed. So DSLP + reset + `1C` = previous works.
 
-So either never reset between partials (stock), or write `1C` = the previously displayed frame before `18` after every reset. Both work on a WF clock. The open driver does the second on types 0, 2 and 3, and the first on types 1 and 6 (§9).
+So either never reset between partials (stock), or write `1C` = the previously displayed frame before `18` after every reset. Both work on a WF clock. The open driver does the second on types 0, 1, 2 and 3 (on type 1 with the inverted frame and pad `80`), and the first on type 6 (§9).
 
 Polarity: frame bit **1 = black (segment on)** **[live]**, experiment (5) step 1.
 
@@ -196,7 +196,7 @@ P0_7 sampled every 50 ms from DRF (experiment (9), `SAMPLE` flag; full refresh m
 | full, pass 1 (LUT A) | ~2.45 s | 4.1 s |
 | full, pass 2 (LUT B) | ~1.5 s | 4.1 s |
 
-With the fixed waits the panel was powered (between PON and POF) about twice as long as the waveform needs. On type 0 the open firmware now sends POF as soon as P0_7 goes high, keeping the fixed time as the ceiling: the wake-up controller is armed for BUSY high after DRF, so the chip sleeps and wakes once at the end of the waveform, no polling (`docs/behaviour.md` "Refresh wait on BUSY"). Open: run-to-run spread and cold-room times; the ceiling covers a slower waveform.
+With the fixed waits the panel was powered (between PON and POF) about twice as long as the waveform needs. On types 0 and 1 the open firmware now sends POF as soon as P0_7 goes high, keeping the fixed time as the ceiling: if P0_7 reads low right after DRF, the wake-up controller is armed for it going high, so the chip sleeps and wakes once at the end of the waveform, no polling. If it already reads high, nothing is armed and POF comes after the fixed time (`docs/behaviour.md` "Refresh wait on BUSY"). Open: run-to-run spread and cold-room times; the ceiling covers a slower waveform.
 
 ### Full refresh
 
@@ -274,12 +274,12 @@ Panel FPC marking: **`DEP0192 R…`** on our `EINK: WF` unit and on a photograph
 
 ## 8. Panel types 1 (LN) and 6 (A1)
 
-Words, resets and timer waits below are what stock puts on the pins in the emulator, and the open driver gives the same trace **[E]**. **No LN or A1 clock has run the open driver.** What a command means is **[I]**.
+Words, resets and timer waits below are what stock puts on the pins in the emulator, and the open driver gives the same trace **[E]**, on LN with the three differences in §9. **No LN or A1 clock has run the open driver.** What a command means is **[I]**.
 
 Common to both:
 
 - Stock does not reset the controller between updates. As on type 0 (§2), the pulse it gives at every wake-up is hidden by the pad latch **[I: strong]**.
-- So the controller has to keep the old image by itself, as in run A of §6. That it does so on these panels is an assumption **[I]**.
+- So the controller has to keep the old image by itself, as in run A of §6. On A1 that is an assumption **[I]**. On LN the battery saver project reports it from a real clock, and also that the image can get lost (see below). Our driver relies on it on A1 only.
 
 ### Type 1, LN
 
@@ -306,7 +306,14 @@ Same pins, bus and framing as type 0 (§2, §3). Stock does not read BUSY. On th
 4. Pass 2: the partial block again, `00` to `12`. No POF, reset or PON before it.
 5. Wait **100 ms**, `02[03]`, wait 100 ms.
 
-The total is about 3.8 s. POF follows the second `12` after 100 ms, although the same block gets 1.5 s in a partial. Why, and what the glass shows then, is **[?]**.
+The total is about 3.8 s. POF follows the second `12` after 100 ms, although the same block takes about 1.2 to 1.3 s (see below). [lywsd02-dialog-battery-saver](https://github.com/Rain92/lywsd02-dialog-battery-saver) reports from a real LN clock that the busy controller ignores that POF. Stock marks the picture as changed when it starts a full refresh, so its next one-second tick draws the picture once more, and the POF of that partial comes in time **[C]**.
+
+**Reported by the same project from an LN clock** (its `TECHNICAL.md` and `da14585/hooks.c`):
+
+- P0_7 is BUSY here too, low = busy, and switching the panel off as soon as it goes high works. We found no measured times in it: its simulation uses 1.2 s for a partial, an estimate from the frame count in its code gives 1.3 s for stock's table, and for the full block the code starts to look at BUSY after 2.9 s.
+- With stock at 2.3 V the controller made one more update, then ignored all others, also for two minutes at 3 V again, until the reset of the next full refresh. With a reset, PON and `1C[~previous frame, 80]` before every update all pictures were right down to 2.1 V.
+- Once, after a gap in the supply that the clock slept through, the controller had lost the old image: then segments turn off, but none turns on until the next full refresh.
+- One full block with the new frame, then POF, is enough for a full refresh.
 
 Stock has a second set of partial tables for the faster updates it makes while connected. The open driver does not use it, and it is not in this repository.
 
@@ -358,16 +365,18 @@ What it does on each panel type:
 | seen on a real clock | yes | **no** | **no** | **no** |
 | segment map | WF | WF | own | own |
 | waveforms | own set | own set each | own tables | none sent |
-| sequence | stock's (§6), plus a reset and `1C[prev]` | as WF | stock's (§8) | stock's (§8) |
-| reset | before every update | before every update | at boot and before a full refresh | at boot and before a full refresh |
+| sequence | stock's (§6), plus a reset and `1C[prev]` | as WF | stock's (§8), plus a reset and `1C[~prev]`; a full without pass 2 | stock's (§8) |
+| reset | before every update | before every update | before every update | at boot and before a full refresh |
 | pins between updates | inputs | inputs | driven, as stock | driven, as stock |
 | first update after boot | what the caller asks for | what the caller asks for | always a full refresh | always a full refresh |
-| refresh wait, partial | until BUSY is high, at most 2.5 s | 2.5 s | 1.5 s | 1.5 s, then BUSY must be high |
-| refresh wait, full (pass 1 / 2) | until BUSY is high, at most 4.1 s each | 4.1 s each | 3.5 s / 100 ms | 2.0 s / 1.5 s, then BUSY must be high |
+| refresh wait, partial | until BUSY goes high, at most 2.5 s | 2.5 s | until BUSY goes high, at most 1.5 s | 1.5 s, then BUSY must be high |
+| refresh wait, full (pass 1 / 2) | until BUSY goes high, at most 4.1 s each | 4.1 s each | until BUSY goes high, at most 3.5 s (one pass) | 2.0 s / 1.5 s, then BUSY must be high |
 
-**Early end of the refresh wait: WF only.** BUSY was measured on a WF clock (§6). On W2, W3 and LN it has not been measured, so the driver does not read it there and keeps stock's fixed waits.
+**Early end of the refresh wait: WF and LN.** BUSY was measured on a WF clock (§6), and the battery saver uses it on an LN clock (§8). It looks at the line only near the end of the expected time, while our driver trusts it from the start of the refresh, as on WF. If BUSY already reads high right after `12`, the driver does not wait for it: the wait takes the longest time in the table. On W2 and W3 it has not been measured, so the driver does not read it there and keeps stock's fixed waits.
 
-**LN and A1 are not reset between updates**, because no way is known to give A1 its old image back, and on LN this gives stock's trace. The driver tracks whether the old image in the controller is certain. It is not after boot, nor after a job that did not reach its end. The next job is then a full refresh, whatever the caller asked for.
+**A1 is not reset between updates**, because no way is known to give it its old image back. LN is, unlike in stock, because without a reset its controller gets stuck on weak cells (§8).
+
+**On LN and A1 the driver tracks whether the last job reached its end.** After boot, or after a job that did not, the next job is a full refresh, whatever the caller asked for.
 
 **BUSY on A1.** The driver needs BUSY high at two places before each image and before each power-down. While it is low, the driver tries again every 50 ms, 60 times at most (3 s) at each place. Then it gives the job up **without a power-down** (`eink_job_gave_up()`; DIAG counts it), and the next job is a full refresh, which starts with a reset. Stock would wait forever before an image, and would skip the power-down after one look.
 
@@ -387,8 +396,9 @@ Build check (docker `lywsd02-build`): `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb
 - Humidity is clamped to 99 (stock renders 100 as blank+'0').
 - A full refresh uses the given frame, not the shadow.
 - Types 0/2/3: reset + PON is done inside the partial job (stock does not reset between partials, §6).
-- Type 0: the refresh wait after DRF ends when BUSY (P0_7) goes high (wake-up controller, app side), with stock's fixed 2.5 s / 4.1 s as the ceiling; `eink_job_wait_on_busy()` says when a wait may end early (WF only, BUSY low at DRF).
+- Types 0 and 1: the refresh wait after DRF ends when BUSY (P0_7) goes high (wake-up controller, app side), with stock's fixed waits as the ceiling (2.5 s / 4.1 s, LN 1.5 s / 3.5 s); `eink_job_wait_on_busy()` says when a wait may end early (WF and LN, BUSY low at DRF).
 - Types 0/2/3: because of that reset, every partial first writes `1C[prev×17, FF]`, the frame the driver last sent to the panel, before `18[frame×17, FF]` (§6, partial-update model, variant E). `eink_job_t.prev` lives with the job in retention RAM, starts as all-off at cold boot, and is updated right after each partial's DRF and after a full refresh's second DRF.
+- Type 1: a reset before every partial, with `1C[~prev×17, 80]` before `18`, and a full refresh without the second pass (§8, as in [lywsd02-dialog-battery-saver](https://github.com/Rain92/lywsd02-dialog-battery-saver)).
 - Type 6: the bounded BUSY wait described above.
 
 ---
@@ -402,8 +412,8 @@ Build check (docker `lywsd02-build`): `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb
 | P1_1 role (BS1 vs enable) | Probe P1_1 with a meter during sleep, or drive it low on a dev unit and see whether the bus still works. |
 | ~~Whether P0_7 carries type-0 BUSY~~ | **Resolved [live]:** yes, low during the waveform (§2, §6). Open: run-to-run spread and temperature dependence of the times. |
 | Actual bus speed and delays on hardware | A logic analyser on P1_0/P2_3/P2_4 during a stock minute update. This also validates the whole command trace in §6 against `test_render.c`. |
-| Whether LN, W2, W3 and A1 panels show the right picture | A clock with that panel: see [`install.md`](install.md#if-your-display-is-not-wf). Watch for segments that turn on but never off (the old image was lost), an inverted or faint picture, and missing segments. |
-| BUSY on LN, W2 and W3; refresh times of A1 | P0_7 sampled during a refresh on such a clock. On W2 and W3 the `SAMPLE` flag of the e-ink test image does it (as in experiment (9)); that image refuses test jobs on LN and A1. |
+| Whether LN, W2, W3 and A1 panels show the right picture | A clock with that panel: see [`install.md`](install.md#if-your-display-is-not-wf). Watch for segments that turn on but never off (the old image was lost; on LN the opposite: old segments go, new ones do not appear), an inverted or faint picture, and missing segments. |
+| BUSY on W2 and W3, and on LN with our driver (DIAG bytes 28..33); refresh times of A1 | P0_7 sampled during a refresh on such a clock. On W2 and W3 the `SAMPLE` flag of the e-ink test image does it (as in experiment (9)); that image refuses test jobs on LN and A1. |
 | ~~Exact controller part~~ (type 0) | **Mostly resolved [I: strong]:** UltraChip UC8119(C) or compatible (§1). To confirm: the COG chip marking under a microscope, or the datasheet from UltraChip. Open: the exact bits of `0x15` (VCOM/timing) and `0x03`, and the PLL → frame-rate map. |
 | ~~Pad-byte meaning~~ | **Resolved [live]:** no visible effect, experiment (7) (§6, pad byte). |
 | ~~How a partial knows the old state~~ | **Resolved [live]:** the controller keeps it and updates it itself; a reset wipes it (§6, partial-update model). |

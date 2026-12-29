@@ -704,13 +704,22 @@ static void test_bus(eink_panel_t panel, int set)
         printf("  ^ bus test of type %d\n", (int)panel);
 }
 
-/* ---- LN and A1: stock's own sequences, no reset between updates ---- */
+/* ---- LN and A1: stock's own words; LN with a reset and the old image before every partial
+ * and one pass in a full, A1 with no reset between updates ---- */
 /* Expected trace of a job: words, both edges of a reset pulse, busy-waits (T_DELAY) and,
  * after each step, its wait (T_MS). */
 static uint16_t exp_tr[512];
 static int n_exp;
 static bool exp_lost;               /* the job gives up on BUSY (A1): nothing after that */
-typedef void expect_fn(const uint8_t *f, bool full);     /* fills the three above */
+static uint8_t exp_prev[EINK_FRAME_BYTES];      /* the frame shown before the job */
+
+/* What the keep_*() helpers have to know about the panel. */
+typedef struct {
+    void (*expect)(const uint8_t *f, bool full);        /* fills exp_tr, n_exp, exp_lost */
+    int partial_resets;             /* a full has one on both */
+    int full_steps;                 /* a partial has 4 on both */
+    bool busy_ends_wait;            /* BUSY may end the refresh wait, see test_busy_gate() */
+} keep_t;
 
 static int a1_busy_at = -1, a1_busy_n;   /* BUSY low at check a1_busy_at (0-based), n times */
 
@@ -736,41 +745,34 @@ static void ln_put_plane(uint8_t reg, const uint8_t *f)      /* 0 = black, pad 8
     exp_tr[n_exp++] = D(0x80);
 }
 
-static void ln_put_partial_block(const uint8_t *f)
-{
-    EXP_PUT(C(0x00), D(0x0F), C(0x01), D(0x46), D(0x46), C(0x03), D(0x06),
-           C(0x15), D(0x00), D(0x87), D(0x00), C(0x30), D(0x07));
-    ln_put_table(0x20, 0);
-    ln_put_table(0x23, 1);
-    ln_put_table(0x24, 2);
-    ln_put_table(0x25, 3);
-    ln_put_table(0x26, 4);
-    ln_put_plane(0x18, f);
-    EXP_PUT(C(0x12));
-}
-
 static void ln_expect(const uint8_t *f, bool full)
 {
     n_exp = 0;
     exp_lost = false;
+    EXP_PUT(T_RST_LOW, T_RESET, C(0x04), T_MS + 100, C(0x00), D(0x0F), C(0x01), D(0x46), D(0x46));
     if (full) {
-        EXP_PUT(T_RST_LOW, T_RESET, C(0x04), T_MS + 100, C(0x00), D(0x0F), C(0x01), D(0x46), D(0x46),
-               C(0x03), D(0x00), C(0x30), D(0x05), C(0x30), D(0x07));
+        EXP_PUT(C(0x03), D(0x00), C(0x30), D(0x05), C(0x30), D(0x07));
         ln_put_table(0x20, 5);
         ln_put_table(0x23, 6);
         ln_put_table(0x26, 7);
         ln_put_plane(0x18, f);
         ln_put_plane(0x1C, f);
         EXP_PUT(C(0x12), T_MS + 3500);
-        ln_put_partial_block(f);
-        EXP_PUT(T_MS + 100);
     } else {
-        EXP_PUT(C(0x04), T_MS + 100);
-        ln_put_partial_block(f);
-        EXP_PUT(T_MS + 1500);
+        EXP_PUT(C(0x03), D(0x06), C(0x15), D(0x00), D(0x87), D(0x00), C(0x30), D(0x07));
+        ln_put_table(0x20, 0);
+        ln_put_table(0x23, 1);
+        ln_put_table(0x24, 2);
+        ln_put_table(0x25, 3);
+        ln_put_table(0x26, 4);
+        ln_put_plane(0x1C, exp_prev);
+        ln_put_plane(0x18, f);
+        EXP_PUT(C(0x12), T_MS + 1500);
     }
     EXP_PUT(C(0x02), D(0x03), T_MS + 100);
 }
+
+static const keep_t keep_ln = { ln_expect, 1, 4, true };
 
 /* One update as the app does it: eink_init(NULL), start, at most max_steps steps, release.
  * Returns the last step's wait (0 = the job has ended). BUSY is low as a1_busy_at / a1_busy_n
@@ -779,6 +781,7 @@ static void ln_expect(const uint8_t *f, bool full)
 static uint32_t keep_update(eink_job_t *j, const uint8_t *f, bool full, int max_steps)
 {
     uint32_t ms = 1;
+    memcpy(exp_prev, j->prev, sizeof exp_prev);
     n_trace = 0; rst_falls = 0; delay_us_sum = 0;
     busy_reads = 0; busy_low_at = a1_busy_at; busy_low_n = a1_busy_n;
     CHECK(eink_init(NULL) == 0, "init before an update");
@@ -789,13 +792,13 @@ static uint32_t keep_update(eink_job_t *j, const uint8_t *f, bool full, int max_
 }
 
 static void keep_check(const char *what, const eink_job_t *j, const uint8_t *f, bool full,
-                       expect_fn *expect)
+                       const keep_t *panel)
 {
     int i;
-    expect(f, full);
+    panel->expect(f, full);
     CHECK((j->full != 0) == full, "%s: full %d", what, j->full);
     CHECK(eink_job_gave_up(j) == exp_lost, "%s: gave up %d", what, eink_job_gave_up(j));
-    CHECK(rst_falls == (full ? 1 : 0), "%s: %d RST falling edges", what, rst_falls);
+    CHECK(rst_falls == (full ? 1 : panel->partial_resets), "%s: %d RST falling edges", what, rst_falls);
     CHECK(n_trace == n_exp, "%s: %d trace entries, expected %d", what, n_trace, n_exp);
     for (i = 0; i < n_trace && i < n_exp; i++)
         if (trace[i] != exp_tr[i]) {
@@ -809,24 +812,24 @@ static void keep_check(const char *what, const eink_job_t *j, const uint8_t *f, 
 
 /* A job that has to end, checked. */
 static void keep_run(const char *what, eink_job_t *j, const uint8_t *f, bool ask_full, bool full,
-                     expect_fn *expect)
+                     const keep_t *panel)
 {
     CHECK(keep_update(j, f, ask_full, 16) == 0, "%s: does not end", what);
-    keep_check(what, j, f, full, expect);
+    keep_check(what, j, f, full, panel);
 }
 
 /* A job lost after k steps: the next one is a full refresh, whatever was asked for; once
  * that one has ended, partials are possible again. */
 static void keep_lost_jobs(eink_job_t *j, const uint8_t *f1, const uint8_t *f2, const uint8_t *f3,
-                           expect_fn *expect)
+                           const keep_t *panel)
 {
     int full, k;
     for (full = 0; full < 2; full++)
-        for (k = 0; k < (full ? 5 : 4); k++) {
+        for (k = 0; k < (full ? panel->full_steps : 4); k++) {
             CHECK(keep_update(j, f1, full != 0, k) != 0, "a job of %d steps ended", k);
             CHECK(!eink_job_gave_up(j), "a lost job is not one given up");
-            keep_run("job after a lost one", j, f2, false, true, expect);
-            keep_run("partial after the repair", j, f3, false, false, expect);
+            keep_run("job after a lost one", j, f2, false, true, panel);
+            keep_run("partial after the repair", j, f3, false, false, panel);
         }
 }
 
@@ -844,13 +847,13 @@ static void keep_frames(const char *name, uint8_t *f1, uint8_t *f2, uint8_t *f3)
 }
 
 /* One job step by step: a late render is taken until the frame's first write (step 1), the
- * step prev_step (0-based) sets prev, BUSY never shortens a wait, and stepping the ended job
- * sends nothing. The frame shown is f2; the job's words are left in trace[]. */
+ * step prev_step (0-based) sets prev, BUSY shortens no wait of A1 (LN: test_busy_gate()), and
+ * stepping the ended job sends nothing. The frame shown is f2; the job's words are left in trace[]. */
 static void keep_late_render(const char *name, eink_job_t *j, const uint8_t *f1, const uint8_t *f2,
-                             const uint8_t *f3, bool full, int prev_step)
+                             const uint8_t *f3, bool full, int prev_step, const keep_t *panel)
 {
     uint8_t old[EINK_FRAME_BYTES];
-    int k, n = full ? 5 : 4;
+    int k, n = full ? panel->full_steps : 4;
 
     memcpy(old, j->prev, sizeof old);
     n_trace = 0;
@@ -859,7 +862,8 @@ static void keep_late_render(const char *name, eink_job_t *j, const uint8_t *f1,
     for (k = 0; k < n; k++) {
         uint32_t ms = eink_job_step(j);
         CHECK((ms == 0) == (k == n - 1), "%s: %d steps, ended at %d", name, n, k);
-        CHECK(!eink_job_wait_on_busy(j) && !eink_job_busy_applies(j), "%s: no early end", name);
+        if (!panel->busy_ends_wait)
+            CHECK(!eink_job_wait_on_busy(j) && !eink_job_busy_applies(j), "%s: BUSY used, step %d", name, k);
         CHECK(eink_job_frame_unsent(j) == (k == 0), "%s: frame unsent after step %d", name, k);
         CHECK(eink_job_set_frame(j, k == 0 ? f2 : f3) == (k == 0), "%s: late render, step %d", name, k);
         CHECK(memcmp(j->prev, k < prev_step ? old : f2, sizeof old) == 0, "%s: prev after step %d",
@@ -870,9 +874,10 @@ static void keep_late_render(const char *name, eink_job_t *j, const uint8_t *f1,
           "%s: nothing after the end", name);
 }
 
-/* The blocking wrappers take the same path: a full first, then a partial without a reset. */
+/* The blocking wrappers take the same path: a full first, then a partial. */
 static void keep_wrappers(const char *name, const eink_config_t *cfg, const uint8_t *f1,
-                          const uint8_t *f2, uint32_t full_ms, uint32_t partial_ms)
+                          const uint8_t *f2, uint32_t full_ms, uint32_t partial_ms,
+                          const keep_t *panel)
 {
     CHECK(eink_init(cfg) == 0, "%s: init, wrappers", name);
     n_trace = 0; total_ms = 0;
@@ -880,8 +885,8 @@ static void keep_wrappers(const char *name, const eink_config_t *cfg, const uint
     CHECK(total_ms == full_ms, "%s: first blocking update %u ms", name, (unsigned)total_ms);
     n_trace = 0; total_ms = 0; rst_falls = 0;
     eink_update(f2, false);
-    CHECK(total_ms == partial_ms && rst_falls == 0, "%s: blocking partial %u ms, %d resets", name,
-          (unsigned)total_ms, rst_falls);
+    CHECK(total_ms == partial_ms && rst_falls == panel->partial_resets,
+          "%s: blocking partial %u ms, %d resets", name, (unsigned)total_ms, rst_falls);
 }
 
 static void test_ln(void)
@@ -905,13 +910,13 @@ static void test_ln(void)
 
     /* the first job is a full refresh although a partial is asked for, then partials */
     memset(&j, 0, sizeof j);
-    keep_run("LN first job", &j, f1, false, true, ln_expect);
+    keep_run("LN first job", &j, f1, false, true, &keep_ln);
     CHECK(busy_reads == 0, "LN full: BUSY read %d times", busy_reads);
-    keep_run("LN partial", &j, f2, false, false, ln_expect);
+    keep_run("LN partial", &j, f2, false, false, &keep_ln);
     CHECK(busy_reads == 0, "LN partial: BUSY read %d times", busy_reads);
-    keep_run("LN second partial", &j, f1, false, false, ln_expect);
-    keep_run("LN full", &j, f3, true, true, ln_expect);
-    keep_run("LN partial after a full", &j, f2, false, false, ln_expect);
+    keep_run("LN second partial", &j, f1, false, false, &keep_ln);
+    keep_run("LN full", &j, f3, true, true, &keep_ln);
+    keep_run("LN partial after a full", &j, f2, false, false, &keep_ln);
 
     /* between updates: idle levels stay driven */
     for (i = 0; i < 3; i++)
@@ -919,21 +924,17 @@ static void test_ln(void)
     CHECK(!lvl[BOARD_EINK_SCL_PORT][BOARD_EINK_SCL_PIN], "LN: SCL low after an update");
     CHECK(!sda_in, "LN: SDA stays an output");
 
-    keep_lost_jobs(&j, f1, f2, f3, ln_expect);
+    keep_lost_jobs(&j, f1, f2, f3, &keep_ln);
     /* a new configuration also starts with a full */
     CHECK(eink_init(&cfg) == 0, "LN: init again");
-    keep_run("LN first job after init", &j, f1, false, true, ln_expect);
+    keep_run("LN first job after init", &j, f1, false, true, &keep_ln);
 
     for (full = 0; full < 2; full++) {
-        int planes = 0;
-        keep_late_render("LN", &j, f1, f2, f3, full != 0, full ? 2 : 1);
-        for (i = 0; i + 18 < n_trace; i++) {            /* the late frame in both writes */
-            if (trace[i] != C(0x18)) continue;
-            CHECK(trace[i + 1] == D((uint8_t)~f2[0]) && trace[i + 17] == D((uint8_t)~f2[16]),
-                  "LN: late frame, write %d", planes + 1);
-            planes++;
-        }
-        CHECK(planes == (full ? 2 : 1), "LN: %d writes of the late frame", planes);
+        keep_late_render("LN", &j, f1, f2, f3, full != 0, 1, &keep_ln);
+        for (i = 0; i < n_trace && trace[i] != C(0x18); i++) { }    /* the late frame is what it sends */
+        CHECK(i + 18 < n_trace && trace[i + 1] == D((uint8_t)~f2[0]) &&
+              trace[i + 17] == D((uint8_t)~f2[16]), "LN: late frame");
+        while (++i < n_trace) CHECK(trace[i] != C(0x18), "LN: the frame is sent twice");
     }
     /* stepping an ended job does not vouch for one started and lost meanwhile */
     {
@@ -941,10 +942,10 @@ static void test_ln(void)
         memset(&lost, 0, sizeof lost);
         eink_job_start(&lost, f1, false);
         CHECK(eink_job_step(&j) == 0, "LN: an ended job stepped again");
-        keep_run("LN after an ended job was stepped", &j, f2, false, true, ln_expect);
+        keep_run("LN after an ended job was stepped", &j, f2, false, true, &keep_ln);
     }
 
-    keep_wrappers("LN", &cfg, f1, f2, 100 + 3500 + 100 + 100, 100 + 1500 + 100);
+    keep_wrappers("LN", &cfg, f1, f2, 100 + 3500 + 100, 100 + 1500 + 100, &keep_ln);
 
     check_reset_times("LN");
     trace_delays = false;
@@ -1026,6 +1027,8 @@ static void a1_expect(const uint8_t *f, bool full)
     EXP_PUT(T_MS + 100);
 }
 
+static const keep_t keep_a1 = { a1_expect, 0, 5, false };
+
 /* BUSY low at one check of a job, n times */
 static void a1_busy_case(eink_job_t *j, const uint8_t *shown, const uint8_t *f, const uint8_t *next,
                          bool full, int at, int n)
@@ -1039,7 +1042,7 @@ static void a1_busy_case(eink_job_t *j, const uint8_t *shown, const uint8_t *f, 
     a1_busy_at = at; a1_busy_n = n;
     snprintf(what, sizeof what, "A1 %s, BUSY low %d x at check %d", full ? "full" : "partial", n, at);
     CHECK(keep_update(j, f, full, 200) == 0, "%s: does not end", what);
-    keep_check(what, j, f, full, a1_expect);
+    keep_check(what, j, f, full, &keep_a1);
     CHECK(exp_lost == (n > A1_POLL_MAX), "%s: the case does not reach the check", what);
     if (exp_lost) CHECK(memcmp(j->prev, old, sizeof old) == 0, "%s: prev changed", what);
     CHECK(!eink_job_frame_unsent(j), "%s: phase after the end", what);
@@ -1047,7 +1050,7 @@ static void a1_busy_case(eink_job_t *j, const uint8_t *shown, const uint8_t *f, 
     CHECK(eink_job_step(j) == 0 && n_trace == 0, "%s: stepped after the end", what);
     a1_busy_at = -1; a1_busy_n = 0;
     keep_run(n > A1_POLL_MAX ? "A1 job after one given up" : "A1 partial after a late BUSY", j, next,
-             false, n > A1_POLL_MAX, a1_expect);
+             false, n > A1_POLL_MAX, &keep_a1);
 }
 
 /* The stub on A1's pins, BUSY high, and the panel configured (its reset pulse in trace[]). */
@@ -1095,12 +1098,12 @@ static void test_a1(void)
 
     /* the first job is a full refresh although a partial is asked for, then partials */
     memset(&j, 0, sizeof j);
-    keep_run("A1 first job", &j, f1, false, true, a1_expect);
+    keep_run("A1 first job", &j, f1, false, true, &keep_a1);
     CHECK(busy_reads == 6, "A1 full: BUSY read %d times", busy_reads);
-    keep_run("A1 partial", &j, f2, false, false, a1_expect);
+    keep_run("A1 partial", &j, f2, false, false, &keep_a1);
     CHECK(busy_reads == 3, "A1 partial: BUSY read %d times", busy_reads);
-    keep_run("A1 full", &j, f3, true, true, a1_expect);
-    keep_run("A1 partial after a full", &j, f1, false, false, a1_expect);
+    keep_run("A1 full", &j, f3, true, true, &keep_a1);
+    keep_run("A1 partial after a full", &j, f1, false, false, &keep_a1);
     {   /* the image bytes of 12:34 / 20.1 C / 58 % once more, written out */
         static const uint16_t img[] = { C(0xA8), D(0xDD), D(0x7F), D(0xBE), D(0x7B), D(0x70),
             D(0x33), D(0xD8), D(0x37), D(0x7E), D(0x1A), D(0), D(0), D(0), D(0), D(0), D(0), C(0xAB) };
@@ -1117,12 +1120,12 @@ static void test_a1(void)
     CHECK(n_trace == 3 && trace[0] == C(0xAE) && trace[1] == C(0x28) && trace[2] == C(0xAD),
           "A1: eink_power_off");
 
-    keep_lost_jobs(&j, f1, f2, f3, a1_expect);
+    keep_lost_jobs(&j, f1, f2, f3, &keep_a1);
 
     for (full = 0; full < 2; full++)
-        keep_late_render("A1", &j, f1, f2, f3, full != 0, full ? 3 : 2);
+        keep_late_render("A1", &j, f1, f2, f3, full != 0, full ? 3 : 2, &keep_a1);
 
-    keep_wrappers("A1", &cfg, f1, f2, 100 + 2000 + 1500 + 100, 100 + 1500 + 100);
+    keep_wrappers("A1", &cfg, f1, f2, 100 + 2000 + 1500 + 100, 100 + 1500 + 100, &keep_a1);
     a1_leave();
 }
 
@@ -1155,7 +1158,7 @@ static void a1_busy_late_render(eink_job_t *j, const uint8_t *f1, const uint8_t 
             }
             rst_falls = full ? 1 : 0;
             a1_busy_at = k; a1_busy_n = 3;
-            keep_check("A1 late render during a BUSY wait", j, f2, full != 0, a1_expect);
+            keep_check("A1 late render during a BUSY wait", j, f2, full != 0, &keep_a1);
             a1_busy_at = -1; a1_busy_n = 0;
         }
     /* prev waits for the power-down, too */
@@ -1740,7 +1743,7 @@ static void test_policy(void)
 }
 
 /* BUSY wait gate: eink_job_wait_on_busy() only right after a DRF step, only with BUSY low,
- * busy_wait on and panel WF; eink_job_busy_applies() the same without the BUSY level; the
+ * busy_wait on and panel WF or LN; eink_job_busy_applies() the same without the BUSY level; the
  * returned waits (the ceilings) are unchanged. */
 static void test_busy_gate(void)
 {
@@ -1816,6 +1819,31 @@ static void test_busy_gate(void)
         } while (ms != 0 && n < 7);
         CHECK(ms == 0 && n == (full ? 7 : 4), "type %d: %d steps", (int)panel, n);
         CHECK(busy_reads == 0, "type %d: BUSY read %d times", (int)panel, busy_reads);
+    }
+    /* LN: one refresh wait in a partial and in a full, with its own ceilings; k & 2: busy_wait off */
+    for (k = 0; k < 4; k++) {
+        bool full = (k & 1) != 0, on = (k & 2) == 0;
+        int n;
+        eink_default_config(&cfg, EINK_PANEL_LN);
+        cfg.busy_wait = on;
+        CHECK(eink_init(&cfg) == 0, "init LN");
+        if (!full) run_job(&j, f, true);    /* the first job is a full: let it end */
+        eink_job_start(&j, f, full);
+        for (n = 0; n < 4; n++) {
+            *busy = false;
+            ms = eink_job_step(&j);
+            CHECK(eink_job_in_refresh(&j) == (n == 1) && eink_job_wait_on_busy(&j) == (on && n == 1),
+                  "LN full %d, busy_wait %d: BUSY wait only after DRF (step %d)", full, on, n);
+            CHECK(eink_job_busy_applies(&j) == (on && n == 1),
+                  "LN full %d, busy_wait %d: BUSY applies only after DRF (step %d)", full, on, n);
+            if (n == 1) {
+                CHECK(ms == (full ? 3500u : 1500u), "LN full %d: ceiling %u", full, (unsigned)ms);
+                *busy = true;
+                CHECK(!eink_job_wait_on_busy(&j) && eink_job_busy_applies(&j) == on,
+                      "LN full %d, busy_wait %d: BUSY high at DRF: fixed wait, counted if on", full, on);
+            }
+        }
+        CHECK(ms == 0, "LN full %d: 4 steps", full);
     }
     eink_default_config(&cfg, EINK_PANEL_WF);
     CHECK(eink_init(&cfg) == 0, "re-init WF");

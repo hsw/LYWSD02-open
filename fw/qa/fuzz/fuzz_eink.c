@@ -6,11 +6,11 @@
  *   E3  the temperature cells read back as the input (0.1 degC / degF truncated) for
  *       every value the 3.5-digit field can show (-9.9 .. 199.9), 'L' below -9.9;
  *   E4  a partial / full job sends exactly the frame (resp. its inverse) as data planes
- *       and always ends with power-off; every bus word has 9 bits; on LN both planes are
- *       inverted, no old plane is sent, a job after an unfinished one is a full refresh,
- *       and only a full resets the panel; A1 (its own pin roles and words) likewise, with
- *       the image least significant bit first, and a BUSY line that stays low for a while
- *       or for good only delays or ends the job;
+ *       with one refresh per pass and always ends with power-off; every bus word has 9 bits;
+ *       on LN all planes are inverted, a full has one pass, a job after an unfinished one is a
+ *       full refresh, and every job resets the panel once; A1 (its own pin roles and words)
+ *       sends no old plane and the image least significant bit first, only a full resets it,
+ *       and a BUSY line that stays low for a while or for good only delays or ends the job;
  *   E5  the refresh policy never divides by zero and forces a full refresh at :00/:30. */
 #include "fuzz_common.h"
 #include "hal.h"
@@ -116,26 +116,31 @@ static void check_uc_words(const uint8_t frame[EINK_FRAME_BYTES], const uint8_t 
                            bool full, bool ln)
 {
     uint8_t plane[EINK_FRAME_BYTES];
-    unsigned j;
+    unsigned j, refreshes = 0;
 
-    if (ln) {
+    for (j = 0; j < n_words; j++)
+        refreshes += words[j] == 0x012;
+    QA_CHECK(refreshes == (full && !ln ? 2u : 1u), "%u refreshes", refreshes);
+    if (ln)
+        QA_CHECK(n_resets == 1u, "LN: %u resets", n_resets);
+    if (ln || !full) {
         uint8_t old[EINK_FRAME_BYTES];
-        QA_CHECK(n_resets == (full ? 1u : 0u), "LN: %u resets", n_resets);
-        QA_CHECK((plane_after(0x1C, 0, old) == 0) == full, "LN: 0x1C only in a full");
-    } else if (!full) {
-        uint8_t old[EINK_FRAME_BYTES];
-        QA_CHECK(plane_after(0x1C, 0, old) == 0 && memcmp(old, prev, sizeof(old)) == 0,
-                 "partial: 0x1C plane != prev");
+        const uint8_t *want = full ? frame : prev;
+        QA_CHECK(plane_after(0x1C, 0, old) == 0, "no 0x1C plane");
+        for (j = 0; j < EINK_FRAME_BYTES; j++)
+            QA_CHECK(old[j] == (uint8_t)(ln ? ~want[j] : want[j]), "0x1C plane byte %u", j);
     }
     QA_CHECK(n_words >= 2 && words[n_words - 2] == 0x002 && words[n_words - 1] == 0x103,
              "job does not end with POF");
     QA_CHECK(plane_after(0x18, 0, plane) == 0, "no 0x18 plane");
     for (j = 0; j < EINK_FRAME_BYTES; j++)
         QA_CHECK(plane[j] == (uint8_t)(full || ln ? ~frame[j] : frame[j]), "plane byte %u", j);
-    if (full) {
+    if (ln) {
+        QA_CHECK(plane_after(0x18, 1, plane) != 0, "LN: a second pass");
+    } else if (full) {
         QA_CHECK(plane_after(0x18, 1, plane) == 0, "no second pass plane");
         for (j = 0; j < EINK_FRAME_BYTES; j++)
-            QA_CHECK(plane[j] == (uint8_t)(ln ? ~frame[j] : frame[j]), "second pass byte %u", j);
+            QA_CHECK(plane[j] == frame[j], "second pass byte %u", j);
     }
 }
 
@@ -277,8 +282,10 @@ static void fuzz_job(qa_rd_t *r, const uint8_t raw[EINK_STATE_BYTES])
     QA_CHECK(memcmp(job.prev, shown, sizeof(shown)) == 0, "eink_job_start touched prev");
     while (eink_job_step(&job) != 0) {
         QA_CHECK(++steps < (a1 ? 16u + A1_POLLS : 16u), "job does not terminate");
-        QA_CHECK(cfg.panel == EINK_PANEL_WF || !eink_job_wait_on_busy(&job),
-                 "BUSY wait on type %d", (int)cfg.panel);
+        /* BUSY is low here on every type but A1: it may end the waits after a DRF, no other */
+        QA_CHECK(eink_job_wait_on_busy(&job) == ((cfg.panel == EINK_PANEL_WF || ln) &&
+                 (job.step == 2u || (full && !ln && job.step == 5u))),
+                 "type %d: BUSY wait, step %d", (int)cfg.panel, job.step);
     }
     QA_CHECK(memcmp(job.prev, lost_job ? shown : frame, sizeof(job.prev)) == 0,
              "prev after the job");

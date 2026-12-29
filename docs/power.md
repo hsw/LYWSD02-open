@@ -42,7 +42,10 @@ What this says about our choices:
 
 - One advertising event costs about 13.5 µC, so our interval of 5 s should cost about 2.7 µA [I].
 - The flash in deep power-down saves 2.9 µA. We do that.
-- The display is the largest part that is left, so ending each update on BUSY, as we do on `WF`, matters.
+- The display is the largest part that is left, so switching the panel off as soon as BUSY says that the
+  refresh is over, as we do on `WF` and `LN`, matters. If BUSY does not say so in time, a timer ends the
+  wait. A panel that is still busy then may ignore the power-off and stay powered until the next update
+  ([behaviour.md](behaviour.md), "Refresh wait on BUSY").
 - Switching the debug output off made no difference that could be measured.
 - Deep sleep of the display controller saved nothing or less than 1 %. The display type is not given.
 - A connected client costs about 180 µA.
