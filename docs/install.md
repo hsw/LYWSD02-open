@@ -49,11 +49,23 @@ uv run --with bleak python -I tools/ble/suota_probe.py --address X
 The first reads the time, units, battery and live readings. The second checks that the clock accepts
 uploads; it stops before anything is written. The project was tested against stock `1.1.2_0097`.
 
+Xiaomi built `1.1.2_0097` at least twice, and both builds report the same version. We only know the
+second one from the [battery saver project](https://github.com/Rain92/lywsd02-dialog-battery-saver/blob/main/TECHNICAL.md):
+
+| Build | Code size | CRC-32 | Here |
+|---|---|---|---|
+| April 2021 | 70556 bytes | `0aa68ec9` | the one we tested |
+| September 2021 | 70472 bytes | `f58e48ae` | not tried; characters 5 to 8 of the serial number (`2a25`) are `0098` |
+
+The way back checks the CRC in the image's own header, not which build it is, so it should work with
+both. The tests that compare our firmware with stock need the build of April.
+
 Write down the hardware revision (`F2_WF`, for example) and the stock version. The
 [LYWSD02 page](https://hsw.github.io/LYWSD02-open/) shows both. Our firmware reports neither: it has no
 hardware revision, only the model number `DA14585`, and its firmware revision is the version of the SDK.
 
-If you want to keep the measurement history, export it now:
+If you want to keep the measurement history, export it now. Going back to stock later can erase it
+([Back to stock](#back-to-stock)):
 
 ```sh
 uv run --with bleak python -I tools/ble/stock_history.py --address X
@@ -218,6 +230,13 @@ uv run --with bleak python -I tools/ble/suota_upload.py rollback --address X
 ```
 
 The battery gesture of step 5 does the same without Bluetooth.
+
+> **After more than 10 days, stock erases its own data.** When it starts and its newest history record
+> is more than 10 days old, it erases the measurement history, the settings, the bond list and the Mi
+> Home pairing, and sets the time zone to UTC+8. Our firmware writes no history records, so this happens
+> after more than 10 days with it. Export the history before you install (step 2). Afterwards set the
+> time zone and the unit again, and add the clock to Mi Home again if you use it. This was read in the
+> stock code, not tried on a clock.
 
 **If `status` says the other bank is not valid or its CRC failed**, there is nothing to switch to, and
 the rollback is refused. Upload the stock image instead. This path has only been tried in the emulator,
