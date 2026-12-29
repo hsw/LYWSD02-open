@@ -58,17 +58,15 @@ Summary table; byte-level detail and examples follow below.
 | `ebe0ccc2` | 77 | (write; read+wwr on live unit) | **History packet size** (23..247; (v−3)/14 records per notify) | `9b` |
 | `ebe0ccc3` | 79 | read / write / wwr | **Display-refresh settings** (3 × enable+value: max_acc, ext_refresh_one_hour, min_update) | `00ff00ff00ff` (factory default) |
 | `ebe0ccc4` | 81 | read | **Battery percent** | `0c` → 12 % |
-| `ebe0ccc8` | 83 | write / wwr | **Disconnect command** | write-only |
-| `ebe0ccd1` | — | write | **Clear stored history command** | write-only (not read by pvvx dump) |
+| `ebe0ccc8` | 83 | write / wwr | **Disconnect command** | write-only; `88` disconnects |
 | `ebe0ccd2` | 85 | read / write | Device-specific id/token blob, unconfirmed | `0a` + 10 ASCII digits |
 | `ebe0ccd3` | 87 | read / write | unconfirmed | `00` |
-| `ebe0ccd4` | 89 | write | unconfirmed (LYWSD03MMC sibling `d8` = "set conn interval") | write-only |
+| `ebe0ccd4` | 89 | write | **Factory reset: don't write to it**, see [below](#commands--unconfirmed-characteristics) | write-only |
 
-Mapping of `ccc8`/`ccd1` to *disconnect* / *clear data* and the role of
-`ccb9`/`ccba`/`ccbb`/`ccbc` as the history subsystem come from the qwandor
-LYWSD03MMC descriptor labels and are consistent with the live `ebe0ccbb` read
-decoding below. Only `ebe0ccb7`, `ebe0ccc1`, `ebe0ccc4` are relied on by this
-project; the rest are recorded as observed and labelled "unconfirmed" where the
+The names of `ccc8` (*disconnect*) and of `ccb9`/`ccba`/`ccbb`/`ccbc` (history) come
+from the qwandor LYWSD03MMC descriptor labels. The stock code (`1.1.2_0097`) and the live
+`ebe0ccbb` read decoded below agree with them. Only `ebe0ccb7`, `ebe0ccc1`, `ebe0ccc4`
+are relied on by this project; the rest are recorded as observed and labelled "unconfirmed" where the
 semantics could not be verified on this exact firmware.
 
 ### `ebe0ccb7` — Clock (verified)
@@ -82,6 +80,8 @@ write ebe0ccb7 <- 5 bytes: struct '<Ib' = (now_unix_utc, local_utc_offset_hours)
 - Sample `5565256b 02` = epoch `0x6b256555`, tz `+2`.
 - A 4-byte read (epoch only, tz implied 0) is also accepted by some firmware;
   writes always send 5 bytes. Some hosts write local time with tz 0 instead.
+- Stock takes zones from −12 to +12. It ignores any other one without an error, but has set the
+  time by then (stock code).
 
 ### `ebe0ccc1` — Temperature + humidity, live (verified)
 
@@ -159,12 +159,14 @@ The LYWSD03MMC "comfort range" layout that earlier notes assumed does not apply 
 
 | Char | Role | Notes |
 |---|---|---|
-| `ebe0ccc8` | **Disconnect** command (write) | qwandor label "disconnect" |
-| `ebe0ccd1` | **Clear data / erase history** command (write) | qwandor label "clear data" |
+| `ebe0ccc8` | **Disconnect** command (write) | first byte `88` ends the connection; any other value does nothing (stock code) |
 | `ebe0ccc2` | write / (read+wwr on live unit), `9b` | history packet size: 1–2 B clamped to 23..247; the stream sends (v−3)/14 records per notify; reset to 23 on connect |
 | `ebe0ccd2` | read/write, `0a` + 10 ASCII digits | device-specific id/token blob; unconfirmed |
 | `ebe0ccd3` | read/write, `00` | unconfirmed |
-| `ebe0ccd4` | write | unconfirmed; sibling firmware `d8` = "set conn interval" |
+| `ebe0ccd4` | **Factory reset** (write) | **Don't write to it.** The single byte `01` erases the settings, the bond list and the whole history, sets the zone to UTC+8 and restarts the clock. Stock obeys only a client that has logged in through the Mi service or is bonded (stock code) |
+
+The LYWSD03MMC has a *clear data* command `ebe0ccd1`. This clock doesn't: the UUID is not in its
+stock image (`1.1.2_0097`).
 
 ## Xiaomi MIBLE auth service (`0xfe95`)
 
