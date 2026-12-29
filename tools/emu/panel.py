@@ -35,10 +35,10 @@ class Panel:
     name: str
     render: str                  # stock's renderer: maps a 30-byte state, sends the frame
     pins: dict = field(default_factory=lambda: PINS)
-    exact: bool = False          # the pins stay driven and the first job is a full; the words are
-                                 # stock's item by item (LN: after the changes of
-                                 # test_eink_diff.ln_full() and ln_partial())
+    exact: bool = False          # the first job is a full; the words are stock's item by item (LN:
+                                 # after the changes of test_eink_diff.ln_full() and ln_partial())
     word_pins: str = "CS BS=1 RST=1 SDA SCL"      # Tok.pins of every word
+    rest: str = "CS=1 BS=1 RST=1 SDA=1 SCL=0"     # the driven pins after a job that has ended
 
     def gets(self, t: Tok) -> bool:
         """The word or reset reaches the panel: the pins it needs were driven all the time."""
@@ -51,7 +51,7 @@ PANELS = {
     W2: Panel("W2", "disp_render_segments"),
     W3: Panel("W3", "disp_render_segments"),
     A1: Panel("A1", "disp_t6_build_segment_buf", pins=PINS_A1, exact=True,
-             word_pins="CS SDA SCL RST=1 NC=0"),
+             word_pins="CS SDA SCL RST=1 NC=0", rest="CS=1 SDA=1 SCL=1 RST=1 NC=0"),
 }
 
 
@@ -229,14 +229,14 @@ def shown_frame(ptype: int, words: list[tuple[str, int]]) -> bytes:
 # only the power-off has its data: the log may be public, and the waveform tables are not ours to
 # print. The new image is 18; every command but 02, 04, 12 and 18 counts as a setting.
 SETTING = r"(?!02|04|12|18)[0-9A-F]{2}(\+\d+)?, "
-REFRESH = rf"(RESET, ){{1,2}}04, ({SETTING})+18\+18, ({SETTING})*12, 02 03, "
+REFRESH = rf"RESET, 04, ({SETTING})+18\+18, ({SETTING})*12, 02 03, "
 
 
 def update_faults(ptype: int, toks: list[Tok], rise: list[int]) -> list[str]:
     """What is wrong with one whole update of a WF, LN, W2 or W3 panel. rise: how long the panel is
-    busy after each of its refreshes, ms. For each refresh the panel must get REFRESH: a reset or
-    two, the power-on 04, settings and a new image, the refresh 12 and the power-off 02 03, in this
-    order and nothing else; and the power-off not before the panel's busy time is over. A busy panel
+    busy after each of its refreshes, ms. For each refresh the panel must get REFRESH: one reset,
+    the power-on 04, settings and a new image, the refresh 12 and the power-off 02 03, in this order
+    and nothing else; and the power-off not before the panel's busy time is over. A busy panel
     ignores a power-off (https://github.com/Rain92/lywsd02-dialog-battery-saver, seen on an LN
     clock) and stays powered until the next reset."""
     lost = sum(k.kind in ("cmd", "data", "reset") and not PANELS[ptype].gets(k) for k in toks)
@@ -254,8 +254,8 @@ def update_faults(ptype: int, toks: list[Tok], rise: list[int]) -> list[str]:
     order = "".join(f"{what}, " for _, what in names)
     faults = [f"{lost} words or resets with a pin that is not driven"] if lost else []
     if not re.fullmatch(f"({REFRESH}){{{len(rise)}}}", order):
-        return faults + [f"the panel gets {order or 'nothing, '}expected {len(rise)} x one or two "
-                         "RESET, 04, settings with the image 18+18, 12, 02 03"]
+        return faults + [f"the panel gets {order or 'nothing, '}expected {len(rise)} x RESET, 04, "
+                         "settings with the image 18+18, 12, 02 03"]
     on, off = ([at for at, what in names if what == x] for x in ("12", "02 03"))
     return faults + [f"power-off {a + ms - b:.0f} ms before the refresh is over"
                      for a, b, ms in zip(on, off, rise) if b < a + ms]
@@ -393,11 +393,12 @@ class Screen:
     PanelError: the clock always switches it off after a refresh, or the panel drains the
     battery. A test that ends a job early says so with cut_off().
 
-    The first pass of a full refresh leaves the negative, which nobody can read, until the
-    second one is over; a second pass that does not follow its own first one is a PanelError, so
-    a "full" in `updates` is two refreshes. A refresh needs all its settings and
-    waveform tables, but their values do not count here, nor do the ghosts of a wrong old plane
-    (1C); test_eink_diff.py and test_eink_panels.py check both.
+    The first pass of a full refresh leaves the negative, which nobody can read, until the second
+    one is over; a second pass that does not follow its own first one is a PanelError, so a "full"
+    in `updates` is two refreshes. Only cut_off() tells that the first one belongs to a job given up
+    after its power-off: the wire does not. A refresh needs all its settings and waveform tables,
+    but their values do not count here, nor do the ghosts of a wrong old plane (1C);
+    test_eink_diff.py and test_eink_panels.py check both.
 
     Words that the panel cannot understand are a PanelError as soon as they are looked at: a bit
     or a word missing or too much, data without a command, a pin that is not driven.
@@ -442,8 +443,10 @@ class Screen:
         return PON in self._registers
 
     def cut_off(self):
-        """The job that ran until now does not go on: its power may stay on until a reset."""
+        """The job that ran until now does not go on: its power may stay on until a reset, and its
+        first pass does not count for a later second one."""
         self._cut_off = self.powered
+        self._since = []
 
     def read(self) -> Picture:
         frame = self.frame
@@ -523,8 +526,6 @@ class Screen:
                 raise PanelError(f"at {at} ms: a refresh without the settings "
                                  + " ".join(f"{op:02X}" for op in sorted(missing)))
             self._settle(at)
-            # a new update begins with a reset more: the negative of one that was given up
-            # does not count
             if what == "full2" and (self._since != ["off", "reset", "on"]
                                     or self._frame != bytes(v ^ 0xFF for v in image)):
                 raise PanelError(f"at {at} ms: a second pass, but not after the first one")

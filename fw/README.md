@@ -159,7 +159,7 @@ fw/
 | `app_diag.c` | reset cause, SPI flash JEDEC ID/size, hardware record 0x38400 (DIAG + UART banner), shared flash open/close helpers (deep power-down switch `APP_FLASH_USE_DEEP_PD`), flash wake-up before our resets |
 | `app_dump.c` | read-only DUMP of flash, ROM, OTP and chip registers |
 | `app_logic.c` | pure logic, no SDK: battery %/average/low, comfort rule, time/tz math, GATT value formats, RTC settings record, BTHome payload, delay before advertising is tried again, DIAG format, hardware-record decision, dump bounds |
-| `lywsd02_app.h` | tunables (`APP_MEAS_INTERVAL_S` 60, `APP_CONN_TICK_MS` 1000, `APP_SHOW_BLE_ICON`, `APP_SHOW_BATT_PCT`, `APP_EINK_RELEASE_PINS`) and module interfaces; `APP_ADV_INTERVAL_MS` (5000, MINIMAL 1500) is in `config/user_config.h` |
+| `lywsd02_app.h` | tunables (`APP_MEAS_INTERVAL_S` 60, `APP_CONN_TICK_MS` 1000, `APP_SHOW_BLE_ICON`, `APP_SHOW_BATT_PCT`) and module interfaces; `APP_ADV_INTERVAL_MS` (5000, MINIMAL 1500) is in `config/user_config.h` |
 
 Host tests (pure logic incl. the boot-guard rules; no SDK needed) and the static GATT
 check of the linked image:
@@ -243,9 +243,9 @@ default), applied immediately while advertising, else at the next adv start.
 
 | Image | text | data | bss | `.bin` | `.img` |
 |---|---|---|---|---|---|
-| FULL `lywsd02-open` | 55632 | 1152 | 9604 | 56784 | 56848 |
+| FULL `lywsd02-open` | 55464 | 1152 | 9604 | 56616 | 56680 |
 | MINIMAL `lywsd02-rec` | 42984 | 1144 | 9692 | 44128 | 44192 |
-| FULL + `DIAG_DUMP=1` | 57068 | 1152 | 9868 | 58220 | 58284 |
+| FULL + `DIAG_DUMP=1` | 56900 | 1152 | 9868 | 58052 | 58116 |
 
 The stack (1536 bytes) counts as bss. The numbers are of the current sources, not of the release
 v0.1.0.
@@ -256,9 +256,9 @@ FULL layout:
 |---|---|---|
 | vectors `ER_IROM1` + patch table `ER_IROM2` | 0x07FC0000 | 0xC0 + 0x50 |
 | TRNG buffer `LR_TRNG_ZI` (must be < 64 KB) | 0x07FC0110 | 0x400 |
-| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCDDD0 |
-| `.bss` + non-retained heap `ER_NZI` | 0x07FCDDD0 | ends 0x07FCE400 |
-| free for growth | 0x07FCE400–0x07FD39E8 | 21 KB |
+| code+rodata `ER_IROM3` … `.data` | 0x07FC0510 | ends 0x07FCDD28 |
+| `.bss` + non-retained heap `ER_NZI` | 0x07FCDD28 | ends 0x07FCE358 |
+| free for growth | 0x07FCE358–0x07FD39E8 | 21 KB |
 | stack | 0x07FD39E8–0x07FD3FE8 | 0x600 |
 | `RET_DATA_UNINIT` (reset-cause mark + crash record; not in the zero table, above the stack and below the bootloader's RAM at 0x07FD4000, `sdk-edits/03`) | 0x07FD3FE8 | 0x14 (of 0x18) |
 | retained `RET_DATA` + `RET_HEAP` | 0x07FD41EC | 0x944 + 0xFFC |
@@ -267,10 +267,10 @@ FULL layout:
 The stack and `RET_DATA_UNINIT` have the same addresses in every variant. Under the stack is only free
 RAM, so an overflow reaches neither the marks nor a heap.
 
-Our code (`size` of the objects, text): app ≈ 17.8 KB (app_main 2.8, boot_guard 3.0 + 2.4
+Our code (`size` of the objects, text): app ≈ 17.9 KB (app_main 2.8, boot_guard 2.9 + 2.4
 logic, app_logic 1.7, user_app 1.7, flash firewall 1.5, recovery 1.4, app_gatt 1.0, SUOTA
-checks 0.8, diag 0.8, GATT table 0.6), CUSTS1 SDK sources 3.6 KB, HAL 1.6 KB, drivers ≈
-6.2 KB (eink 3.9, its font and segment maps 0.5, bm8563 1.1, shtc3 0.6) plus generated
+checks 0.7, diag 0.8, GATT table 0.6), CUSTS1 SDK sources 3.6 KB, HAL 1.6 KB, drivers ≈
+6.0 KB (eink 3.7, its font and segment maps 0.5, bm8563 1.1, shtc3 0.6) plus generated
 e-ink tables, bthome 0.4 KB. The stock firmware's code is ~69 KB.
 
 ## Deviations from the stock SDK setup

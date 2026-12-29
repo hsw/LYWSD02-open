@@ -350,14 +350,13 @@ uint16_t app_dump_cap(uint16_t mtu);
  * Write (with response), one raw job:
  *   [0] mode   1 partial, 2 full (stock two-pass), 3 clear (full refresh of an all-off frame),
  *              4 read (controller read-back), 5 select what the read value shows
- *   [1] flags  bit0 no reset before the partial (no eink_init pulse, no step-0 pulse;
- *              pins set to their idle levels without an RST edge) = stock's minute update,
- *              bit1 no PON (partial), bit2 write plane 0x1C [plane2, pad] right before 0x18
- *              (partial), bit3 release the pins to inputs after the job, as our production
- *              firmware does (any mode), bit4 deep sleep: DSLP 07 A5 after the final POF
- *              (any mode), bit5 sample P0_7 from DRF to POF, bit6 also read FLG (0x71)
- *              at each sample (needs bit5), bit7 that FLG read uses the dummy-bit framing
- *              (needs bit6); full/clear accept bits 3..7 only
+ *   [1] flags  bit0 no reset before the partial = stock's minute update, bit1 no PON
+ *              (partial), bit2 write plane 0x1C [plane2, pad] right before 0x18
+ *              (partial), bit3 release the pins to inputs after the job (any mode; our
+ *              production firmware keeps them driven, as stock), bit4 deep sleep: DSLP 07 A5
+ *              after the final POF (any mode), bit5 sample P0_7 from DRF to POF, bit6 also
+ *              read FLG (0x71) at each sample (needs bit5), bit7 that FLG read uses the
+ *              dummy-bit framing (needs bit6); full/clear accept bits 3..7 only
  *   [2] pad    partial: 18th byte of each plane (stock 0xFF); full/clear: must be 0xFF
  *   [3..19]    17-byte frame (segment k = bit 0x80 >> (k & 7) of byte k >> 3, 1 = on)
  *   [20..36]   17-byte plane-2 frame, present iff flags bit2 (partial only)
@@ -417,8 +416,8 @@ bool    app_eink_req_resets(const app_eink_req_t *r);
 /* Panel-state gate. After DSLP only a reset pulse wakes the controller: with the panel in
  * deep sleep a job that does not reset it (a NO_RESET partial, a read) is refused
  * (APP_EINK_ERR_DSLP). A read also needs the pins driven by an earlier test job without
- * RELEASE (RST known high, controller out of reset), else APP_EINK_ERR_PANEL. Select is
- * never refused. */
+ * RELEASE, else APP_EINK_ERR_PANEL: after a RELEASE job RST may float, and the controller be
+ * held in reset. Select is never refused. */
 #define APP_EINK_ERR_DSLP      3u
 #define APP_EINK_ERR_PANEL     4u
 uint8_t app_eink_req_check_panel(const app_eink_req_t *r, bool panel_dslp, bool pins_driven);

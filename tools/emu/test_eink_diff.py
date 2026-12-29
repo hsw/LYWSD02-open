@@ -20,26 +20,26 @@ Stock (stock/chameleon_plus_wf.img, loaded at 0x07FC0000):
     then disp_refresh_dispatch(); a full refresh is forced via ctx+0x12 (the flag that
     disp_set_time sets at :00/:30). On a clock the pad latch hides the wake-up pulse from
     the panel (docs/eink-controller.md §2): for LN and A1 it is left out of the capture,
-    for WF, W2 and W3 it is shown;
+    for WF, W2 and W3 it is shown, as the only reset of stock's to compare our partial's with;
   * stubs: app_easy_timer records (delay x 10 ms, callback); the harness runs the callbacks
     in the order they are due (equal times: in the order they were started) and advances a
     fake clock, which busy-waits do not move. The busy-waits return immediately and are
     recorded with the cycle counts of their loops at 16 MHz (Cortex-M0);
     arch_printf captured.
-Ours (fw/out/lywsd02-open.elf): what app_main.c display_start() does: eink_init(NULL),
-  eink_job_start(frame, full), then eink_job_step() until 0, the returned value being the
-  timer wait; frame from eink_state_to_raw() + eink_raw_render() with the same content;
-  eink_release_pins() at the end (APP_EINK_RELEASE_PINS). The panel was configured once
-  with eink_default_config/eink_init(&cfg) as app_main_periph_init does. hal_delay_us/ms are
-  recorded, not executed. One job for all updates, zeroed first, as the app's retained
-  eink_job: its prev starts all off (stock's boot clear left the panel all off too).
+Ours (fw/out/lywsd02-open.elf): what app_main.c display_start() does:
+  eink_job_start(frame, full), then eink_job_step() until 0, the returned value being the timer
+  wait; frame from eink_state_to_raw() + eink_raw_render() with the same content. The panel was
+  configured once with eink_default_config/eink_init(&cfg) as app_main_periph_init does.
+  hal_delay_us/ms are recorded, not executed. One job for all updates, zeroed first, as the app's
+  retained eink_job: its prev starts all off (stock's boot clear left the panel all off too).
 
 Expected on WF, W2, W3: our partial writes the controller's old plane first, 1C[prev, FF]
 right before 18 (eink_job_step: our reset before every update wipes that plane, stock never
 resets between partials; docs/eink-controller.md §6). The partial's word stream must be
 stock's with exactly that plane inserted, prev being the frame of the previous update
 (all off after boot, the 12:34 frame after the full). Full refreshes stay identical, and so
-do the timer waits. The number of reset pulses differs, their length must not.
+do the timer waits. The number of reset pulses differs, their length must not: ours has one
+before every power-on, stock's captures have its wake-up pulse, too.
 
 Expected on A1: words, reset pulses and timer waits as stock's. On LN the same, after our changes
 are made to stock's trace: ln_partial() adds a reset and the old plane, ln_full() drops the
@@ -52,8 +52,7 @@ reset pulses, of the words and of the SCL phases in them, from the CS edge at th
 one at the end, about as long as stock's (near()), and SCL at stock's level at both CS edges; in
 every word, reset and timer wait the same pins driven as stock, with the same levels, from its
 start to its end, on those that hold one (pin_states()). A word on the latch of a pin that is an
-input does not count. Between updates stock leaves the pins driven on every type; ours are
-inputs then on WF, W2 and W3.
+input does not count. After every update the same pins driven as stock, at the same levels.
 
 Render sweep, every type: each state byte over all its values, on an empty and on a full
 face, through stock's renderer and eink_raw_render(). For speed this stock instance hands
@@ -130,6 +129,11 @@ def group_lines(toks: list[Tok], with_timing=False) -> list[str]:
 def start_capture(e: Emu, pins=PINS):
     e.events.clear()
     e.events.append(panel_state(e, pins))
+
+
+def captured(e: Emu, pins=PINS) -> list:
+    """The events since start_capture(), and at the end the state the pins are left in."""
+    return [*e.events, panel_state(e, pins)]
 
 
 def panel_idle(e: Emu):
@@ -213,7 +217,7 @@ class Stock:
         start_capture(self.e, self.panel.pins)
         self.call("disp_init")
         self.run_timers()
-        return list(self.e.events)
+        return captured(self.e, self.panel.pins)
 
     def set_content(self, hour, minute, t_centi, rh, fahrenheit=False):
         self.call("disp_set_time", hour, minute, 0)
@@ -237,7 +241,7 @@ class Stock:
         started = self.call("disp_refresh_dispatch")
         assert started == 1, "dispatcher did not start an update"
         self.run_timers()
-        return list(e.events)
+        return captured(e, self.panel.pins)
 
     def raw_state(self) -> bytes:
         return self.e.read(ST_STATE, 30)
@@ -301,7 +305,6 @@ class Ours:
         if frame is not None:
             e.write(self.frame_buf, frame)
         start_capture(e, self.pins)
-        fcall(e, "eink_init", 0)                   # display_start(): eink_init(NULL)
         fcall(e, "eink_job_start", self.job, self.frame_buf, 1 if full else 0)
         for _ in range(20):
             ms = fcall(e, "eink_job_step", self.job)
@@ -310,8 +313,7 @@ class Ours:
             e.events.append(("wait_ms", ms))
         else:
             raise RuntimeError("our job does not end")
-        fcall(e, "eink_release_pins")              # APP_EINK_RELEASE_PINS
-        return list(e.events)
+        return captured(e, self.pins)
 
 
 # ------------------------------------------------------------------------------------
@@ -402,7 +404,7 @@ def pin_states(ts: list[Tok], to: list[Tok]) -> list[str]:
 def timing(ts: list[Tok], to: list[Tok], ws: dict, wo: dict, exact: bool, open_end: bool,
            old_plane: bool) -> list[str]:
     """What differs from stock in time: timer waits, busy-waits, reset pulses, bus clock. exact:
-    item by item. Else ours needs a reset before every power-on, all of stock's length and
+    item by item. Else ours needs one reset before every power-on, all of stock's length and
     followed by its pause, and our 1C plane has the busy-waits of the 18 plane after it."""
     ls, lo = timeline(ts, open_end), timeline(to, open_end)
     bad: list[str] = []
@@ -413,8 +415,10 @@ def timing(ts: list[Tok], to: list[Tok], ws: dict, wo: dict, exact: bool, open_e
         pauses = [[l[k + 1][1] for k, (x, _) in enumerate(l[:-1]) if x == "RESET"] for l in (ls, lo)]
         bad += [f"pause after reset {k + 1}: {us:.0f} us, stock {min(pauses[0]):.0f}"
                 for k, us in enumerate(pauses[1]) if not near(min(pauses[0]), us)]
-        if [k for k, (x, _) in enumerate(lo) if x == "C 04" and (k == 0 or lo[k - 1][0] != "RESET")]:
-            bad.append("no reset right before a power-on (04)")
+        resets, ons = ([k for k, (x, _) in enumerate(lo) if x == what] for what in ("RESET", "C 04"))
+        if [k + 1 for k in resets] != ons:
+            bad.append(f"not one reset right before every power-on (04): {len(resets)} resets, "
+                       f"{len(ons)} power-ons")
         ls, lo = ([x for x in l if x[0] not in ("RST low", "RESET")] for l in (ls, lo))
         names = [x for x, _ in lo]
         if old_plane and "C 1C" in names:
@@ -476,7 +480,11 @@ def compare(title: str, ev_stock, ev_ours, old_plane: bytes | None = None, pins=
     print(f"  pins driven in words, resets and timer waits: {'DIFFERENT' if dirs else 'AS STOCK'}")
     for line in dirs[:None if VERBOSE else 4]:
         print("    " + line)
-    same = same_words and not bad and not late and not dirs
+    rest = [" ".join(f"{n}={levels[n]}" for n in pins.values() if n in driven)
+            for _, levels, driven in (ev_stock[-1], ev_ours[-1])]
+    print("  pins after the update: " + (f"AS STOCK ({rest[0]})" if rest[0] == rest[1] else
+                                         f"DIFFERENT: {rest[1] or 'none driven'}, stock {rest[0]}"))
+    same = same_words and not bad and not late and not dirs and rest[0] == rest[1]
     diff = list(difflib.unified_diff(ls, lo, "stock", "ours", lineterm="", n=1))
     if diff:
         print("  sequence diff incl. resets / waits / busy-waits / pin modes (- stock, + ours):")

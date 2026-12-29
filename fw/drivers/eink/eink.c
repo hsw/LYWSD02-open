@@ -10,7 +10,7 @@
 static eink_config_t g_cfg = { EINK_PANEL_WF, 3, 2500, 4000, true };
 
 /* The last job ran to its end since eink_init(cfg), so the panel shows its frame. Used by
- * LN and A1 (panel_stays_driven): without it their next job is a full refresh. */
+ * LN and A1 (first_job_is_full): without it their next job is a full refresh. */
 static bool g_panel_known;
 
 /* A1: how often the running job has found BUSY low at its current step (step_a1) */
@@ -425,11 +425,10 @@ void eink_default_config(eink_config_t *cfg, eink_panel_t panel)
     }
 }
 
-/* LN, A1: as stock, the pins stay driven between updates, and eink_init(NULL) does nothing.
- * A job is a full refresh if the last one did not reach its end (g_panel_known).
- * A1 is not reset between updates either and keeps the old image by itself, as stock. All
+/* LN, A1: a job is a full refresh if the last one did not reach its end (g_panel_known).
+ * A1 is not reset between updates and keeps the old image by itself, as stock. All
  * others are reset before every update and get the old image again (eink_job_step). */
-static bool panel_stays_driven(void)
+static bool first_job_is_full(void)
 {
     return g_cfg.panel == EINK_PANEL_LN || g_cfg.panel == EINK_PANEL_A1;
 }
@@ -450,14 +449,10 @@ static bool panel_supported(eink_panel_t panel)
 
 int eink_init(const eink_config_t *cfg)
 {
-    if (cfg) {
-        if (!panel_supported(cfg->panel))
-            return -1;
-        g_cfg = *cfg;
-        g_panel_known = false;
-    } else if (panel_stays_driven()) {
-        return 0;                       /* the pins are still driven; LN's reset: step_ln() */
-    }
+    if (!cfg || !panel_supported(cfg->panel))
+        return -1;
+    g_cfg = *cfg;
+    g_panel_known = false;
     if (g_cfg.panel == EINK_PANEL_A1) {
         /* CS goes to its idle level first, and SCL straight to high: the controller never
          * sees a clock edge while it is selected */
@@ -481,22 +476,10 @@ int eink_init(const eink_config_t *cfg)
     return 0;
 }
 
-void eink_release_pins(void)
-{
-    if (panel_stays_driven())
-        return;
-    hal_gpio_cfg_input(PIN_BS, false);
-    hal_gpio_cfg_input(PIN_CS, false);
-    hal_gpio_cfg_input(PIN_SDA, false);
-    hal_gpio_cfg_input(PIN_SCL, false);
-    hal_gpio_cfg_input(PIN_RST, false);
-    hal_gpio_cfg_input(PIN_AUX, false);
-}
-
 void eink_job_start(eink_job_t *job, const uint8_t frame[EINK_FRAME_BYTES], bool full)
 {
     memcpy(job->frame, frame, EINK_FRAME_BYTES);
-    job->full = (full || (panel_stays_driven() && !g_panel_known)) ? 1u : 0u;
+    job->full = (full || (first_job_is_full() && !g_panel_known)) ? 1u : 0u;
     job->step = 0;
     g_panel_known = false;              /* until this job has ended */
     g_busy_polls = 0;
@@ -830,12 +813,22 @@ void eink_clear(void)
 
 void eink_pins_idle(void)
 {
-    /* RST is configured high directly, never low: no reset edge reaches the controller */
+    /* RST is configured high directly, never low: no reset pulse */
     hal_gpio_cfg_output(PIN_RST, true);
     hal_gpio_cfg_output(PIN_BS, true);
     hal_gpio_cfg_output(PIN_CS, true);
     hal_gpio_cfg_output(PIN_SDA, false);
     hal_gpio_cfg_output(PIN_SCL, false);
+    hal_gpio_cfg_input(PIN_AUX, false);
+}
+
+void eink_release_pins(void)
+{
+    hal_gpio_cfg_input(PIN_BS, false);
+    hal_gpio_cfg_input(PIN_CS, false);
+    hal_gpio_cfg_input(PIN_SDA, false);
+    hal_gpio_cfg_input(PIN_SCL, false);
+    hal_gpio_cfg_input(PIN_RST, false);
     hal_gpio_cfg_input(PIN_AUX, false);
 }
 

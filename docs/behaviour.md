@@ -29,8 +29,9 @@ control service) comes up before any peripheral driver runs.
    `GPIO_init`, reset indication, DCDC, XTAL16M trim check, OTP header read,
    `arch_rom_init`) → `periph_init()`.
 2. `periph_init()` (ours): peripheral power domain, `patch_func`, UART (only with `UART_LOG=1`),
-   SPI flash driver size 0x80000 + SPI init, pads (SPI flash pins; FULL also the HAL's
-   I2C/e-ink pins as inputs/released), pad latch. Then, on the first call of a boot
+   SPI flash driver size 0x80000 + SPI init, pads (SPI flash pins; FULL also the I2C
+   pins as inputs and, after a wake-up, the pins the drivers have configured, with the mode and
+   level they had), pad latch. Then, on the first call of a boot
    only, `app_diag_early()` (reset cause, POR marker, JEDEC) and `boot_guard_boot()`
    (layout, counters, rollback, immediate arm after a non-power-on reset). Only the SPI
    flash driver, registers and pure logic run here: no kernel, heap or UART.
@@ -487,7 +488,6 @@ The hardware record names the panel type. The firmware drives the types stock dr
 | full | ≈ 4.2 s, at most 8.6 s | 8.6 s | ≈ 3.1 s, at most 3.7 s | ≈ 3.8 s |
 | refresh wait | ends on BUSY | fixed | ends on BUSY | fixed, then BUSY must be high |
 | panel reset | before every update | before every update | before every update | at boot, before a full |
-| panel pins between updates | inputs | inputs | **driven** | **driven** |
 
 The four experimental types were checked in the emulator only, against the stock firmware
 (`tools/emu/test_eink_diff.py`) and with the whole image (`tools/emu/test_eink_panels.py`).
@@ -528,10 +528,7 @@ partial one, and the next full refresh comes half an hour later.
 *WF, W2, W3.* Unlike stock, each partial writes the controller's old plane `1C` with the
 frame on the panel before the new frame `18`: the reset at the start of every update wipes
 that plane, and without it segments would turn on but never off (`docs/eink-controller.md`
-§6). The driver keeps the frame on the panel in the retained job, all off after boot. Each
-update re-inits the panel pins (`eink_init`, which also drives P1_1/BS high through the
-reset sequence); after the job the pins are released to their low-power state
-(`eink_release_pins`).
+§6). The driver keeps the frame on the panel in the retained job, all off after boot.
 
 *LN.* Each partial starts with a reset and sends the old plane too, as on WF. Stock does neither
 on LN, and there the controller can get stuck on weak cells (about 2.3 V) until the next full
@@ -540,15 +537,19 @@ stock's second one ends in a power-off that the busy panel ignores.
 
 *A1.* As stock, the controller is not reset between updates and keeps the old image by itself.
 
-*LN, A1.* The pins stay driven, also through sleep: the HAL sets their levels again after
-every wake-up, before the pad latch opens. After boot and after a job that did not reach its
-end (no free kernel timer, or A1 given up on BUSY) the driver turns a partial into a full
-refresh, which starts with a reset.
+*Panel pins* (every type): configured once, when the display starts (`eink_init`), and driven from
+then on, as in stock. A job leaves chip select, reset and BS high and the clock low; on A1, which
+has no BS, the clock high and the unused P2_3 low. The data line stays at the last bit sent, which
+is high after a power-off. They keep these levels through sleep: the HAL sets them again after every
+wake-up, before the pad latch opens.
 
-*No free kernel timer* (every type): the running job is dropped. A refresh requested during it
-is not lost and does not cost a second one: the next update serves it, as a full refresh if one
-was requested. If the dropped job was itself a full refresh, the next update is a full one too, so a
-full refresh stays due until one gets through.
+*LN, A1.* After boot and after a job that did not reach its end (no free kernel timer, or A1 given
+up on BUSY) the driver turns a partial into a full refresh, which starts with a reset.
+
+*No free kernel timer* (every type): the running job is dropped, and the panel may stay powered
+until the next update. A refresh requested during it is not lost and does not cost a second one: the
+next update serves it, as a full refresh if one was requested. If the dropped job was itself a full
+refresh, the next update is a full one too, so a full refresh stays due until one gets through.
 
 *A1 and BUSY.* The controller must report BUSY high before it gets an image and before the
 power-down. While it is low the job tries again every 50 ms, 60 times at most (3 s) at each
@@ -628,7 +629,7 @@ images are byte-identical with or without them). Host tool and procedures:
 | Byte | Meaning |
 |---|---|
 | 0 | mode: 1 partial, 2 full (stock two-pass refresh), 3 clear (full refresh of an all-off frame); 4 read and 5 select have their own layouts, see below |
-| 1 | flags: bit0 `NO_RESET` (partial: no reset pulse at all, pins set to idle levels without an RST edge), bit1 `NO_PON` (partial: no `04`), bit2 `PLANE2` (partial: `1C[plane2×17, pad]` right before `18`), bit3 `RELEASE` (any mode: pins become inputs after the job), bit4 `DEEP_SLEEP` (any mode: DSLP `07 A5` after the final POF and its 100 ms wait, see below), bit5 `SAMPLE` (any mode: record P0_7 from DRF to POF), bit6 `SAMPLE_FLG` (also read FLG at each sample; needs bit5), bit7 `FLG_DUMMY` (those FLG reads use the dummy-bit framing; needs bit6); full/clear accept bits 3..7 only |
+| 1 | flags: bit0 `NO_RESET` (partial: no reset pulse), bit1 `NO_PON` (partial: no `04`), bit2 `PLANE2` (partial: `1C[plane2×17, pad]` right before `18`), bit3 `RELEASE` (any mode: pins become inputs after the job), bit4 `DEEP_SLEEP` (any mode: DSLP `07 A5` after the final POF and its 100 ms wait, see below), bit5 `SAMPLE` (any mode: record P0_7 from DRF to POF), bit6 `SAMPLE_FLG` (also read FLG at each sample; needs bit5), bit7 `FLG_DUMMY` (those FLG reads use the dummy-bit framing; needs bit6); full/clear accept bits 3..7 only |
 | 2 | pad: 18th byte of each plane of a partial (stock `FF`); must be `FF` for full/clear (they use stock's pads) |
 | 3..19 | frame, segment k = bit `0x80 >> (k & 7)` of byte `k >> 3` |
 | 20..36 | plane-2 frame, present iff `PLANE2` |
@@ -637,16 +638,15 @@ Full and clear run the driver's production full sequence unchanged. A partial is
 production partial (`eink_job_step`) with the knobs above, except that it never writes
 `1C` by itself: the host names plane 2, so each variant sends the bytes it sent in the
 experiments. With `PLANE2`, pad `FF` and plane 2 = the frame on the panel it is word for
-word the production partial, including its two reset pulses (`eink_init` + step 0); with
-flags 0 it is the production partial before the `1C` fix (no `1C`, OFF transitions lost).
+word the production partial, including its reset pulse; with flags 0 it is the production
+partial before the `1C` fix (no `1C`, OFF transitions lost).
 The clock face's job and the test jobs share one job, so the driver's record of the frame
-on the panel carries over. Without `NO_RESET` the job starts with `eink_init(NULL)` like `display_start()`;
-with it, with `eink_pins_idle()` (P1_1, CS, RST high, SDA, SCL low; RST is never driven
-low). Unless `RELEASE` is set the pins stay at those idle levels after the job (through
-the HAL pad shadow, so across sleep), as in stock, which never releases them after boot;
-production releases them (`APP_EINK_RELEASE_PINS`). So `NO_RESET` without `RELEASE` is
-stock's minute update (PON, registers/LUTs, `18`, DRF, POF, no reset since boot), and
-flags `RELEASE` alone is our production update.
+on the panel carries over. Every job starts with `eink_pins_idle()` (P1_1, CS, RST high, SDA, SCL
+low), because a job before it may have released the pins; then step 0 gives the reset pulse, unless
+`NO_RESET` is set. Unless `RELEASE` is set the pins stay driven after the job (through the HAL pad
+shadow, so across sleep), with P1_1, CS and RST high and SCL low, as in production and in stock.
+So `NO_RESET` is stock's minute update (PON, registers/LUTs, `18`, DRF, POF, no reset pulse), and
+`PLANE2` with the frame on the panel is our production update.
 
 `DEEP_SLEEP` (experiment (8) of `tools/eink-test/README.md`) appends the UC81xx
 deep-sleep command `07` with check byte `A5` (same 9-bit framing) as the last words of
@@ -684,7 +684,7 @@ every byte (9-bit read words).
   - while a job runs (`0x82`);
   - while the panel is in deep sleep (`0x80`, result 7);
   - unless an earlier accepted job without `RELEASE` left the pins driven (`0x80`,
-    result 8). Otherwise RST may float, and the controller may be held in reset.
+    result 8). After a `RELEASE` job RST may float, and the controller may be held in reset.
 
 Stock never reads the controller.
 
@@ -752,9 +752,7 @@ clears VL.
 * Also on the power budget, not yet tuned (the full comparison with stock is in
   [`power.md`](power.md)):
   - 10 s of 100 ms advertising after every reset (recovery window), and during HOLD;
-  - a partial update wakes the chip three more times (the driver steps), and on WF,
-    W2 and W3 the panel pins are released to floating inputs and the panel reset twice per
-    update, where stock keeps the pins driven and doesn't reset it;
+  - a partial update wakes the chip three more times (the driver steps);
   - the sensor supply P2.1 stays on, and the I2C pins float between transfers;
   - while connected, an RTC read over I2C every second (P1_2/P1_3, see KLL-95 in
     power.md);

@@ -56,10 +56,6 @@
 #define APP_SHOW_BATT_PCT         0
 #endif
 
-/* After an e-ink update: 1 = all e-ink pins become inputs (eink_release_pins),
- * 0 = keep the driver's output levels. Panel types LN and A1 always keep them. */
-#define APP_EINK_RELEASE_PINS     1
-
 /* ---- application core (app_main.c) ------------------------------------------------- */
 
 /* FULL build only. When the recovery window closes (recovery.c, kernel timer, BLE up):

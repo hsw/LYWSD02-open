@@ -451,9 +451,6 @@ static void eink_schedule(uint32_t ms)
         if (DISP_JOB->full)
             eink_pending = 2u;
         eink_busy = 0;
-#if APP_EINK_RELEASE_PINS
-        eink_release_pins();
-#endif
         return;
     }
     if (!eink_job_busy_applies(DISP_JOB))
@@ -481,7 +478,6 @@ static bool display_start(bool force_full)
     eink_pending = 0;
     build_frame(frame);
     full = eink_policy_begin_update(&eink_pol) || force_full;
-    eink_init(NULL);          /* pins -> outputs (driver levels), reset; LN, A1: nothing */
     eink_job_start(DISP_JOB, frame, full);   /* LN, A1: may turn a partial into a full */
     eink_busy = 1;
     eink_schedule(eink_job_step(DISP_JOB));
@@ -536,9 +532,6 @@ static void eink_advance(void)
     if (eink_job_gave_up(DISP_JOB))
         app_diag_eink_wait_end(APP_EINK_WAIT_CAP);
     eink_busy = 0;
-#if APP_EINK_RELEASE_PINS
-    eink_release_pins();
-#endif
     app_gatt_update_diag();            /* this job's refresh-wait counters */
 #if APP_EINK_TEST
     if (face_suspended)
@@ -645,11 +638,10 @@ static void eink_test_end(uint8_t result)
     smp_stop();
     eink_busy = 0;
     eink_pending = 0;            /* the clock face stays suspended */
-    /* By default the pins stay at the driver's idle levels (RST/CS/BS high, SDA/SCL low)
-     * as in stock, which never releases them after boot; flag RELEASE makes them inputs
-     * like our production firmware (APP_EINK_RELEASE_PINS). */
     if (tjob.dslp_sent)
         panel_dslp = 1;          /* only a reset pulse wakes the controller now */
+    /* By default the pins stay driven at the levels the job left (RST/CS/BS high, SCL low),
+     * as in our production firmware and in stock; flag RELEASE makes them inputs. */
     if (tstat.flags & APP_EINK_F_RELEASE) {
         eink_release_pins();
         pins_driven = 0;
@@ -743,12 +735,9 @@ uint8_t app_main_eink_test_write(const uint8_t *buf, uint16_t len)
     tstat.smp_taken = 0;
     eink_tjob_start(&tjob, r.mode, r.flags, r.pad, r.frame,
                     (r.flags & APP_EINK_F_PLANE2) ? r.plane2 : NULL);
-    if (!app_eink_req_resets(&r)) {
-        eink_pins_idle();         /* stock: pins to idle levels, no reset edge */
-    } else {
-        eink_init(NULL);          /* production display_start(): outputs, reset pulse */
-        panel_dslp = 0;           /* the reset pulse wakes the controller */
-    }
+    eink_pins_idle();             /* no reset pulse; a RELEASE job may have made them inputs */
+    if (app_eink_req_resets(&r))
+        panel_dslp = 0;           /* the reset pulse of step 0 wakes the controller */
     pins_driven = 1;
     eink_busy = 1;
     tstat.result = APP_EINK_RES_RUNNING;

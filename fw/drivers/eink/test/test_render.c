@@ -106,6 +106,7 @@ static int sda_in_at;               /* SCL clocks since CS fell when SDA was rel
 static int rd_clocks;               /* SCL rising edges while SDA is an input */
 static int sda_drive_while_in;      /* hal_gpio_write(SDA) while it is an input */
 static int cs_falls;
+static int n_inputs;                /* pins but BUSY that became plain inputs: check_inputs() */
 static uint8_t rd_resp[16];
 static int rd_bit;                  /* next response bit */
 static int clk_since_cs;
@@ -141,6 +142,7 @@ void hal_gpio_cfg_input(hal_pin_t p, bool pu)
 {
     (void)pu;
     is_out[p.port][p.pin] = false;
+    if (!is_pin(p, BOARD_EINK_BUSY_PORT, BOARD_EINK_BUSY_PIN)) n_inputs++;
     if (same_pin(p, bus->sda)) sda_release(1);
 }
 #if defined (APP_EINK_TEST) && APP_EINK_TEST
@@ -619,6 +621,32 @@ static void check_reset_times(const char *what)
           (unsigned)rst_settle_us);
 }
 
+/* No pin but BUSY became an input since the last call: the count starts again, so that the next
+ * panel type's checks do not report it as well. */
+static void check_inputs(const char *what)
+{
+    CHECK(n_inputs == 0, "%s: %d pins became inputs", what, n_inputs);
+    n_inputs = 0;
+}
+
+/* Between updates of WF, LN, W2 and W3 the pins stay driven, as in stock: BS, CS and RST high,
+ * SCL low, SDA at the last bit of the power-off's 03. */
+static void check_rest(const char *what)
+{
+    static const struct { hal_pin_t pin; bool level; } rest[] = {
+        { { BOARD_EINK_DCBUSY_PORT, BOARD_EINK_DCBUSY_PIN }, true },
+        { { BOARD_EINK_CS_PORT, BOARD_EINK_CS_PIN }, true },
+        { { BOARD_EINK_RST_PORT, BOARD_EINK_RST_PIN }, true },
+        { { BOARD_EINK_SDA_PORT, BOARD_EINK_SDA_PIN }, true },
+        { { BOARD_EINK_SCL_PORT, BOARD_EINK_SCL_PIN }, false } };
+    int i;
+    for (i = 0; i < (int)(sizeof rest / sizeof rest[0]); i++)
+        CHECK(pin_out(rest[i].pin) && pin_level(rest[i].pin) == rest[i].level,
+              "%s: P%d_%d after it: output %d, level %d", what, rest[i].pin.port, rest[i].pin.pin,
+              pin_out(rest[i].pin), pin_level(rest[i].pin));
+    check_inputs(what);
+}
+
 /* One sequence for WF, W2 and W3: only the waveform set differs. */
 static void test_bus(eink_panel_t panel, int set)
 {
@@ -641,11 +669,12 @@ static void test_bus(eink_panel_t panel, int set)
 
     /* The production partial = stock's partial plus one plane:
      * 1C[prev, FF] right before 18 (eink_job_step: the reset wipes the controller's old
-     * plane, docs/eink-controller.md §6), plus the reset pulses, which the word stream does
+     * plane, docs/eink-controller.md §6), plus the reset pulse, which the word stream does
      * not show. The blocking wrappers' job is all off here, so prev = 0. */
     n_words = 0; total_ms = 0; rst_falls = 0; n_trace = 0; delay_us_sum = 0;
     eink_update(f, false);
     CHECK(rst_falls == 1, "partial: %d resets", rst_falls);
+    check_rest("partial");
     {
         static const uint8_t off[EINK_FRAME_BYTES];
         static const uint16_t head[] = { C(0x04), C(0x00), D(0x0B), C(0x01), D(0x46), D(0x46),
@@ -670,6 +699,7 @@ static void test_bus(eink_panel_t panel, int set)
     n_words = 0; total_ms = 0; rst_falls = 0; n_trace = 0;
     eink_update(f, true);
     CHECK(rst_falls == 2, "full: %d resets", rst_falls);
+    check_rest("full");
     {
         static const uint16_t init[] = { C(0x04), C(0x00), D(0x0B), C(0x01), D(0x46), D(0x46),
             C(0x03), D(0x00), C(0x30), D(0x02) };
@@ -698,6 +728,7 @@ static void test_bus(eink_panel_t panel, int set)
         check_delays("full", waits, 5);
     }
     eink_clear();                       /* leave the wrappers' prev all off */
+    check_inputs("bus test");
     check_reset_times("bus");
     trace_delays = false;
     if (failures != before)
@@ -713,7 +744,8 @@ static int n_exp;
 static bool exp_lost;               /* the job gives up on BUSY (A1): nothing after that */
 static uint8_t exp_prev[EINK_FRAME_BYTES];      /* the frame shown before the job */
 
-/* What the keep_*() helpers have to know about the panel. */
+/* What the keep_*() helpers (LN and A1: the first job is a full refresh) have to know about
+ * the panel. */
 typedef struct {
     void (*expect)(const uint8_t *f, bool full);        /* fills exp_tr, n_exp, exp_lost */
     int partial_resets;             /* a full has one on both */
@@ -774,20 +806,18 @@ static void ln_expect(const uint8_t *f, bool full)
 
 static const keep_t keep_ln = { ln_expect, 1, 4, true };
 
-/* One update as the app does it: eink_init(NULL), start, at most max_steps steps, release.
- * Returns the last step's wait (0 = the job has ended). BUSY is low as a1_busy_at / a1_busy_n
- * say. Each check that finds BUSY high reads it once, so check number and read number agree
- * up to the first low one. */
+/* One update as the app does it: start, at most max_steps steps. Returns the last step's
+ * wait (0 = the job has ended). BUSY is low as a1_busy_at / a1_busy_n say. Each check that
+ * finds BUSY high reads it once, so check number and read number agree up to the first low
+ * one. */
 static uint32_t keep_update(eink_job_t *j, const uint8_t *f, bool full, int max_steps)
 {
     uint32_t ms = 1;
     memcpy(exp_prev, j->prev, sizeof exp_prev);
     n_trace = 0; rst_falls = 0; delay_us_sum = 0;
     busy_reads = 0; busy_low_at = a1_busy_at; busy_low_n = a1_busy_n;
-    CHECK(eink_init(NULL) == 0, "init before an update");
     eink_job_start(j, f, full);
     while (max_steps-- > 0 && (ms = eink_job_step(j)) != 0) trace_put((uint16_t)(T_MS + ms));
-    eink_release_pins();
     return ms;
 }
 
@@ -891,9 +921,6 @@ static void keep_wrappers(const char *name, const eink_config_t *cfg, const uint
 
 static void test_ln(void)
 {
-    static const hal_pin_t high[] = {
-        { BOARD_EINK_RST_PORT, BOARD_EINK_RST_PIN }, { BOARD_EINK_CS_PORT, BOARD_EINK_CS_PIN },
-        { BOARD_EINK_DCBUSY_PORT, BOARD_EINK_DCBUSY_PIN } };
     eink_config_t cfg;
     eink_job_t j;
     uint8_t f1[EINK_FRAME_BYTES], f2[EINK_FRAME_BYTES], f3[EINK_FRAME_BYTES];
@@ -918,11 +945,7 @@ static void test_ln(void)
     keep_run("LN full", &j, f3, true, true, &keep_ln);
     keep_run("LN partial after a full", &j, f2, false, false, &keep_ln);
 
-    /* between updates: idle levels stay driven */
-    for (i = 0; i < 3; i++)
-        CHECK(lvl[high[i].port][high[i].pin], "LN: P%d_%d high after an update", high[i].port, high[i].pin);
-    CHECK(!lvl[BOARD_EINK_SCL_PORT][BOARD_EINK_SCL_PIN], "LN: SCL low after an update");
-    CHECK(!sda_in, "LN: SDA stays an output");
+    check_rest("LN partial");
 
     keep_lost_jobs(&j, f1, f2, f3, &keep_ln);
     /* a new configuration also starts with a full */
@@ -947,19 +970,15 @@ static void test_ln(void)
 
     keep_wrappers("LN", &cfg, f1, f2, 100 + 3500 + 100, 100 + 1500 + 100, &keep_ln);
 
+    check_inputs("LN");
     check_reset_times("LN");
     trace_delays = false;
 
-    /* back to WF: a reset per update again, partials stay partials, the pins are released */
+    /* back to WF: partials stay partials */
     eink_default_config(&cfg, EINK_PANEL_WF);
     CHECK(eink_init(&cfg) == 0, "back to WF");
-    rst_falls = 0;
-    CHECK(eink_init(NULL) == 0 && rst_falls == 1, "WF: eink_init(NULL) resets (%d)", rst_falls);
     eink_job_start(&j, f1, false);
     CHECK(!j.full, "WF: a first partial stays a partial");
-    eink_release_pins();
-    CHECK(sda_in, "WF: pins released");
-    CHECK(eink_init(NULL) == 0, "WF: re-init");
     eink_clear();                       /* leave the wrappers' prev all off */
 }
 
@@ -1084,7 +1103,6 @@ static void test_a1(void)
     uint8_t f1[EINK_FRAME_BYTES], f2[EINK_FRAME_BYTES], f3[EINK_FRAME_BYTES];
     int i, full;
 
-    CHECK(eink_init(NULL) == 0, "WF again");
     memset(lvl, 0, sizeof lvl);     /* as after power-on: no pin driven yet */
     memset(is_out, 0, sizeof is_out);
     lvl[2][3] = true;               /* the unused pin floats high: init must drive it low */
@@ -1111,10 +1129,12 @@ static void test_a1(void)
         CHECK(i + 18 <= n_trace && memcmp(&trace[i], img, sizeof img) == 0, "A1: image of 12:34");
     }
 
-    /* between updates: idle levels stay driven */
-    CHECK(pin_level(bus->rst) && pin_level(bus->cs) && pin_level(bus->scl), "A1: idle levels high");
+    /* between updates the pins stay driven, SDA at the last bit of AD */
+    CHECK(pin_level(bus->rst) && pin_level(bus->cs) && pin_level(bus->scl) && pin_level(bus->sda),
+          "A1: idle levels high");
     CHECK(!lvl[2][3], "A1: P2_3 low");
-    CHECK(!sda_in, "A1: SDA stays an output");
+    CHECK(pin_out(bus->rst) && pin_out(bus->cs) && pin_out(bus->scl) && pin_out(bus->sda) &&
+          is_out[2][3] && n_inputs == 0, "A1: every pin stays an output");
     n_trace = 0;
     eink_power_off();
     CHECK(n_trace == 3 && trace[0] == C(0xAE) && trace[1] == C(0x28) && trace[2] == C(0xAD),
@@ -1219,8 +1239,8 @@ static void test_a1_busy(void)
     a1_leave();
 }
 
-/* Only types with a sequence are accepted. A refused type changes nothing: no reset, and
- * the panel configured before (W2 here, with waits of its own) stays in use. */
+/* Only types with a sequence are accepted, and NULL is not. A refusal changes nothing: no reset,
+ * and the panel configured before (W2 here, with waits of its own) stays in use. */
 static void test_init_types(void)
 {
     eink_state_t s;
@@ -1253,6 +1273,8 @@ static void test_init_types(void)
     }
     eink_default_config(&cfg, EINK_PANEL_WF);
     CHECK(eink_init(&cfg) == 0, "back to WF");
+    n_trace = 0;
+    CHECK(eink_init(NULL) == -1 && n_trace == 0, "NULL refused, no reset");
 }
 
 /* ---------------- prev: the old plane 1C of a partial ---------------- */
@@ -1608,9 +1630,20 @@ static void test_tjob(void)
     CHECK(lvl[BOARD_EINK_CS_PORT][BOARD_EINK_CS_PIN], "idle: CS high");
     CHECK(!lvl[BOARD_EINK_SCL_PORT][BOARD_EINK_SCL_PIN], "idle: SCL low");
 
+    /* flag RELEASE: inputs after the job, which the next one drives again */
+    n_inputs = 0;
+    eink_release_pins();
+    CHECK(n_inputs == 5 && !pin_out(bus->rst) && sda_in, "eink_release_pins: %d inputs", n_inputs);
+    n_inputs = 0;
+    eink_pins_idle();
+    trace_reset();
+    run_tjob(EINK_TJOB_PARTIAL, 0, 0xFF, f, NULL);
+    check_partial("partial after a release", true, true, f, NULL, 0xFF);
+    check_rest("partial after a release");
+
     /* eink_init gives a reset (RST low, then the pulse) */
     trace_reset();
-    CHECK(eink_init(NULL) == 0, "re-init");
+    CHECK(eink_init(&cfg) == 0, "re-init");
     CHECK(rst_falls == 1 && n_trace == 1 && trace[0] == T_RESET, "eink_init: one reset pulse (falls %d, trace %d)", rst_falls, n_trace);
 
     /* refresh-wait phase: after the DRF step, before the POF step */

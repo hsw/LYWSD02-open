@@ -18,18 +18,21 @@ answers but holds no valid time (test_rtc.py tests the RTC). On top:
     set_pad_functions() runs. The pad latch hides this from the panel, so it is not part of
     the trace; when the latch opens, every panel pin must have the mode and level it had.
 
-Every update is captured from its eink_init(NULL) to the next one and compared, words,
+Every update is captured from its eink_job_start() to the next one and compared, words,
 resets and timer waits, with the driver alone (test_eink_diff.Ours, a second emulator) for
 the same frame and kind of refresh. On all types but A1 each update also has to be complete by
-itself, from the reset to a power-off when the panel is no longer busy (panel.update_faults()).
+itself, from its one reset per refresh to a power-off when the panel is no longer busy
+(panel.update_faults()).
+
+On all types the pins stay driven after boot. Whenever the chip wakes up and no job runs, they must
+have stock's levels (Panel.rest), after jobs that ended, were dropped or given up; and no pin may
+change its mode once the first update has started.
 
 Scenarios:
   run      POR boot with the boot-guard hint: first update a partial on WF, W2 and W3 and a
            full on LN and A1, the full at the end of the guard window, then minute partials;
            every frame shows the values just measured (late render) and "--:--", drawn with the
-           panel type's segment map; on LN and A1 the pins are never
-           released, RST does not move after the last full on A1 and once per update on LN, on
-           the others the pins are inputs between updates; DIAG says driven, with the type;
+           panel type's segment map; DIAG says driven, with the type;
   plain    no boot-guard hint (no valid image in the other bank): one full refresh first,
            none at the end of the window;
   busylow  W2, W3 with BUSY low: the same fixed waits, no wake-up source armed, nothing
@@ -38,7 +41,8 @@ Scenarios:
            full one if the guard window ended meanwhile;
   timer    no free timer after the 1st, 2nd or 3rd step call of a minute update: dropped, the
            measurement still ends, the next minute's update is a full with a reset on LN and
-           A1 (a partial as always on the others), then partials again;
+           A1 (a partial as always on the others), then partials again, each with one reset, on
+           A1 with none;
   dropped  no free timer while a full refresh is already requested: the next minute's update is
            that full, and only one;
   a1busy   A1: BUSY high 480 ms late sends the same words; BUSY stuck low ends the job after
@@ -77,8 +81,8 @@ from test_recovery import PERIPH_T, RESULTS, SURVIVE_MS, check, finish
 
 VERBOSE = "-v" in sys.argv
 
-# LN, A1: pins stay driven between updates, the first job is a full. A1: no reset before a partial
-KEEPS = tuple(t for t, p in PANELS.items() if p.exact)
+# LN, A1: the first job is a full. A1: no reset before a partial
+FIRST_FULL = tuple(t for t, p in PANELS.items() if p.exact)
 WINDOW_END = PERIPH_T + SURVIVE_MS  # survived mark: end of the boot-guard hint
 FIRST_MINUTE = PERIPH_T + 60_000    # no time in the RTC: 60 s from the peripheral start
 MINUTE = 60_000
@@ -105,15 +109,16 @@ class Clock(Bench):
         self.updates: list[dict] = []        # t, start (event index), state of the pins
         self.wake_errors: list[str] = []
         self.wakes = 0
+        self.rest_errors: list[str] = []
+        self.rests = 0                       # wake-ups with no job running, after the first one
         self.fail_eink_timer = -1            # fail the n-th e-ink timer from now (0 = next)
         self.at = 0                          # time of the last step marker
         eink_cb = elf.addr("eink_timer_cb") & ~1
 
-        def init_probe(em):
-            if em.arg(0) == 0:               # display_start()
-                self.at = self.r.now
-                self.updates.append({"t": self.r.now, "start": len(em.events),
-                                     "state": panel_state(em, self.pins)})
+        def start_probe(em):
+            self.at = self.r.now
+            self.updates.append({"t": self.r.now, "start": len(em.events),
+                                 "state": panel_state(em, self.pins)})
 
         def step_marker(em):
             if em.u8(self.job + self.off_step) == 0:
@@ -129,7 +134,7 @@ class Clock(Bench):
             return self.fail_eink_timer < 0
         self.r.no_timer = no_timer
 
-        e.probe(elf.addr("eink_init"), init_probe)
+        e.probe(elf.addr("eink_job_start"), start_probe)
         e.probe(elf.addr("eink_job_step"), step_marker)
 
     # ---- pins ---------------------------------------------------------------------------
@@ -139,15 +144,28 @@ class Clock(Bench):
         return {n: (g.is_output(p, i), g.level(p, i) if g.is_output(p, i) else 0)
                 for (p, i), n in self.pins.items()}
 
-    def pin_events(self, start: int) -> list:
-        return [ev for ev in self.e.events[start:]
+    def pin_events(self, start: int, end: int | None = None) -> list:
+        return [ev for ev in self.e.events[start:end]
                 if ev[0] in ("gpio", "mode") and (ev[1], ev[2]) in self.pins]
+
+    def rest_fault(self) -> str:
+        """The pins if they are not as they have to be after a job, else "". SDA stays at the last
+        bit sent, so its level is known only after a job that went to its end."""
+        want = {n: (True, int(v)) for n, v in (x.split("=") for x in PANELS[self.ptype].rest.split())}
+        got = self.pads()
+        if self.e.u8(self.job + self.off_step) != 0xFF or fcall(self.e, "eink_job_gave_up", self.job):
+            got["SDA"] = got["SDA"][0], want["SDA"][1]
+        return "" if got == {**want, "AUX": (False, 0)} else str(got)
 
     def sleep_and_wake(self):
         """Extended sleep: the GPIO block forgets everything; the wake-up restores it."""
         e, r = self.e, self.r
         if not e.u8(e.elf.addr("periph_ready")):
             return
+        if self.updates and not self.flag("eink_busy"):
+            self.rests += 1
+            if fault := self.rest_fault():
+                self.rest_errors.append(f"t={r.now}: {fault}")
         g, before, n = e.gpio, self.pads(), len(e.events)
         for port in g.latch:
             g.latch[port] = 0
@@ -211,9 +229,16 @@ class Clock(Bench):
         return not (self.flag("eink_busy") or self.flag("eink_pending")
                     or self.timers_of("eink_timer_cb") or self.flag("meas_pending"))
 
-    def done(self):
+    def done(self, end: int | None = None):
+        """end: index in Emu.events, a test job after it may configure the pins again."""
         check(f"{self.u.dev.name}: panel pins as before after each of the {self.wakes} wake-ups",
               self.wakes > 0 and not self.wake_errors, "; ".join(self.wake_errors[:2]))
+        if self.updates:
+            modes = [ev for ev in self.pin_events(self.updates[0]["start"], end) if ev[0] == "mode"]
+            check(f"{self.u.dev.name}: between updates every pin but BUSY is driven, at stock's level "
+                  f"({self.rests} times), and no pin changes its mode",
+                  self.rests > 0 and not self.rest_errors and not modes,
+                  "; ".join(self.rest_errors[:2] + [str(modes[:2])]))
         finish(self.u)
 
 
@@ -296,7 +321,7 @@ def label(ptype: int) -> str:
 
 def scenario_run(ptype: int):
     print(f"\n== type {label(ptype)}: boot with the hint, guard window, minutes ==")
-    name, keeps = f"run {label(ptype)}", ptype in KEEPS
+    name = f"run {label(ptype)}"
     b = Clock(f"panel-{ptype}", ptype)
     r = b.r
     r.run_until(PERIPH_T - 10)
@@ -306,28 +331,12 @@ def scenario_run(ptype: int):
     check(f"{name}: the boot-guard hint is on for the first update", b.flag("boot_screen") == 1)
     b.run(WINDOW_END - 10)
     check(f"{name}: idle before the end of the window", b.idle())
-    b.run(FIRST_MINUTE - 10)
-    quiet, pads = len(b.e.events), b.pads()
-    if keeps:
-        check(f"{name}: between updates every pin but BUSY is driven, RST and CS high",
-              all(out == (n != "AUX") for n, (out, _) in pads.items())
-              and pads["RST"][1] and pads["CS"][1], str(pads))
-    else:
-        check(f"{name}: between updates every pin is an input",
-              not any(out for out, _ in pads.values()), str(pads))
     b.run(FIRST_MINUTE + 2 * MINUTE + 10_000)
-    compare(b, name, [(PERIPH_T, FULL if keeps else PARTIAL), (WINDOW_END, FULL)]
+    compare(b, name, [(PERIPH_T, FULL if ptype in FIRST_FULL else PARTIAL), (WINDOW_END, FULL)]
             + [(FIRST_MINUTE + i * MINUTE, PARTIAL) for i in range(3)])
     lengths = [b.steps(k)[-1][0] - b.steps(k)[0][0] for k in range(len(b.updates))]
     check(f"{name}: the updates take {LENGTH[ptype][0]} ms (partial) and {LENGTH[ptype][1]} ms (full)",
           lengths == [LENGTH[ptype][k] for _, k in b.kinds()], str(lengths))
-    if keeps:
-        evs = b.pin_events(quiet)
-        rst = next(p for p, n in b.pins.items() if n == "RST")
-        moves = [ev[3] for ev in evs if ev[0] == "gpio" and (ev[1], ev[2]) == rst and not ev[3]]
-        want = 3 if ptype == LN else 0
-        check(f"{name}: three minute updates: {want} reset pulses, no pin changes its mode",
-              evs and len(moves) == want and not [ev for ev in evs if ev[0] == "mode"], str(moves))
     # late render: the frame sent has the values measured at the start of its own update
     drv, wrong = Driver(ptype).o, []
     for k, u in enumerate(b.updates):
@@ -389,7 +398,7 @@ def scenario_request(ptype: int):
     b.run(t2 + 200)
     b.r.call("app_main_set_time", 1_700_000_000, 0, 0)
     b.run(FIRST_MINUTE + 15_000)
-    compare(b, name, [(PERIPH_T, FULL if ptype in KEEPS else PARTIAL), (t1, PARTIAL),
+    compare(b, name, [(PERIPH_T, FULL if ptype in FIRST_FULL else PARTIAL), (t1, PARTIAL),
                       (t1 + part, FULL), (FIRST_MINUTE, PARTIAL), (FIRST_MINUTE + part, PARTIAL)])
     check(f"{name}: idle at the end", b.idle())
     b.done()
@@ -397,7 +406,7 @@ def scenario_request(ptype: int):
 
 def scenario_timer(ptype: int):
     print(f"\n== type {label(ptype)}: no free timer in the middle of an update ==")
-    keeps = ptype in KEEPS
+    first_full = ptype in FIRST_FULL
     b = Clock(f"timer-{ptype}", ptype)
     calls = [0, 1, 4] if ptype == 6 else [0, 1, 2]       # A1: the image is part of step 1
     k = 2                                    # update 2 is the first minute's
@@ -405,7 +414,7 @@ def scenario_timer(ptype: int):
         name = f"timer {label(ptype)}, call {lost + 1}"
         t = FIRST_MINUTE + (k - 2) * MINUTE
         b.run(t - 10)
-        pads, n_meas = b.pads(), len(b.meas())
+        n_meas = len(b.meas())
         b.fail_eink_timer = lost
         b.run(t + 10_000)
         want = b.log[b.meas()[-1][0]][3]
@@ -413,28 +422,22 @@ def scenario_timer(ptype: int):
         check(f"{name}: job dropped after it, nothing left running, the measurement ended",
               got == calls[:lost + 1] and b.idle() and len(b.meas()) == n_meas + 1
               and b.readings()[1] == round(want[0] * 100), f"steps {got} rd {b.readings()} {want}")
-        now = b.pads()
-        check(f"{name}: pins as between updates" + (", all still driven" if keeps else ""),
-              {n: o for n, (o, _) in now.items()} == {n: o for n, (o, _) in pads.items()}
-              and (not keeps or (now["RST"][1] and now["CS"][1])), str(now))
         b.run(t + 2 * MINUTE + 10_000)
         kinds = b.kinds()[k + 1:]
-        check(f"{name}: the next update is a " + ("full" if keeps else "partial")
+        check(f"{name}: the next update is a " + ("full" if first_full else "partial")
               + ", the one after it a partial",
-              kinds == [(t + MINUTE, FULL if keeps else PARTIAL), (t + 2 * MINUTE, PARTIAL)],
+              kinds == [(t + MINUTE, FULL if first_full else PARTIAL), (t + 2 * MINUTE, PARTIAL)],
               str(kinds))
         resets = [b.flow(i).count("RESET") for i in (k + 1, k + 2)]
-        # LN: one per job, A1: only the full; the others: one from eink_init(NULL), one from the
-        # driver's first step
-        want = [1, 1] if ptype == LN else [1, 0] if keeps else [2, 2]
-        check(f"{name}: resets of these two", resets == want, str(resets))
+        # one per refresh, on A1 only in the full
+        check(f"{name}: resets of these two", resets == [1, 0 if ptype == A1 else 1], str(resets))
         k += 3
     b.done()
 
 
 def scenario_dropped(ptype: int):
     print(f"\n== type {label(ptype)}: an update dropped while another one is requested ==")
-    keeps, name = ptype in KEEPS, f"dropped {label(ptype)}"
+    name = f"dropped {label(ptype)}"
     b = Clock(f"dropped-{ptype}", ptype)
     t = WINDOW_END - 50                      # a partial is running when the guard window ends ...
     b.run(t)
@@ -444,7 +447,7 @@ def scenario_dropped(ptype: int):
     b.fail_eink_timer = 0                    # ... and there is no timer for the rest of it
     b.run(FIRST_MINUTE - 10)
     check(f"{name}: nothing left running", not b.flag("eink_busy") and not b.timers_of("eink_timer_cb"))
-    want = [(PERIPH_T, FULL if keeps else PARTIAL), (t, PARTIAL)]
+    want = [(PERIPH_T, FULL if ptype in FIRST_FULL else PARTIAL), (t, PARTIAL)]
     # the update that takes over the full gets no timer either: for its first step, then for
     # the one after the image
     t = FIRST_MINUTE
@@ -507,9 +510,6 @@ def scenario_a1busy():
     check("a1busy: no image was sent, the measurement was published all the same",
           not image and b.readings()[1] == round(want_t[0] * 100), f"{image} {b.readings()}")
     check("a1busy: DIAG counts both as given up", waits() == (0, 2, 0), str(waits()))
-    pads = b.pads()
-    check("a1busy: pins still driven, RST and CS high", pads["RST"] == (True, 1)
-          and pads["CS"] == (True, 1), str(pads))
 
     b.panel.set_busy(True)
     b.run(t + 2 * MINUTE + 10_000)
@@ -559,7 +559,7 @@ def scenario_einktest():
         n = len(b.e.events)
         reqs = {"partial": bytes([1, 0, 0xFF]) + bytes(17), "full": bytes([2, 0, 0xFF]) + bytes(17),
                 "read": bytes([4, 0, 0x70, 2]), "select": bytes([5, 1])}
-        if ptype in KEEPS:
+        if ptype in FIRST_FULL:
             rcs = {k: gatt_write(b.e, idx, v) for k, v in reqs.items()}
             buf = b.e.alloc(40)
             fcall(b.e, "app_main_eink_test_status", buf)
@@ -568,11 +568,12 @@ def scenario_einktest():
                   f"{rcs} {b.e.read(buf, 3).hex()}")
             b.run(FIRST_MINUTE + 10_000)
             check(f"{name}: the clock face goes on", b.kinds()[2:] == [(FIRST_MINUTE, PARTIAL)])
+            b.done()
         else:
             rc = gatt_write(b.e, idx, reqs["partial"])
             check(f"{name}: a test partial is taken", rc == 0 and b.flag("eink_busy") == 1, f"{rc:#x}")
             b.run(b.r.now + 10_000)
-        b.done()
+            b.done(n)
 
 
 def scenario_checker():
@@ -594,7 +595,8 @@ def scenario_checker():
     undriven = [Tok("cmd", 0x02, 0, pins=pins.replace(" SDA", "")), off[1]]
     for what, toks, rise, want in (
             ("one refresh", one(1_200), [1_200], []),
-            ("two passes, two resets first", reset + good * 2, two, []),
+            ("two passes", good * 2, two, []),
+            ("two passes, two resets first", reset + good * 2, two, [order]),
             ("the new image before the old one", one(1_200, image=mode + new + old), [1_200], []),
             ("too early", one(1_100), [1_200], [early(100)]),
             ("the first of two passes too early", one(100) + good, two, [early(2_350)]),
@@ -603,7 +605,7 @@ def scenario_checker():
             ("no reset", one(1_200, reset=[]), [1_200], [order]),
             ("no reset before the second pass", good + one(4_100, reset=[]), two, [order]),
             ("no power-on", one(1_200, on=[]), [1_200], [order]),
-            ("three resets", reset * 2 + good, [1_200], [order]),
+            ("two resets", reset + good, [1_200], [order]),
             ("no settings, no image", one(1_200, image=[]), [1_200], [order]),
             ("no settings", one(1_200, image=new), [1_200], [order]),
             ("no image", one(1_200, image=mode), [1_200], [order]),
@@ -646,8 +648,9 @@ def main():
             scenarios = [scenario_run, scenario_plain]
             if ptype in (2, 3):
                 scenarios.append(scenario_busylow)
-            if ptype not in (2, 3):          # to the application the same as WF
-                scenarios += [scenario_request, scenario_timer, scenario_dropped]
+            else:                            # W2 and W3 are the same as WF to the application
+                scenarios += [scenario_request, scenario_dropped]
+            scenarios.append(scenario_timer)
             for scenario in scenarios:
                 play(scenario, ptype)
         play(scenario_a1busy)

@@ -183,8 +183,9 @@ cuts off leaves the old picture. `Screen` reads the words on the wire by `docs/e
 through our driver's tables, so an error in those shows. A damaged word, or segments that form no digit
 or sign, raise `PanelError`; so does a `read()` in the middle of a full refresh (`Screen.seen()` returns
 the text of the error instead), and a reset of a panel that was not switched off after its refresh. A
-test that ends a job early calls `Screen.cut_off()` first. `Screen` takes what it has read out of
-`Emu.events` (450,000 events an hour), so other checks of the same run cannot use them.
+test that ends a job early calls `Screen.cut_off()`, so that no part of it counts for the next update.
+`Screen` takes what it has read out of `Emu.events` (450,000 events an hour), so other checks of the
+same run cannot use them.
 
 ### Chip resets
 
@@ -566,9 +567,8 @@ markers. The script compares, per type:
 2. LN and A1 only: the first job after `eink_init(&cfg)`. A partial is asked for, and the driver
    must send stock's full refresh (LN: its first pass only, see below);
 3. the partial update: stock wake (`disp_panel_reset`, as its `set_pad_functions` does) +
-   `disp_refresh_dispatch()` + timer chain, against ours: `eink_init(NULL)` +
-   `eink_job_start/step` + `eink_release_pins`, the same flow as `app_main.c`
-   `display_start()`, on one zeroed job as the app's retained one;
+   `disp_refresh_dispatch()` + timer chain, against ours: `eink_job_start/step`, the same flow
+   as `app_main.c` `display_start()`, on one zeroed job as the app's retained one;
 4. the full refresh: stock with the full flag `ctx+0x12` forced; it refreshes its shadow
    frame, which is the same content here;
 5. a second partial (12:35);
@@ -590,7 +590,7 @@ What "equal" means depends on the type:
 | busy-waits, words, SCL phases | about as long as stock's | about as long as stock's |
 | SCL when CS falls and rises | same level | same level |
 | pins driven in words, resets and timer waits | same, with the same idle levels | same, with the same idle levels |
-| pins between updates (not compared) | inputs; stock's stay driven | driven, as stock's |
+| pins after every update | same pins driven, same levels | same pins driven, same levels |
 
 - **LN** is compared with stock's trace after the three changes that the driver makes on purpose: a
   reset before the power-on of a partial and `1C[~prev, 80]` before its `18` (`ln_partial()`), and no
@@ -603,11 +603,11 @@ What "equal" means depends on the type:
 - **Pins driven:** a level written to a pin that is an input does not reach the panel. So the decoder
   names, for every word, reset and timer wait, the pins that were outputs all the time, and the level
   of those that should not move (RST, P1_1, A1's unused P2_3, CS and SCL during a wait). A change of
-  that level on the way counts, also if it is back at the end. Only the wake-up pulse may have one: there
-  stock raises CS and P1_1 while RST is low, and so do we.
+  that level on the way counts, also if it is back at the end. Only stock's wake-up pulse has one: there
+  stock raises CS and P1_1 while RST is low. Ours are high all the time.
 - **The wake-up pulse** of stock is hidden from the panel by the pad latch on a clock
   (`docs/eink-controller.md` §2). For LN and A1 it is left out of the capture; for WF, W2 and
-  W3 it is shown.
+  W3 it is shown: stock has no other reset to compare the one of our partial with.
 - **The end of A1's full refresh:** stock sends the last power-down from a separate timer, so the
   wait after the last word is not compared there. The host test (`make -C fw eink-test`) checks it.
 
@@ -635,20 +635,21 @@ with the mode and level it had.
 
 Each update is compared (words, resets, timer waits) with the driver alone in a second emulator,
 for the same frame and kind of refresh, and the panel's pins must be outputs in every word and
-reset. A chip reset at any time, start-up included, ends the scenario as failed. The frames
-themselves must show `--:--` and the values just measured, drawn with the panel type's segment map.
+reset. Between updates, also after a dropped job, all of them but BUSY stay driven at stock's
+levels, and none changes its mode. A chip reset at any time, start-up included, ends the scenario as
+failed. The frames themselves must show `--:--` and the values just measured, drawn with the panel
+type's segment map.
 Expected per type:
 
 | | WF, W2, W3 | LN, A1 |
 |---|---|---|
 | first update, boot-guard hint on | partial | full |
 | end of the guard window | full | full |
-| minute updates | partial, reset first | partial; LN: one reset first, A1: RST never moves |
-| pins between updates | inputs | driven |
+| minute updates | partial, one reset first | partial; LN: one reset first, A1: RST never moves |
 | update after a dropped partial (no free timer) | partial | full with a reset |
 | update after a dropped full | full | full with a reset |
 
-On all types but A1 every refresh must be complete on the wire: reset, power-on, settings and
+On all types but A1 every refresh must be complete on the wire: one reset, power-on, settings and
 the new image, refresh, power-off, and nothing else (`panel.update_faults()`, also used by
 `test_eink_busy.py`). The power-off must come when the panel is no longer busy: a busy panel
 ignores it and stays powered. The suite also tests this check itself.
@@ -723,24 +724,24 @@ the real timer callbacks; the wire is decoded with `panel.decode()`. Checks: a
 write in the window is refused with `0x83` and drives no pin; during the first clock-face
 job `0x82`, after which the clock face stays suspended (no e-ink pin activity through the
 survived-mark refresh and two minute ticks); full and clear give the word stream of the
-production full (`eink_init(NULL)` + `eink_job_*` in the same emulator); the clock face's
+production full (`eink_job_*` in the same emulator); the clock face's
 job is the test job's base (no `eink_job` symbol, `base.prev` holds the face's frame); a
-partial with `PLANE2` = prev the production partial word for word with its two reset
-pulses (`1C[prev, FF]` before `18`); flags 0 the old production partial, the same words
+partial with `PLANE2` = prev the production partial word for word with its one reset
+pulse (`1C[prev, FF]` before `18`); flags 0 the old production partial, the same words
 without the `1C` plane; every job leaves `base.prev` = its frame; `NO_RESET` the old
 words with RST never low and the pins left driven; `NO_PON`, `PLANE2` + pad `00`,
-pad `00`; `RELEASE` leaves every e-ink output an input; `DEEP_SLEEP` ends with `07 A5`
-and blocks `NO_RESET` jobs and reads until a reset; READ (mode 4) against an emulated
-controller (a listener that drives SDA while it is an input): refused before a test job
-drove the pins, after `RELEASE`, in deep sleep and while busy; one CS frame, SDA switched
-to input with pull-down after the 9 command clocks and before the first read clock,
-never written while an input, the bytes in all three framings, `00` from a silent
-controller; `SAMPLE` / `SAMPLE_FLG`: the job's words and duration unchanged, sample
-count, P0_7 / FLG events (P0_7 toggled mid-refresh), both passes of a full, select
-pages; a second write while a job runs is `0x82`; bad lengths `0x0D`, bad parameters
-`0x80` (incl. reads of opcodes off the read list); status counters; DIAG bit6; flash
-invariants. On a production FULL image it checks that no EINK_TEST code or flag is
-present.
+pad `00`; `RELEASE` leaves every e-ink output an input, and the next job drives them
+again; `DEEP_SLEEP` ends with `07 A5` and blocks `NO_RESET` jobs and reads until a
+reset; READ (mode 4) against an emulated controller (a listener that drives SDA while it
+is an input): refused before a test job drove the pins, after `RELEASE`, in deep sleep
+and while busy; one CS frame, SDA switched to input with pull-down after the 9 command
+clocks and before the first read clock, never written while an input, the bytes in all
+three framings, `00` from a silent controller; `SAMPLE` / `SAMPLE_FLG`: the job's words
+and duration unchanged, sample count, P0_7 / FLG events (P0_7 toggled mid-refresh), both
+passes of a full, select pages; a second write while a job runs is `0x82`; bad lengths
+`0x0D`, bad parameters `0x80` (incl. reads of opcodes off the read list); status
+counters; DIAG bit6; flash invariants. On a production FULL image it checks that no
+EINK_TEST code or flag is present.
 
 ## Assumptions
 

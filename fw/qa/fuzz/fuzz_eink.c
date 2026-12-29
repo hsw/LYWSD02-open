@@ -6,11 +6,11 @@
  *   E3  the temperature cells read back as the input (0.1 degC / degF truncated) for
  *       every value the 3.5-digit field can show (-9.9 .. 199.9), 'L' below -9.9;
  *   E4  a partial / full job sends exactly the frame (resp. its inverse) as data planes
- *       with one refresh per pass and always ends with power-off; every bus word has 9 bits;
- *       on LN all planes are inverted, a full has one pass, a job after an unfinished one is a
- *       full refresh, and every job resets the panel once; A1 (its own pin roles and words)
- *       sends no old plane and the image least significant bit first, only a full resets it,
- *       and a BUSY line that stays low for a while or for good only delays or ends the job;
+ *       with one reset and one refresh per pass and always ends with power-off; every bus
+ *       word has 9 bits; on LN all planes are inverted, a full has one pass and a job after an
+ *       unfinished one is a full refresh; A1 (its own pin roles and words) sends no old plane
+ *       and the image least significant bit first, only a full resets it, and a BUSY line
+ *       that stays low for a while or for good only delays or ends the job;
  *   E5  the refresh policy never divides by zero and forces a full refresh at :00/:30. */
 #include "fuzz_common.h"
 #include "hal.h"
@@ -22,6 +22,7 @@
 static bool lvl[8][16];
 static uint16_t words[2048];
 static unsigned n_words, bitcnt, n_resets;
+static unsigned reset_at[2];        /* the words sent before each reset */
 static uint16_t shreg;
 
 /* the panel's pin roles: A1's CS is WF's RST and so on */
@@ -43,8 +44,11 @@ void hal_delay_us(uint32_t us) { (void)us; }
 void hal_delay_ms(uint32_t ms) { (void)ms; }
 static void count_reset(hal_pin_t p, bool old, bool hi)
 {
-    if (same_pin(p, bus->rst) && old && !hi)
+    if (same_pin(p, bus->rst) && old && !hi) {
+        if (n_resets < 2)
+            reset_at[n_resets] = n_words;
         n_resets++;
+    }
 }
 void hal_gpio_cfg_output(hal_pin_t p, bool hi)
 {
@@ -115,14 +119,23 @@ static int plane_after(uint8_t c, unsigned nth, uint8_t out[EINK_FRAME_BYTES])
 static void check_uc_words(const uint8_t frame[EINK_FRAME_BYTES], const uint8_t prev[EINK_FRAME_BYTES],
                            bool full, bool ln)
 {
+    static const uint16_t order[] = { 0x004, 0x012, 0x002 };    /* PON, DRF, POF */
+    const unsigned passes = full && !ln ? 2u : 1u;
     uint8_t plane[EINK_FRAME_BYTES];
-    unsigned j, refreshes = 0;
+    unsigned j, k, seen = 0;
 
-    for (j = 0; j < n_words; j++)
-        refreshes += words[j] == 0x012;
-    QA_CHECK(refreshes == (full && !ln ? 2u : 1u), "%u refreshes", refreshes);
-    if (ln)
-        QA_CHECK(n_resets == 1u, "LN: %u resets", n_resets);
+    for (j = 0; j < n_words; j++) {     /* each pass: a reset, then these three */
+        for (k = 0; k < 3u; k++) {
+            if (words[j] != order[k])
+                continue;
+            QA_CHECK(seen < 3u * passes && seen % 3u == k, "word %u: %02X out of order", j, words[j]);
+            QA_CHECK(k != 0 || (seen / 3u < n_resets && reset_at[seen / 3u] == j),
+                     "no reset right before pass %u", seen / 3u + 1);
+            seen++;
+        }
+    }
+    QA_CHECK(seen == 3u * passes && n_resets == passes, "%u of %u words, %u resets",
+             seen, 3u * passes, n_resets);
     if (ln || !full) {
         uint8_t old[EINK_FRAME_BYTES];
         const uint8_t *want = full ? frame : prev;
@@ -162,6 +175,7 @@ static void check_a1_words(const uint8_t frame[EINK_FRAME_BYTES], bool full, boo
 {
     unsigned i, j, images = 0;
     QA_CHECK(n_resets == (full ? 1u : 0u), "A1: %u resets", n_resets);
+    QA_CHECK(!full || reset_at[0] == 0, "A1: a reset after %u words", reset_at[0]);
     for (i = 0; i < n_words; i++) {
         if (words[i] != 0x0A8) {
             QA_CHECK(!(words[i] & 0x100u), "A1: data word %u outside an image", i);
@@ -274,8 +288,6 @@ static void fuzz_job(qa_rd_t *r, const uint8_t raw[EINK_STATE_BYTES])
     n_words = 0;
     n_resets = 0;
     busy_reads = 0;
-    if (ln || a1)
-        QA_CHECK(eink_init(NULL) == 0, "LN, A1: init before an update");
     eink_job_start(&job, frame, asked);
     QA_CHECK((job.full != 0) == full, "type %d: full %d, expected %d", (int)cfg.panel,
              job.full, full);

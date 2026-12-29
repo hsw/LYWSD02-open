@@ -151,21 +151,16 @@ typedef struct {
  * WF, W2, W3 2500 / 4000 (stock partial in overlay mode: 700), LN 1500 / 3500,
  * A1 1500 / 2000. Any other type gets WF's values; eink_init() is what refuses a type. */
 void eink_default_config(eink_config_t *cfg, eink_panel_t panel);
-/* Configure pins and pulse reset. Returns 0, or -1 for an
- * unsupported panel type. With a configuration: once at the start; later only while no job
- * runs; a job that was running must not be stepped any further. With NULL (configuration
- * kept): right before each eink_job_start(). Not after every wake-up: the HAL restores the
- * pins then (hal_da14585_restore_pads()), and a job sleeps through its waits, so the reset
- * pulse would cut off a running refresh.
- * LN and A1 keep their pins driven between updates, as stock: there eink_init(NULL) does
- * nothing (LN's job gives the reset itself; A1 gets none, its controller keeps the old image,
- * which a partial needs), and eink_release_pins() leaves the pins driven (the HAL restores
- * their levels after a wake-up). */
+/* Configure pins and pulse reset. Returns 0, or -1 for NULL or an unsupported panel type.
+ * Once at the start; later only while no job runs; a job that was running must not be
+ * stepped any further. Not before an update: the job gives the reset itself (an A1 partial
+ * none: its controller keeps the old image, which a partial needs). Not after a wake-up
+ * either: from here on the pins stay driven, as in stock, at the levels the last job left,
+ * and the HAL restores them (hal_da14585_restore_pads()). A job sleeps through its waits, so
+ * a reset pulse there would cut off a running refresh. */
 int  eink_init(const eink_config_t *cfg);
 /* Send POF (0x02 + data 0x03; A1: AE 28 AD). The jobs below already end with it. */
 void eink_power_off(void);
-/* Turn all e-ink pins into inputs before long sleep / shutdown (LN, A1: does nothing). */
-void eink_release_pins(void);
 
 /* Non-blocking update: start a job, then call eink_job_step() after the returned delay
  * (milliseconds) until it returns 0. Each call sends its words with
@@ -263,7 +258,7 @@ void eink_clear(void);  /* full refresh of an all-off frame (stock step 0) */
  * The test partial never writes 1C on its own: the host names plane 2 explicitly, so every
  * variant of the experiments in docs/eink-controller.md §6 sends the same bytes as when it
  * was run. Hence:
- *   flags PLANE2, pad 0xFF, plane2 = base.prev  word for word eink_job_step()'s partial
+ *   flags PLANE2, pad 0xFF, plane2 = base.prev  eink_job_step()'s partial, words and reset
  *                       (variant E, production since 2026-12-19);
  *   flags 0, pad 0xFF   the production partial before that: reset, 18 only, no 1C
  *                       (variant B, which loses OFF transitions; kept for comparison);
@@ -297,8 +292,12 @@ void     eink_tjob_start(eink_tjob_t *job, uint8_t mode, uint8_t flags, uint8_t 
                          const uint8_t plane2[EINK_FRAME_BYTES]);
 uint32_t eink_tjob_step(eink_tjob_t *job);
 /* Pins to outputs at their idle levels (BS, CS, RST high; SDA, SCL low) WITHOUT the
- * reset pulse that eink_init() gives (eink_init drives RST low first). */
+ * reset pulse that eink_init() gives (eink_init drives RST low first). Needed before a job
+ * if eink_release_pins() ran after the last one. */
 void     eink_pins_idle(void);
+/* All e-ink pins become inputs, as after every update of our production firmware until
+ * 2026-12-29. */
+void     eink_release_pins(void);
 /* eink_job_in_refresh() of the test job's base */
 uint8_t  eink_tjob_in_refresh(const eink_tjob_t *job);
 

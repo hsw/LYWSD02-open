@@ -62,9 +62,10 @@ dummy-bit framing.
 
 | Variant | Tool flags | Wire |
 |---|---|---|
-| **stock** minute update | `--no-reset` | no RST pulse since boot, pins kept driven (P1_1, CS, RST high, SDA, SCL low), PON, registers and LUTs, `18[frame, FF]`, DRF, 2.5 s, POF. Stock's wake-up reset in `periph_init` runs while the pads are latched, so the panel never sees it |
-| **our production firmware** | `--reset --release --plane2-prev` | `eink_init` (RST low, then a pulse) plus a second pulse in step 0, registers and LUTs, then `1C[frame on the panel, FF]` before `18[frame, FF]`: the reset wipes the controller's old plane, so production rewrites it (`docs/eink-controller.md` §6). The pins are released to inputs after the job (`APP_EINK_RELEASE_PINS`) |
-| old production (before the `1C` fix) | `--reset --release` | as production without the `1C` plane: segments turn on but never off. A test partial never writes `1C` unless asked, so this stays reproducible for comparison |
+| **stock** minute update | `--no-reset` | no RST pulse, pins kept driven (P1_1, CS, RST high, SCL low, SDA high as the power-off leaves it), PON, registers and LUTs, `18[frame, FF]`, DRF, 2.5 s, POF. Stock's wake-up reset in `periph_init` runs while the pads are latched, so the panel never sees it |
+| **our production firmware** | `--reset --plane2-prev` | one RST pulse, PON, registers and LUTs, then `1C[frame on the panel, FF]` before `18[frame, FF]`: the reset wipes the controller's old plane, so production rewrites it (`docs/eink-controller.md` §6). The pins stay driven, as in stock |
+| production until 2026-12-29 | `--reset --release --plane2-prev` | the same, but the pins become inputs after every job. Production also gave a second RST pulse right before the first one, a test job doesn't |
+| old production (before the `1C` fix) | `--reset --release` | without the `1C` plane: segments turn on but never off. A test partial never writes `1C` unless asked, so this stays reproducible for comparison |
 | reset with pins kept | `--reset` | as old production, but the pins stay driven between jobs |
 | stock without PON | `--no-reset --no-pon` | no `04` before the registers (diagnostic only) |
 
@@ -75,8 +76,7 @@ true image with pad `00`.
 
 After a `--release` job the pins float until the next job drives them again. If that job
 is a `--no-reset` partial, it drives RST straight high, never low. A floating RST may
-still have reset the controller in the meantime, and that is part of what the
-production variant does.
+still have reset the controller in the meantime.
 
 `--deep-sleep` (any mode) sends the UC81xx deep-sleep command `07 A5` (DSLP) after the
 final POF and its 100 ms wait. Neither stock nor our production firmware ever sends it.
@@ -129,7 +129,7 @@ waits fixed times: 2.5 s from DRF to POF for a partial, 4.0 s + 100 ms per full 
   - while a job runs (`0x82`);
   - while the panel is in deep sleep (`0x80`, result 7);
   - before a test job has driven the pins, or after a `--release` job (`0x80`,
-    result 8), because RST may then float and the controller may be held in reset.
+    result 8): after a `--release` job RST may float and the controller may be held in reset.
   `probe` runs a `clear` first in those cases.
 - PON is not needed. On UC81xx parts REV and FLG work with the charge pumps off, and
   reads here always run after the previous job's POF.
@@ -278,7 +278,8 @@ controller copies new → old by itself, (b) old = plane 2 from the last full re
 the partial LUTs drive every segment to its target whatever the old state was.)
 
 **Resolved [live]:** A and E are correct, B and C lose the OFF transitions (model (a), and
-the reset wipes the old plane); production now does E. The runs stay here for re-checks.
+the reset wipes the old plane); production now does E, with the pins kept driven. The runs
+stay here for re-checks.
 
 Pick one large segment that is easy to see. The `%` sign (41) or the BLE icon (92) works.
 Each run below does a full refresh with everything off, then partials ON, OFF, ON, OFF.
@@ -290,7 +291,7 @@ Photograph after the base and after every partial (`--step` makes this easy):
 | B | `toggle --seg 41 --reset --release --step` | old production firmware (before the `1C` fix) |
 | C | `toggle --seg 41 --reset --step` | reset, pins kept |
 | D | `toggle --seg 41 --no-reset --plane2-prev --step` | stock + `1C` = previous frame |
-| E | `toggle --seg 41 --reset --release --plane2-prev --step` | old production + `1C` = previous frame = production now |
+| E | `toggle --seg 41 --reset --release --plane2-prev --step` | old production + `1C` = previous frame; production is now this without `--release` |
 
 For each photo, note the segment as ON (black), OFF (white), grey, or with a ghost
 outline. How to read the results:
@@ -368,7 +369,7 @@ as production does (without `1C` the reset alone already loses OFF transitions, 
   that points at register state, not frame RAM.
 
 Run `toggle --seg 41 --reset --plane2-prev --deep-sleep --step` as well, and compare with
-`toggle --seg 41 --reset --plane2-prev --step` (pins kept, no DSLP).
+`toggle --seg 41 --reset --plane2-prev --step` (production, no DSLP).
 Record the outcome in `docs/eink-controller.md` §4 and §10.
 
 ## Status value

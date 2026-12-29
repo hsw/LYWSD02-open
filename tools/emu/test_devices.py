@@ -501,14 +501,11 @@ class Easel:
     def start(self, full: bool = False, **state):
         """What display_start() does, without the first step."""
         self.render(**state)
-        fcall(self.e, "eink_init", 0)
         fcall(self.e, "eink_job_start", self.buf[3], self.buf[2], int(full))
 
     def step(self, wait: int | None = None) -> int:
         """The next step of the job, then its wait, or another one; the wait, 0 at the end."""
         ms = fcall(self.e, "eink_job_step", self.buf[3])
-        if ms == 0:
-            fcall(self.e, "eink_release_pins")
         self.r.now += ms if wait is None else wait
         return ms
 
@@ -709,9 +706,9 @@ def scenario_wire():
         ev.insert(0, ("mode", *sda, 0x0305))    # an output, but not of the GPIO latch
 
     def reset_not_driven(ev):
-        ev[:] = [x for x in ev if x[:3] != ("mode", *rst)]
-    # what the panel got before the step: 0 a reset, 1 another one and 04, 2 the settings, the
-    # waveforms, the old image and at the end 18, its 18 data words and 12, 3 the power-off
+        ev.insert(0, ("mode", *rst, 0))
+    # what the panel got before the step: 1 a reset and 04, 2 the settings, the waveforms, the old
+    # image and at the end 18, its 18 data words and 12, 3 the power-off
     cases = [("a byte of the image is missing", 2, lose(-5), "command 18 with 17 data"),
              ("a byte of a waveform is missing", 2, lose(20), "with 14 data"),
              ("a command is missing", 2, lose(-20), "command 1C with 36 data"),
@@ -732,7 +729,7 @@ def scenario_wire():
              ("an unknown refresh mode", 2, flip(6, 8), "unknown kind"),
              ("CS is not driven", 2, cs_not_driven, "only these pins driven: BS=1"),
              ("SDA belongs to a peripheral", 2, sda_of_a_peripheral, "driven: CS BS=1 RST=1 SCL"),
-             ("RST is not driven", 0, reset_not_driven, "a reset with only"),
+             ("RST is not driven", 1, reset_not_driven, "a reset with only"),
              ("a line that is not connected", 2, flip(-19, 1), r"lines \[0\]"),
              ("half a digit", 2, flip(-19 + 109 // 8, 1 + 109 % 8), "hour units: no digit")]
     for name, step, edit, error in cases:
@@ -757,13 +754,13 @@ def scenario_wire():
     # the waveform of a partial takes 1200 ms from step 1 on, those of a full 2450 and 1500
     partial, (full1, full2) = MEASURED[0][0], MEASURED[1]
     tables = [*range(9, 57)]                    # of a full refresh, after 00, 01, 03 and 30
-    # the first pass with its power-on and power-off
-    pass1, no_pass = {0: [-1], 1: None, 2: None}, "second pass, but not after"
+    # all of the first pass, from its reset to its power-off
+    pass1, no_pass = {0: None, 1: None, 2: None}, "second pass, but not after"
     for name, given_up, lost, error in (
             ("the first pass of a full refresh is missing", (), pass1, no_pass),
             ("... also after an update with this picture that was given up after its first pass",
              (None, full1), pass1, no_pass),
-            ("... or after the power-off", (None, full1, None), {**pass1, 0: None}, no_pass),
+            ("... and its power-off", (None, full1, None), pass1, no_pass),
             ("the first pass has no waveforms", (), {1: tables}, "the settings 20 23 26"),
             ("the second pass has no waveforms", (), {4: tables}, "the settings 20 23 26")):
         p.draw(**old)

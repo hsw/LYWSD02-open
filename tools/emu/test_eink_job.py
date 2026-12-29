@@ -9,7 +9,7 @@ and advertising model, real app_main_periph_init after the recovery window). EIN
 writes go through the real app_gatt_validate_write(); the job then runs from the real
 kernel-timer callbacks. The e-ink wire (CS/SDA/SCL/RST/BS edges and pin modes) is decoded
 with panel.decode() and compared with the production driver path
-(eink_init(NULL) + eink_job_start/step, what display_start() does) run in the same
+(eink_job_start/step, what display_start() does) run in the same
 emulator.
 
 Checks: refused in the recovery window (ATT 0x83, no pin touched); refused as busy while
@@ -17,11 +17,12 @@ the first clock-face job runs (0x82), which suspends the clock face (no e-ink ac
 afterwards, incl. the survived-mark full refresh and minute ticks); the clock face's job
 is the test job's base (one retained prev, no separate eink_job); full and clear = the
 production full sequence; partial with PLANE2 = prev = the production partial word for
-word (incl. its two reset pulses); partial with flags 0 = the old production partial (the
+word (incl. its reset pulse); partial with flags 0 = the old production partial (the
 same words without the 1C plane); every test job keeps base.prev = the frame it showed;
-partial without reset = no RST edge at all, pins kept driven (stock's minute update);
+partial without reset = RST stays high, pins kept driven (stock's minute update);
 plane 2 and pad options; RELEASE flag = pins become
-inputs as in production; DEEP_SLEEP = 07 A5 after the final POF (partial, full, clear),
+inputs, and the next job drives them again;
+DEEP_SLEEP = 07 A5 after the final POF (partial, full, clear),
 then a NO_RESET partial is refused (0x80, result 7) until a job pulses RST; a second
 write while a job runs = 0x82; READ (mode 4): refused before a test job drove the
 pins, in deep sleep and while busy; the command word, SDA released (pull-down) after the
@@ -216,8 +217,8 @@ class Bench:
         return rc, w, toks, self.pin_events()
 
     def reference(self, f: bytes, full: bool, prev: bytes = bytes(17)):
-        """Production display_start(): eink_init(NULL), eink_job_start, steps, on a job
-        whose prev (the frame on the panel) is `prev`."""
+        """Production display_start(): eink_job_start, steps, on a job whose prev (the frame on
+        the panel) is `prev`. A RELEASE job may have made the pins inputs: eink_pins_idle()."""
         e = self.r.e
         fb, jb = e.alloc(20), e.alloc(self.job_size)
         e.write(fb, f)
@@ -225,7 +226,7 @@ class Bench:
         job[self.prev_off:self.prev_off + 17] = prev
         e.write(jb, bytes(job))
         self.mark()
-        fcall(e, "eink_init", 0)
+        fcall(e, "eink_pins_idle")
         fcall(e, "eink_job_start", jb, fb, 1 if full else 0)
         for _ in range(20):
             if fcall(e, "eink_job_step", jb) == 0:
@@ -236,6 +237,11 @@ class Bench:
 
 def resets(toks) -> int:
     return sum(1 for t in toks if t.kind == "reset")
+
+
+def resets_seen(toks) -> list[str]:
+    """Tok.pins of the resets that reach the panel: its pins were driven."""
+    return [t.pins for t in toks if t.kind == "reset" and PANELS[0].gets(t)]
 
 
 def rst_low(pev) -> int:
@@ -336,8 +342,8 @@ def scenario_einktest():
     check("full word stream == production full of the same frame", w == ref and len(w) > 100,
           f"{len(w)} vs {len(ref)} words")
     check("full: base.prev = its frame", b.tjob_prev() == f1, b.tjob_prev().hex())
-    check("full: the same reset pulses as production (eink_init + one per pass)",
-          resets(toks) == resets(rtoks), f"{resets(toks)} vs {resets(rtoks)}")
+    check("full: the same reset pulses as production (2)",
+          resets(toks) == resets(rtoks) == 2, f"{resets(toks)} vs {resets(rtoks)}")
     rc, w, toks, pev = b.job(req(CLEAR), FULL_MS + 500)
     ref, _ = b.reference(bytes(17), True)
     check("clear accepted, word stream == production full of an all-off frame",
@@ -358,8 +364,8 @@ def scenario_einktest():
           + [("data", 0xFF), ("cmd", 0x18)], f"1C at {i1c}")
     check("partial PLANE2 (plane 2 = prev, pad FF) word stream == production partial",
           rc == ATT_OK and w == pref and len(w) > 110, f"{rc:#x} {len(w)} vs {len(pref)}")
-    check("partial PLANE2: same reset pulses as production (2)",
-          resets(toks) == resets(ptoks) == 2, f"{resets(toks)} vs {resets(ptoks)}")
+    check("partial PLANE2: same reset pulses as production (1)",
+          resets(toks) == resets(ptoks) == 1, f"{resets(toks)} vs {resets(ptoks)}")
     check("partial: base.prev = its frame", b.tjob_prev() == f2, b.tjob_prev().hex())
     # the old production partial: the production words without the 1C plane
     ref = pref[:i1c] + pref[i1c + 19:]
@@ -374,8 +380,8 @@ def scenario_einktest():
     check("partial (flags 0, pad FF) word stream == production partial without the 1C plane "
           "(old production; base.prev not read)",
           w == ref and len(w) > 90 and ("cmd", 0x1C) not in w, f"{len(w)} vs {len(ref)}")
-    check("partial with reset: same reset pulses as production (2)",
-          resets(toks) == resets(ptoks) == 2, f"{resets(toks)} vs {resets(ptoks)}")
+    check("partial with reset: same reset pulses as production (1)",
+          resets(toks) == resets(ptoks) == 1, f"{resets(toks)} vs {resets(ptoks)}")
     check("partial with reset: pins stay driven after the job (not released)",
           not any_input_mode(pev))
 
@@ -406,7 +412,7 @@ def scenario_einktest():
     check("pad 00 without plane 2: 18[frame, 00], no 1C",
           rc == ATT_OK and w[j + 18] == ("data", 0x00) and ("cmd", 0x1C) not in w, "")
 
-    print("\n== RELEASE: pins become inputs after the job (production behaviour) ==")
+    print("\n== RELEASE: pins become inputs after the job ==")
     rc, w, toks, pev = b.job(req(PARTIAL, RELEASE, 0xFF, f2), PARTIAL_MS + 300)
     check("partial RELEASE: accepted, old production words, pins inputs at the end",
           rc == ATT_OK and w == ref and released(pev), f"{rc:#x}")
@@ -419,6 +425,13 @@ def scenario_einktest():
     rc, w, toks, pev = b.job(req(PARTIAL, NO_RESET, 0xFF, f2), PARTIAL_MS + 300)
     check("partial NO_RESET after a release: pins driven again without an RST low edge",
           rc == ATT_OK and rst_low(pev) == 0 and w == ref, f"{rst_low(pev)}")
+    b.job(req(PARTIAL, RELEASE, 0xFF, f2), PARTIAL_MS + 300)
+    rc, w, toks, pev = b.job(req(PARTIAL, 0, 0xFF, f2), PARTIAL_MS + 300)
+    # RST's latch goes high while the pin is still an input: no reset for the panel
+    pulses = resets_seen(toks)
+    check("partial with reset after a release: pins driven again, one reset",
+          rc == ATT_OK and w == ref and pulses == ["CS=1 BS=1 RST SDA SCL=0"] and not any_input_mode(pev),
+          str(pulses))
 
     print("\n== READ: command word, SDA released before the first read clock ==")
     check("status bit1: pins driven by a test job", b.status()[9] & 2, b.status().hex())
@@ -547,23 +560,29 @@ def scenario_einktest():
           rc == ATT_ERR_APP and st[2] == 7 and not b.pin_events(), f"{rc:#x} {st.hex()}")
     rc, w, toks, pev = b.job(req(PARTIAL, 0, 0xFF, f2), PARTIAL_MS + 300)
     st = b.status()
-    check("partial with reset after DSLP (sanity): accepted, old production words, reset pulses, "
-          "panel awake again", rc == ATT_OK and w == ref and resets(toks) == 2 and not st[9] & 1,
+    check("partial with reset after DSLP (sanity): accepted, old production words, a reset pulse, "
+          "panel awake again", rc == ATT_OK and w == ref and resets(toks) == 1 and not st[9] & 1,
           f"{rc:#x} {st.hex()}")
     rc, w, toks, pev = b.job(req(PARTIAL, NO_RESET, 0xFF, f2), PARTIAL_MS + 300)
     check("NO_RESET partial after the reset: accepted again", rc == ATT_OK and w == ref, f"{rc:#x}")
-    rc, w, toks, pev = b.job(req(FULL, DEEP_SLEEP | RELEASE, 0xFF, f1), FULL_MS + 500)
+    # both references first: they drive the pins, which the clear and the full have to do themselves
     fref, _ = b.reference(f1, True)
+    cref, _ = b.reference(bytes(17), True)
+    rc, w, toks, pev = b.job(req(FULL, DEEP_SLEEP | RELEASE, 0xFF, f1), FULL_MS + 500)
     check("full DEEP_SLEEP|RELEASE: production full + 07 A5, then pins released",
           rc == ATT_OK and w == fref + dslp and released(pev), f"{rc:#x} {len(w)}")
     check("panel in deep sleep after the full", b.status()[9] & 1, b.status().hex())
-    rc, w, toks, pev = b.job(req(CLEAR, DEEP_SLEEP), FULL_MS + 500)
-    cref, _ = b.reference(bytes(17), True)
-    check("clear DEEP_SLEEP from deep sleep: accepted (it resets), clear words + 07 A5",
-          rc == ATT_OK and w == cref + dslp and b.status()[9] & 1, f"{rc:#x}")
+    rc, w, toks, pev = b.job(req(CLEAR, DEEP_SLEEP | RELEASE), FULL_MS + 500)
+    pulses = resets_seen(toks)
+    check("clear DEEP_SLEEP|RELEASE from deep sleep, pins released: accepted, both resets reach "
+          "the panel, clear words + 07 A5, then pins released",
+          rc == ATT_OK and w == cref + dslp and len(pulses) == 2 and released(pev)
+          and b.status()[9] & 1, f"{rc:#x} {pulses}")
     rc, w, toks, pev = b.job(req(FULL, 0, 0xFF, f1), FULL_MS + 500)
-    check("full without the flag: no 07, panel awake", rc == ATT_OK and w == fref
-          and not b.status()[9] & 1, f"{rc:#x}")
+    pulses = resets_seen(toks)
+    check("full without flags from deep sleep, pins released: both resets reach the panel, no 07, "
+          "panel awake, pins stay driven", rc == ATT_OK and w == fref and len(pulses) == 2
+          and not any_input_mode(pev) and not b.status()[9] & 1, f"{rc:#x} {pulses}")
 
     print("\n== bad requests ==")
     n_rej = b.status()[5]

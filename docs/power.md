@@ -17,7 +17,7 @@ display and other firmware.
 | RTC clock output | left at its power-on state | off |
 | UART log | always on | only in `UART_LOG=1` debug builds |
 | connection parameters | 30-40 ms | 10-20 ms: **worse, to fix** |
-| panel pins between updates | driven | WF, W2, W3: floating inputs, **to fix**; LN, A1: driven |
+| panel pins between updates | driven | the same |
 | sensor and RTC bus pins | parked | floating inputs: **to fix** |
 
 ## Measured by others
@@ -52,7 +52,7 @@ What this says about our choices:
 
 Put together, our firmware should take **about 11-12 µA** [I]: 3.6 asleep, 2.7 advertising, 0.4 for the
 measurement each minute, 4.2 for the display, 0.3-0.9 for the full refreshes. This takes the display
-figures from an `LN` clock, while ours has a `WF`, and assumes that the floating pins in the table above
+figures from an `LN` clock, while ours has a `WF`, and assumes that the floating sensor and RTC pins
 leak nothing. Neither is known.
 
 ## Vendor guidance (datasheet 3v4 §3.3/§4.5, DA1458x Known Limitations)

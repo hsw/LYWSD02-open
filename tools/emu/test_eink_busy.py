@@ -105,7 +105,7 @@ def waits(job: list[tuple[int, int, int]]) -> list[int]:
 
 class Wire:
     """The words and resets of every update of a run, with the time between them, from one
-    eink_init(NULL) (display_start()) to the next."""
+    eink_job_start() (display_start()) to the next."""
 
     def __init__(self, r):
         self.e, self.at = r.e, r.now
@@ -117,10 +117,9 @@ class Wire:
                 self.at = r.now
 
         def start(em):
-            if em.arg(0) == 0:
-                self.starts.append((len(em.events), panel_state(em)))
+            self.starts.append((len(em.events), panel_state(em)))
         self.e.gpio.listeners.insert(0, stamp)          # before the one that records the edge
-        self.e.probe(self.e.elf.addr("eink_init"), start)
+        self.e.probe(self.e.elf.addr("eink_job_start"), start)
 
     def updates(self) -> list[list]:
         ends = [i for i, _ in self.starts[1:]] + [len(self.e.events)]

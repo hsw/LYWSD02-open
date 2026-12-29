@@ -172,6 +172,8 @@ A partial writes only the new frame (`18`). The waveform for each segment depend
 | D | no reset, `1C` = previous frame, then `18` | correct (checked on the large "88:88" digits, cells 0–3) |
 | E | reset + PON, **`1C` = previous frame**, then `18`, pins released | correct at every step |
 
+Production is now E with the pins kept driven, as in C and in stock, and with one reset per update. That combination has not run on a clock yet: the test image gave two reset pulses before each update in B, C and E. Closest is the run without DSLP in experiment (8) below: reset, `1C` = previous frame, and no `--release` in its commands in [`tools/eink-test/README.md`](../tools/eink-test/README.md), but two pulses there too.
+
 Model that fits all four:
 
 - after each refresh the controller copies new → old **by itself** (A works without ever writing `1C`, and stock never sends `0x50`/N2OCP-style commands);
@@ -367,7 +369,7 @@ What it does on each panel type:
 | waveforms | own set | own set each | own tables | none sent |
 | sequence | stock's (§6), plus a reset and `1C[prev]` | as WF | stock's (§8), plus a reset and `1C[~prev]`; a full without pass 2 | stock's (§8) |
 | reset | before every update | before every update | before every update | at boot and before a full refresh |
-| pins between updates | inputs | inputs | driven, as stock | driven, as stock |
+| pins between updates | driven, as stock | driven, as stock | driven, as stock | driven, as stock |
 | first update after boot | what the caller asks for | what the caller asks for | always a full refresh | always a full refresh |
 | refresh wait, partial | until BUSY goes high, at most 2.5 s | 2.5 s | until BUSY goes high, at most 1.5 s | 1.5 s, then BUSY must be high |
 | refresh wait, full (pass 1 / 2) | until BUSY goes high, at most 4.1 s each | 4.1 s each | until BUSY goes high, at most 3.5 s (one pass) | 2.0 s / 1.5 s, then BUSY must be high |
@@ -386,7 +388,7 @@ Files:
 |---|---|
 | `tools/extract_tables.py` | `python3 -I tools/extract_tables.py stock/chameleon_plus_wf.img <out_dir>`. Checks the image's SHA-256 and that no segment is claimed twice, and writes `eink_lut.c` (waveforms of types 0, 1, 2 and 3, linked into the build) and `eink_stock_ref.c` (stock font/map/icons, used only by `make eink-check` to verify the font and the WF map in the hand-authored `eink_font.c`). |
 | `eink_font.c` | Font and the three segment maps (WF, LN, A1). `tools/emu/test_eink_diff.py` compares the frames of every type with stock's. |
-| `eink.h/.c` | Exposes `eink_state_t` → `eink_state_to_raw()` → `eink_raw_render()`. Driver: `eink_init()`, the non-blocking `eink_job_start()/eink_job_step()`, blocking `eink_update()/eink_clear()`, `eink_power_off()` and `eink_release_pins()`. Refresh policy: `eink_policy_*`. |
+| `eink.h/.c` | Exposes `eink_state_t` → `eink_state_to_raw()` → `eink_raw_render()`. Driver: `eink_init()`, the non-blocking `eink_job_start()/eink_job_step()`, blocking `eink_update()/eink_clear()` and `eink_power_off()`. Refresh policy: `eink_policy_*`. |
 | `test/test_render.c` | Host test. It covers expected frames hand-derived from the stock tables (12:34 / 20.1 °C / 58 %, −5.2 °C, °F, 100 °C, "L", 5 %, and the all-segments pattern = 116 segments). A GPIO stub decodes the 9-bit bus and checks the exact command and data sequence and timing (waits, busy-waits, reset pulses) of partial and full updates on every panel type, and A1 with BUSY late or stuck low. It also tests the policy. |
 
 Build check (docker `lywsd02-build`): `arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -Os -Wall -Wextra -c -I/work/fw/include` produces no warnings for `eink.c` and `eink_font.c`. Host test: `make -C fw eink-test` → `all e-ink tests passed`; stock-equality check: `make -C fw eink-check`.

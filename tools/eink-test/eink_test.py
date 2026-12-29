@@ -30,10 +30,9 @@ Every command takes --dry-run (print the bytes, no Bluetooth) and --address / --
 
 Variants of the partial update (a test partial writes 1C only when asked):
     --no-reset (pins kept driven)  = stock's minute update (no RST pulse after boot)
-    --reset --release --plane2-prev
-                                   = our production firmware (two RST pulses per update,
-                                     1C = the frame on the panel before 18, pins released
-                                     to inputs after every job)
+    --reset --plane2-prev          = our production firmware (one RST pulse per update,
+                                     1C = the frame on the panel before 18, pins kept
+                                     driven)
     --reset --release              = old production, before the 1C fix (OFF transitions
                                      are lost: docs/eink-controller.md section 6)
 """
@@ -700,7 +699,8 @@ def build_parser() -> argparse.ArgumentParser:
     g2.add_argument("--plane2", help="partial: write 0x1C first with this frame (34 hex digits)")
     g2.add_argument("--plane2-segs", help="partial: same, frame given as segments")
     f.add_argument("--release", action="store_true",
-                   help="release the pins to inputs after the job (production behaviour)")
+                   help="release the pins to inputs after the job (production keeps them "
+                        "driven)")
     f.add_argument("--deep-sleep", action="store_true",
                    help="DSLP 07 A5 after the final POF; the next job must reset the panel")
     add_sample_args(f)
@@ -723,13 +723,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="RST pulse before each partial (production; add --plane2-prev for "
                          "its 1C plane)")
     g3.add_argument("--no-reset", action="store_true",
-                    help="no RST pulse, pins kept driven (stock's minute update)")
+                    help="no RST pulse (without --release: stock's minute update)")
     t.add_argument("--pad", default="FF", help="pad byte in hex (experiment 7: 00 vs FF)")
     t.add_argument("--plane2-prev", action="store_true",
                    help="write 0x1C with the previous frame before each partial (production "
                         "does, after its reset)")
     t.add_argument("--release", action="store_true",
-                   help="release the pins to inputs after every job (production behaviour)")
+                   help="release the pins to inputs after every job (production keeps them "
+                        "driven)")
     t.add_argument("--no-pon", action="store_true", help="no PON before each partial")
     t.add_argument("--cycles", type=int, default=2, help="on/off pairs (default 2)")
     t.add_argument("--no-base", action="store_true", help="skip the full refresh first")
