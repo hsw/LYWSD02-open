@@ -119,10 +119,10 @@ class PanelBusy:
     firmware does not look during its fixed waits: there the line is high until a test moves it
     (set_busy()).
 
-    hal_da14585_wake_arm() / _disarm() run for real; the model notes the pin, the polarity and
-    the callback. The controller disables itself after one event, as the handler of the SDK
-    does. The kernel's ke_msg_send_basic() is replaced: deliver() gives the messages to
-    TASK_APP as the kernel would."""
+    hal_da14585_wake_arm() / _disarm() run for real; the model notes the pin and the polarity,
+    and an event calls the HAL's wake_isr(). The controller disables itself after one event, as
+    the handler of the SDK does. The kernel's ke_msg_send_basic() is replaced: deliver() gives
+    the messages to TASK_APP as the kernel would."""
 
     def __init__(self, r, wave: Wave, ptype: int):
         self.r, self.wave, self.ptype = r, wave, ptype
@@ -133,7 +133,6 @@ class PanelBusy:
         self.armed = False
         self.arm_calls = self.disarm_calls = self.rearms = 0
         self.pol_high = True
-        self.cb = 0
         self.queue: list[tuple[int, int, int]] = []     # (id, dest, src) posted
         self.posted = 0                       # messages sent (ke_msg_send_basic), delivered
         self.to_app = 0                       # ... of them addressed to TASK_APP
@@ -175,7 +174,6 @@ class PanelBusy:
         self.rearms += not self.first_arm
         self.first_arm = False
         self.pol_high = bool(em.arg(1) & 0xFF)
-        self.cb = em.arg(2)
         self.armed = True
 
     def _disarm(self, _em):
@@ -229,7 +227,7 @@ class PanelBusy:
         if what == "low" or not (self.armed and self.pol_high):
             return
         self.armed = False                    # no more interrupts until the next arm
-        e.call(self.cb)                       # eink_busy_isr()
+        e.call(e.elf.addr("wake_isr"))        # periph_init(), as after a sleep, and eink_busy_isr()
         if what == "glitch":
             self.set_busy(False)              # the pulse is over before the kernel runs
         if self.wave.race:                    # the timer of the longest wait is already queued

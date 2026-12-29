@@ -9,13 +9,13 @@ model, the real app_main_periph_init after the recovery window, then the real di
 jobs from the minute tick and the end of the boot-guard window), with its model of the
 wake-up controller and of the panel's BUSY line (devices.PanelBusy):
 
-  * hal_da14585_wake_arm / hal_da14585_wake_disarm run for real; the model notes the pin,
-    the polarity and the interrupt callback (eink_busy_isr); the controller disables
-    itself after one event, as WKUP_QUADEC_Handler does;
+  * hal_da14585_wake_arm / hal_da14585_wake_disarm run for real; the model notes the pin
+    and the polarity; the controller disables itself after one event, as WKUP_QUADEC_Handler
+    does;
   * BUSY follows a per-test waveform from the job step that sends DRF: low, then high after
     `rise` ms, optionally a short high glitch first; between refreshes it reads high. Or it
     is stuck low or high (no BUSY line);
-  * an event while armed with the matching polarity calls the real eink_busy_isr(). The
+  * an event while armed with the matching polarity calls the real wake_isr() of the HAL. The
     SDK message path runs for real: app_easy_wakeup_set() / app_easy_wakeup() are not
     stubbed; only the kernel's ke_msg_send_basic() (ROM) is, and it records the message.
     The harness then delivers each message to TASK_APP as the kernel would, through the

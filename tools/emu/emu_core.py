@@ -90,6 +90,7 @@ SW_RESET = 0x8000
 # GPIO port register blocks (offset from 0x50003000). P3 sits at 0x80 on the DA14585.
 GPIO_PORT_BASE = {0: 0x00, 1: 0x20, 2: 0x40, 3: 0x80}
 GPIO_PORT_PINS = {0: 8, 1: 6, 2: 10, 3: 8}
+MODE_BITS = 0x031F      # Pxy_MODE: direction and pull (bits 8, 9), function (bits 0..4)
 
 
 
@@ -208,7 +209,7 @@ class Gpio:
     def drives(mode: int) -> bool:
         """A pin in this mode (Pxy_MODE) has the level of its latch: it is an output, and its
         function (bits 0..4) is GPIO, not a peripheral."""
-        return mode & 0x031F == 0x0300
+        return mode & MODE_BITS == 0x0300
 
     def is_output(self, port: int, pin: int) -> bool:
         return self.drives(self.mode[(port, pin)])

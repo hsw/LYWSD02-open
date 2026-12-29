@@ -21,7 +21,7 @@ word (incl. its reset pulse); partial with flags 0 = the old production partial 
 same words without the 1C plane); every test job keeps base.prev = the frame it showed;
 partial without reset = RST stays high, pins kept driven (stock's minute update);
 plane 2 and pad options; RELEASE flag = pins become
-inputs, and the next job drives them again;
+inputs, also after an aborted job, and the next job drives them again;
 DEEP_SLEEP = 07 A5 after the final POF (partial, full, clear),
 then a NO_RESET partial is refused (0x80, result 7) until a job pulses RST; a second
 write while a job runs = 0x82; READ (mode 4): refused before a test job drove the
@@ -432,6 +432,13 @@ def scenario_einktest():
     check("partial with reset after a release: pins driven again, one reset",
           rc == ATT_OK and w == ref and pulses == ["CS=1 BS=1 RST SDA SCL=0"] and not any_input_mode(pev),
           str(pulses))
+    for flags, what in ((RELEASE, "RELEASE: pins inputs"), (0, "no flags: pins stay driven")):
+        r.no_timer = lambda _cb: True
+        rc, w, _, pev = b.job(req(PARTIAL, flags, 0xFF, f2), 0)
+        r.no_timer = lambda _cb: False
+        check(f"no free timer, {what} after the aborted job, result 5",
+              rc == ATT_OK and w == [("cmd", 0x04)] and b.status()[2] == 5 and not b.busy()
+              and (released(pev) if flags else not any_input_mode(pev)), f"{rc:#x} {w} {b.status().hex()}")
 
     print("\n== READ: command word, SDA released before the first read clock ==")
     check("status bit1: pins driven by a test job", b.status()[9] & 2, b.status().hex())

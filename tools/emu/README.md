@@ -629,9 +629,10 @@ does with the driver on each panel type (0 WF, 1 LN, 2 W2, 3 W3, 6 A1). It uses
 `test_meas.py`'s boot harness (kernel-timer model, real `app_main_periph_init`, SHTC3 with
 new values every minute), an RTC without a valid time, a hardware record that names the type,
 and P0_7 (BUSY) stuck high unless a scenario pulls it low. Before every timer callback the chip "wakes
-up": the GPIO model goes back to its reset state and the real `set_pad_functions()` runs. The pad
-latch hides this from the panel, so it is not in the trace, but every panel pin must come back
-with the mode and level it had.
+up": the GPIO model goes back to its reset state and the real `periph_init()` runs, every other time
+from the BUSY interrupt's `wake_isr()`. Until that opens the pad latch the panel sees nothing of it,
+so it is not in the trace. At that moment every panel pin must have the mode and level it had, and
+nothing may touch the pins after it.
 
 Each update is compared (words, resets, timer waits) with the driver alone in a second emulator,
 for the same frame and kind of refresh, and the panel's pins must be outputs in every word and
@@ -731,17 +732,18 @@ pulse (`1C[prev, FF]` before `18`); flags 0 the old production partial, the same
 without the `1C` plane; every job leaves `base.prev` = its frame; `NO_RESET` the old
 words with RST never low and the pins left driven; `NO_PON`, `PLANE2` + pad `00`,
 pad `00`; `RELEASE` leaves every e-ink output an input, and the next job drives them
-again; `DEEP_SLEEP` ends with `07 A5` and blocks `NO_RESET` jobs and reads until a
-reset; READ (mode 4) against an emulated controller (a listener that drives SDA while it
-is an input): refused before a test job drove the pins, after `RELEASE`, in deep sleep
-and while busy; one CS frame, SDA switched to input with pull-down after the 9 command
-clocks and before the first read clock, never written while an input, the bytes in all
-three framings, `00` from a silent controller; `SAMPLE` / `SAMPLE_FLG`: the job's words
-and duration unchanged, sample count, P0_7 / FLG events (P0_7 toggled mid-refresh), both
-passes of a full, select pages; a second write while a job runs is `0x82`; bad lengths
-`0x0D`, bad parameters `0x80` (incl. reads of opcodes off the read list); status
-counters; DIAG bit6; flash invariants. On a production FULL image it checks that no
-EINK_TEST code or flag is present.
+again; a job aborted for lack of a timer leaves the pins as any other job; `DEEP_SLEEP`
+ends with `07 A5` and blocks `NO_RESET` jobs and reads until a reset; READ (mode 4)
+against an emulated controller (a listener that drives SDA while it is an input): refused
+before a test job drove the pins, after `RELEASE`, in deep sleep and while busy; one CS
+frame, SDA switched to input with pull-down after the 9 command clocks and before the
+first read clock, never written while an input, the bytes in all three framings, `00` from
+a silent controller; `SAMPLE` / `SAMPLE_FLG`: the job's words and duration unchanged,
+sample count, P0_7 / FLG events (P0_7 toggled mid-refresh), both passes of a full, select
+pages; a second write while a job runs is `0x82`; bad lengths `0x0D`, bad parameters
+`0x80` (incl. reads of opcodes off the read list); status counters; DIAG bit6; flash
+invariants. On a production FULL image it checks that no EINK_TEST code or flag is
+present.
 
 ## Assumptions
 

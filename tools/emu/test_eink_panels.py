@@ -15,8 +15,9 @@ answers but holds no valid time (test_rtc.py tests the RTC). On top:
   * P0_7 (BUSY) reads high = idle unless a scenario pulls it low;
   * before every timer callback the chip "wakes up": the GPIO registers go back to their
     reset state, as the peripheral domain loses them in extended sleep, then the real
-    set_pad_functions() runs. The pad latch hides this from the panel, so it is not part of
-    the trace; when the latch opens, every panel pin must have the mode and level it had.
+    periph_init() runs. Until it opens the pad latch the panel sees none of this, so it is not
+    part of the trace. At that moment every panel pin must have the mode and level it had, and
+    nothing may touch the pins after it.
 
 Every update is captured from its eink_job_start() to the next one and compared, words,
 resets and timer waits, with the driver alone (test_eink_diff.Ours, a second emulator) for
@@ -25,8 +26,8 @@ itself, from its one reset per refresh to a power-off when the panel is no longe
 (panel.update_faults()).
 
 On all types the pins stay driven after boot. Whenever the chip wakes up and no job runs, they must
-have stock's levels (Panel.rest), after jobs that ended, were dropped or given up; and no pin may
-change its mode once the first update has started.
+have stock's levels (Panel.rest) and BUSY no pull, after jobs that ended, were dropped or given up;
+and no pin may change its mode once the first update has started.
 
 Scenarios:
   run      POR boot with the boot-guard hint: first update a partial on WF, W2 and W3 and a
@@ -69,8 +70,10 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # also under python -I
 
+from unicorn import UC_HOOK_MEM_WRITE
+
 from devices import Wave
-from emu_core import ChipReset, dwarf_lookup
+from emu_core import MODE_BITS, SYS_CTRL_REG, ChipReset, dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
 from fwstatus import APP_DISP_DRIVEN, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE
 from panel import A1, LN, PANELS, Tok, decode, panel_state, update_faults
@@ -92,6 +95,7 @@ LENGTH = {0: (2_700, 8_600), 1: (1_700, 3_700), 2: (2_700, 8_600), 3: (2_700, 8_
           6: (1_700, 3_700)}
 A1_RETRY_MS, A1_GIVE_UP_MS = 50, 3_000
 WAVE = Wave().rise
+PAD_LATCH_EN = 0x0020               # SYS_CTRL_REG: 1 = open, the pads follow the GPIO registers
 
 
 def record(ptype: int) -> bytes:
@@ -139,10 +143,11 @@ class Clock(Bench):
 
     # ---- pins ---------------------------------------------------------------------------
     def pads(self) -> dict[str, tuple[bool, int]]:
-        """name -> (output, level if output) of the panel pins."""
+        """name -> (output, level) of the panel pins, of an input (False, pull and function bits
+        of its mode): (False, 0) is a plain input without a pull."""
         g = self.e.gpio
-        return {n: (g.is_output(p, i), g.level(p, i) if g.is_output(p, i) else 0)
-                for (p, i), n in self.pins.items()}
+        return {n: (True, g.level(*p)) if g.is_output(*p) else (False, g.mode[p] & MODE_BITS)
+                for p, n in self.pins.items()}
 
     def pin_events(self, start: int, end: int | None = None) -> list:
         return [ev for ev in self.e.events[start:end]
@@ -158,7 +163,9 @@ class Clock(Bench):
         return "" if got == {**want, "AUX": (False, 0)} else str(got)
 
     def sleep_and_wake(self):
-        """Extended sleep: the GPIO block forgets everything; the wake-up restores it."""
+        """Extended sleep: the closed latch holds the pads, the GPIO block forgets everything; the
+        wake-up restores it and opens the latch: by turns the kernel's call of periph_init() and
+        the BUSY interrupt, which may come first."""
         e, r = self.e, self.r
         if not e.u8(e.elf.addr("periph_ready")):
             return
@@ -171,11 +178,20 @@ class Clock(Bench):
             g.latch[port] = 0
         for pin in g.mode:
             g.mode[pin] = 0x0200
-        fcall(e, "set_pad_functions")
+        e.regs[SYS_CTRL_REG] = e.regs.get(SYS_CTRL_REG, 0) & ~PAD_LATCH_EN
+        opened: list[tuple] = []             # index in Emu.events, the pins
+
+        def sys_ctrl(_uc, _access, _addr, _size, value, _ud):
+            if value & PAD_LATCH_EN and not opened:
+                opened.append((len(e.events), self.pads()))
+        hook = e.uc.hook_add(UC_HOOK_MEM_WRITE, sys_ctrl, begin=SYS_CTRL_REG, end=SYS_CTRL_REG)
+        fcall(e, "wake_isr" if self.wakes % 2 else "periph_init")
+        e.uc.hook_del(hook)
         self.wakes += 1
-        if self.pads() != before:
-            self.wake_errors.append(f"t={r.now}: {before} -> {self.pads()}")
-        del e.events[n:]                     # hidden by the pad latch
+        at, pads = opened[0] if opened else (len(e.events), "latch still closed")
+        if pads != before or self.pin_events(at):
+            self.wake_errors.append(f"t={r.now}: {before} -> {pads}, then {self.pin_events(at)[:3]}")
+        del e.events[n:at]                   # hidden by the pad latch
         r.ev0 = min(r.ev0, n)
 
     # ---- time ---------------------------------------------------------------------------
@@ -231,12 +247,13 @@ class Clock(Bench):
 
     def done(self, end: int | None = None):
         """end: index in Emu.events, a test job after it may configure the pins again."""
-        check(f"{self.u.dev.name}: panel pins as before after each of the {self.wakes} wake-ups",
+        check(f"{self.u.dev.name}: panel pins as before when the pad latch opens and after it, "
+              f"{self.wakes} wake-ups",
               self.wakes > 0 and not self.wake_errors, "; ".join(self.wake_errors[:2]))
         if self.updates:
             modes = [ev for ev in self.pin_events(self.updates[0]["start"], end) if ev[0] == "mode"]
-            check(f"{self.u.dev.name}: between updates every pin but BUSY is driven, at stock's level "
-                  f"({self.rests} times), and no pin changes its mode",
+            check(f"{self.u.dev.name}: between updates every pin but BUSY is driven, at stock's level, BUSY "
+                  f"has no pull ({self.rests} times), and no pin changes its mode",
                   self.rests > 0 and not self.rest_errors and not modes,
                   "; ".join(self.rest_errors[:2] + [str(modes[:2])]))
         finish(self.u)
@@ -428,9 +445,10 @@ def scenario_timer(ptype: int):
               + ", the one after it a partial",
               kinds == [(t + MINUTE, FULL if first_full else PARTIAL), (t + 2 * MINUTE, PARTIAL)],
               str(kinds))
-        resets = [b.flow(i).count("RESET") for i in (k + 1, k + 2)]
+        resets = [b.flow(i).count("RESET") for i in (k, k + 1, k + 2)]
         # one per refresh, on A1 only in the full
-        check(f"{name}: resets of these two", resets == [1, 0 if ptype == A1 else 1], str(resets))
+        check(f"{name}: resets of the dropped job and these two",
+              resets == ([0, 1, 0] if ptype == A1 else [1, 1, 1]), str(resets))
         k += 3
     b.done()
 
