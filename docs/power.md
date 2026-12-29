@@ -1,7 +1,8 @@
 # Power: what the open firmware does, and the limits
 
-No current has been measured yet, on stock or on ours. Every energy figure here is an estimate,
-marked [I]; only a measurement will settle it.
+We have measured no current yet, on stock or on ours. Our own energy figures are estimates, marked
+[I]. The only measurements are [somebody else's](#measured-by-others), on the same board with another
+display and other firmware.
 
 ## Compared with the stock firmware
 
@@ -18,6 +19,38 @@ marked [I]; only a measurement will settle it.
 | connection parameters | 30-40 ms | 10-20 ms: **worse, to fix** |
 | panel pins between updates | driven | WF, W2, W3: floating inputs, **to fix**; LN, A1: driven |
 | sensor and RTC bus pins | parked | floating inputs: **to fix** |
+
+## Measured by others
+
+[lywsd02-dialog-battery-saver](https://github.com/Rain92/lywsd02-dialog-battery-saver) changes the stock
+firmware to save power. Its author measured two clocks with a Nordic PPK2 at 3.0 V and 25 °C
+([method and error limits](https://github.com/Rain92/lywsd02-dialog-battery-saver/blob/main/TECHNICAL.md#where-the-current-goes)).
+Average current in µA, display `LN`:
+
+| | Stock | Battery saver |
+|---|--:|--:|
+| advertising | 13.4 (every 1 s) | 1.5 (every 10 s, at times 2 s) |
+| program and sensor | 6.4 | 0.4 |
+| asleep | 6.6 | 3.6 |
+| display, every minute | 6.2 | 4.1 |
+| full refresh, every half hour | 0.7 | 0.3 |
+| **whole clock, measured directly** | **33.3** | **9.8** |
+
+The clock with the display `A1` took 32.9 µA with stock and 8.3 µA with the battery saver.
+
+What this says about our choices:
+
+- One advertising event costs about 13.5 µC, so our interval of 5 s should cost about 2.7 µA [I].
+- The flash in deep power-down saves 2.9 µA. We do that.
+- The display is the largest part that is left, so ending each update on BUSY, as we do on `WF`, matters.
+- Switching the debug output off made no difference that could be measured.
+- Deep sleep of the display controller saved nothing or less than 1 %. The display type is not given.
+- A connected client costs about 180 µA.
+
+Put together, our firmware should take **about 11-12 µA** [I]: 3.6 asleep, 2.7 advertising, 0.4 for the
+measurement each minute, 4.2 for the display, 0.3-0.9 for the full refreshes. This takes the display
+figures from an `LN` clock, while ours has a `WF`, and assumes that the floating pins in the table above
+leak nothing. Neither is known.
 
 ## Vendor guidance (datasheet 3v4 §3.3/§4.5, DA1458x Known Limitations)
 
@@ -64,6 +97,6 @@ Startup from extended sleep to software is ≤ 1 ms (buck).
 | 104 | GP_ADC_DELAY_EN works only once; it must be cleared and set again before each conversion | SDK `adc_init` writes `GP_ADC_CTRL2_REG = 0` then `DELAY_EN` on every call, and `adc_get_vbat_sample` calls it before each conversion | none, compliant |
 | (1-Dec-14) | Above 1.2 V the ADC pad scaler on P0_0..P0_3 reads 20-25 mV low; measure VBAT on the internal channel | We (and stock) use the internal VBAT3V channel | none |
 | 101 | P0_0..P0_3 must never exceed VBAT3V or the ADC misreads | P0_0/P0_3 SPI flash, P0_1/P0_2 SHTC3 I2C, supplied from VBAT or P2.1 | none, as long as nothing pulls them above VBAT |
-| (1-Dec-14) | A bouncing supply can lock the chip; only a reset pulse or a power cycle releases it. HW workaround: 1 µF between VBAT3V and RESET | Two CR2032 holders. The rollback **battery gesture** (quick power cycles) bounces the supply on purpose. Whether the board has the 1 µF cap is unknown | Accept: a lock is released by the next power cycle, which the gesture does anyway. Mention it in the gesture instructions (if the clock looks dead, remove the batteries for a few seconds) |
+| (1-Dec-14) | A bouncing supply can lock the chip; only a reset pulse or a power cycle releases it. HW workaround: 1 µF between VBAT3V and RESET | Two CR2032 holders. The rollback **battery gesture** (quick power cycles) bounces the supply on purpose. Whether the board has the 1 µF cap is unknown | Accept: a lock is released by the next power cycle, which the gesture does anyway. It is not rare when the supply is gone for only 1-3 s: the battery saver's author saw it 3 times in about 120 with that firmware and once in 44 with stock, the clock then taking 100-140 µA. Asleep, the clock runs on its capacitors for 2-3 s, so the gesture's wait of 10 s matters. Mention it in the gesture instructions (if the clock looks dead, remove the batteries for a few seconds) |
 | (1-Dec-14) | RCX can't be the LP clock in boost mode | buck, XTAL32K | n/a |
 | 75 | PA/antenna mismatch, −0.7 dB TX | hardware | n/a |
