@@ -109,7 +109,7 @@ The tests exit with status 0 only if every check passes.
 | `test_suota_fw.py` | the real SDK SUOTA receiver against the flash firewall and the SUOTA layer; DUMP handlers |
 | `test_eink_diff.py` | differential e-ink bus test, one comparison per panel type stock drives, and a render sweep |
 | `test_eink_panels.py` | the whole FULL firmware on a clock of each panel type (hardware record, first refresh, wake-ups, minute updates, lost jobs, BUSY of A1) |
-| `test_eink_busy.py` | FULL: the refresh waits of a WF panel end on BUSY, through a model of the wake-up controller and the SDK's real message path; the fixed wait as the fallback; the DIAG counters |
+| `test_eink_busy.py` | FULL: the refresh waits of a WF and of an LN panel end on BUSY, through a model of the wake-up controller and the SDK's real message path; the fixed wait as the fallback; the DIAG counters |
 | `test_meas.py` | FULL: the SHTC3 is read in the first wait of the display job, never too early; a timer reads it when no job runs; a sensor that does not answer |
 | `test_eink_job.py` | EINK_TEST characteristic of the `make EINK_TEST=1` image: gating (window, busy), clock-face suspension, job bus traces against the production driver path, reset / no-reset / plane 2 / pad / release / deep sleep (DSLP `07 A5` last, the `NO_RESET` refusal until a reset); READ (SDA released before the first read clock, emulated controller, refusals); SAMPLE timelines and select pages; on a production image: nothing compiled in |
 | `test_rom.py` | the ROM fixes the image installs (both modes); ROM mode: dump checks, trampolines, patch unit, replaced message handlers, native helpers, the guard, and the kernel timer on the real boot path (system_init → GAPM reset → `ke_flush` → re-arm → guard timer → survived) |
@@ -154,8 +154,11 @@ readings, the battery has 2950 mV. They are plain attributes of `Emu.devices`:
 
 The BUSY line needs kernel timers, so it is there in a `Run` only (`Run.panel`, a `PanelBusy`). The
 line goes low with each refresh and high after the times measured on a WF clock (`Wave.rise`; W2 and
-W3 get the same times, which nobody has measured). On LN and A1 it stays high until a test moves it:
-their BUSY during a refresh is not modelled.
+W3 get the same times, which nobody has measured; LN gets 1.2 s and 2.9 s, from the code of the
+battery saver project, see `docs/eink-controller.md` §8). On A1 it stays high until a test moves it:
+its BUSY during a refresh is not modelled. A power-off does not move the line. A busy panel ignores it,
+seen on LN and assumed on the other types: `panel.update_faults()` finds one that comes too early in the
+words on the wire, and `Screen` (below) lets the refresh go on and the panel keep its power.
 
 How to break a part:
 
@@ -175,8 +178,8 @@ A bare `Emu()` has none of these devices. It is for code that needs none: the st
 
 What the panel shows: make a `panel.Screen(run)` right after `Unit.boot()`. `Screen.read()` gives a
 `Picture`, such as `Picture("12:00", "20.1 C", "58 %", "(^_^)", hint="3")`; `Screen.updates` lists the
-finished updates with their time and kind. A refresh counts when its waveform is over; one that is cut
-off leaves the old picture. `Screen` reads the words on the wire by `docs/eink-segment-map.md`, not
+finished updates with their time and kind. A refresh counts when its waveform is over; one that a reset
+cuts off leaves the old picture. `Screen` reads the words on the wire by `docs/eink-segment-map.md`, not
 through our driver's tables, so an error in those shows. A damaged word, or segments that form no digit
 or sign, raise `PanelError`; so does a `read()` in the middle of a full refresh (`Screen.seen()` returns
 the text of the error instead), and a reset of a panel that was not switched off after its refresh. A
@@ -561,7 +564,7 @@ markers. The script compares, per type:
 
 1. the rendered 30-byte state and 17-byte frame (12:34, 20.1 °C, 58 %);
 2. LN and A1 only: the first job after `eink_init(&cfg)`. A partial is asked for, and the driver
-   must send stock's full refresh;
+   must send stock's full refresh (LN: its first pass only, see below);
 3. the partial update: stock wake (`disp_panel_reset`, as its `set_pad_functions` does) +
    `disp_refresh_dispatch()` + timer chain, against ours: `eink_init(NULL)` +
    `eink_job_start/step` + `eink_release_pins`, the same flow as `app_main.c`
@@ -578,7 +581,7 @@ markers. The script compares, per type:
 
 What "equal" means depends on the type:
 
-| | WF, W2, W3 | LN, A1 |
+| | WF, W2, W3 | A1; LN after the changes below |
 |---|---|---|
 | full refresh | same words | same words |
 | partial | stock's words with exactly one plane inserted, `1C[prev, FF]` right before `18` | same words, nothing inserted |
@@ -589,6 +592,10 @@ What "equal" means depends on the type:
 | pins driven in words, resets and timer waits | same, with the same idle levels | same, with the same idle levels |
 | pins between updates (not compared) | inputs; stock's stay driven | driven, as stock's |
 
+- **LN** is compared with stock's trace after the three changes that the driver makes on purpose: a
+  reset before the power-on of a partial and `1C[~prev, 80]` before its `18` (`ln_partial()`), and no
+  second pass in a full refresh (`ln_full()`). They are made of stock's own words, so their times are
+  compared too.
 - **`1C[prev, FF]`** on WF, W2 and W3: our reset before every update wipes the controller's old
   plane, so the driver rewrites it (`docs/eink-controller.md` §6). In the first partial `prev` is
   all off (the panel after stock's boot clear), in the second it is the 12:34 frame that the full
@@ -604,8 +611,8 @@ What "equal" means depends on the type:
 - **The end of A1's full refresh:** stock sends the last power-down from a separate timer, so the
   wait after the last word is not compared there. The host test (`make -C fw eink-test`) checks it.
 
-The suite shows that both firmwares put the same words on the panel pins. It says nothing about the
-picture on a real LN, W2, W3 or A1 panel: nobody has tried our driver on one.
+Apart from the changes named above, both firmwares put the same words on the panel pins. The suite
+says nothing about the picture on a real LN, W2, W3 or A1 panel: nobody has tried our driver on one.
 
 Stock busy-waits are converted with the cycle counts of the loops at 16 MHz: `disp_t0_delay(N)`
 and LN's `disp1_delay(N)` = (N+1)·14 cycles, `disp_t0_long_delay(N)` = (N+1)·`0x898`·5 cycles,
@@ -636,12 +643,17 @@ Expected per type:
 |---|---|---|
 | first update, boot-guard hint on | partial | full |
 | end of the guard window | full | full |
-| minute updates | partial, reset first | partial, RST never moves |
+| minute updates | partial, reset first | partial; LN: one reset first, A1: RST never moves |
 | pins between updates | inputs | driven |
 | update after a dropped partial (no free timer) | partial | full with a reset |
 | update after a dropped full | full | full with a reset |
 
-Further scenarios: a boot without the hint; BUSY low on LN, W2 and W3 (no effect); requests during a
+On all types but A1 every refresh must be complete on the wire: reset, power-on, settings and
+the new image, refresh, power-off, and nothing else (`panel.update_faults()`, also used by
+`test_eink_busy.py`). The power-off must come when the panel is no longer busy: a busy panel
+ignores it and stays powered. The suite also tests this check itself.
+
+Further scenarios: a boot without the hint; BUSY low on W2 and W3 (no effect); requests during a
 job (one update follows, a full one if the window ended meanwhile); a job dropped for lack of a
 timer while a full refresh is requested, then the two updates after it as well (the full refresh
 stays due, and one serves all as soon as there is a timer); A1 with BUSY late (same words) and stuck

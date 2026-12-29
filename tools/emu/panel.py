@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from emu_core import Emu
+from emu_core import Emu, Gpio
 
 # ------------------------------------------------------------------------------------
 # pins and panel types
@@ -35,8 +35,14 @@ class Panel:
     name: str
     render: str                  # stock's renderer: maps a 30-byte state, sends the frame
     pins: dict = field(default_factory=lambda: PINS)
-    exact: bool = False          # number of resets as stock's too, no old plane inserted
+    exact: bool = False          # the pins stay driven and the first job is a full; the words are
+                                 # stock's item by item (LN: after the changes of
+                                 # test_eink_diff.ln_full() and ln_partial())
     word_pins: str = "CS BS=1 RST=1 SDA SCL"      # Tok.pins of every word
+
+    def gets(self, t: Tok) -> bool:
+        """The word or reset reaches the panel: the pins it needs were driven all the time."""
+        return "RST" in t.pins.split() if t.kind == "reset" else t.pins == self.word_pins
 
 
 PANELS = {
@@ -59,7 +65,7 @@ class Tok:
     val: object
     t_us: float
     gap: float = 0.0  # cmd, data, reset, wait: busy-wait us since the one before it
-    pins: str = ""    # cmd, data, reset, wait: the panel pins that were outputs all the time it
+    pins: str = ""    # cmd, data, reset, wait: the panel pins that were driven all the time it
                       # took, and the level of those that hold one: "CS BS=1 RST=1 SDA SCL";
                       # "BS=1(moved)" if a pin did not hold its level all that time
 
@@ -82,7 +88,8 @@ WIDTHS = {"scl_high": "SCL high in a word", "scl_low": "SCL low in a word",
 
 def decode(events, pins=PINS) -> tuple[list[Tok], dict]:
     """events: a panel_state() first, then what the GPIO model and the stubs recorded. A pin
-    set to input is not on the wire whatever its latch says: the tokens name the driven pins."""
+    set to input or to a peripheral is not on the wire whatever its latch says: the tokens name the
+    driven pins."""
     lv = {n: 0 for n in pins.values()}
     out: set[str] = set()
     if events and events[0][0] == "levels":          # panel_state() at capture start
@@ -137,7 +144,7 @@ def decode(events, pins=PINS) -> tuple[list[Tok], dict]:
         if k == "mode":
             _, port, pin, m = ev
             if (port, pin) in pins:
-                name, is_out = pins[(port, pin)], (m & 0x300) == 0x300
+                name, is_out = pins[(port, pin)], Gpio.drives(m)
                 pending_modes.append(f"{name}={'out' if is_out else 'in'}")
                 if not is_out:
                     for names in (out, word_out, rst_out):
@@ -200,7 +207,7 @@ def decode(events, pins=PINS) -> tuple[list[Tok], dict]:
 
 
 def panel_state(e: Emu, pins=PINS) -> tuple[str, dict[str, int], set[str]]:
-    """What decode() starts from: the latch levels, and which panel pins are outputs."""
+    """What decode() starts from: the latch levels, and which panel pins are driven."""
     return ("levels", {n: e.gpio.level(p, i) for (p, i), n in pins.items()},
             {n for (p, i), n in pins.items() if e.gpio.is_output(p, i)})
 
@@ -216,6 +223,42 @@ def shown_frame(ptype: int, words: list[tuple[str, int]]) -> bytes:
     if ptype == 6:                      # least significant bit first, 120 lines
         return bytes(int(f"{v:08b}"[::-1], 2) for v in data) + bytes(2)
     return bytes(v ^ 0xFF for v in data) if ptype == 1 else bytes(data)
+
+
+# One refresh as update_faults() names it: a command is its opcode and the number of its data words,
+# only the power-off has its data: the log may be public, and the waveform tables are not ours to
+# print. The new image is 18; every command but 02, 04, 12 and 18 counts as a setting.
+SETTING = r"(?!02|04|12|18)[0-9A-F]{2}(\+\d+)?, "
+REFRESH = rf"(RESET, ){{1,2}}04, ({SETTING})+18\+18, ({SETTING})*12, 02 03, "
+
+
+def update_faults(ptype: int, toks: list[Tok], rise: list[int]) -> list[str]:
+    """What is wrong with one whole update of a WF, LN, W2 or W3 panel. rise: how long the panel is
+    busy after each of its refreshes, ms. For each refresh the panel must get REFRESH: a reset or
+    two, the power-on 04, settings and a new image, the refresh 12 and the power-off 02 03, in this
+    order and nothing else; and the power-off not before the panel's busy time is over. A busy panel
+    ignores a power-off (https://github.com/Rain92/lywsd02-dialog-battery-saver, seen on an LN
+    clock) and stays powered until the next reset."""
+    lost = sum(k.kind in ("cmd", "data", "reset") and not PANELS[ptype].gets(k) for k in toks)
+    t, sent = 0.0, []                           # ms; [when, command, its data]
+    for k in toks:
+        if k.kind == "wait":
+            t += k.val
+        elif k.kind in ("cmd", "data", "reset", "badword"):
+            if k.kind == "data" and sent:
+                sent[-1][2].append(k.val)
+            else:
+                sent.append((t, f"{k.val:02X}" if k.kind == "cmd" else k.kind.upper(), []))
+    names = [(at, "02 03" if (what, data) == ("02", [0x03]) else
+              f"{what}+{len(data)}" if data else what) for at, what, data in sent]
+    order = "".join(f"{what}, " for _, what in names)
+    faults = [f"{lost} words or resets with a pin that is not driven"] if lost else []
+    if not re.fullmatch(f"({REFRESH}){{{len(rise)}}}", order):
+        return faults + [f"the panel gets {order or 'nothing, '}expected {len(rise)} x one or two "
+                         "RESET, 04, settings with the image 18+18, 12, 02 03"]
+    on, off = ([at for at, what in names if what == x] for x in ("12", "02 03"))
+    return faults + [f"power-off {a + ms - b:.0f} ms before the refresh is over"
+                     for a, b, ms in zip(on, off, rise) if b < a + ms]
 
 
 # ------------------------------------------------------------------------------------
@@ -344,8 +387,9 @@ class Screen:
     """The picture on the panel (WF, W2 or W3) of a test_recovery.Run `r`, from now on.
 
     Each refresh puts the frame of its image write on the glass when its waveform is over, which
-    takes the times of the run's Wave, whatever the BUSY line says. A reset or a power-off
-    before that ends it: the old picture stays. A reset while the panel still has power is a
+    takes the times of the run's Wave, whatever the BUSY line says. A reset before that ends it:
+    the old picture stays. A power-off before that is ignored, as in update_faults(): the refresh
+    goes on and the panel keeps its power. A reset while the panel still has power is a
     PanelError: the clock always switches it off after a refresh, or the panel drains the
     battery. A test that ends a job early says so with cut_off().
 
@@ -435,9 +479,7 @@ class Screen:
                 raise PanelError(f"at {at} ms: a word of {len(t.val)} bits")
             if t.kind not in ("cmd", "data", "reset"):
                 continue
-            lost = "RST" not in t.pins.split() if t.kind == "reset" \
-                else t.pins != PANELS[WF].word_pins
-            if lost:
+            if not PANELS[WF].gets(t):
                 raise PanelError(f"at {at} ms: a {t.kind} with only these pins driven: {t.pins}")
             if t.kind == "data":
                 if not command:
@@ -462,6 +504,8 @@ class Screen:
         op, *data = command
         if COMMANDS.get(op) != len(data):
             raise PanelError(f"at {at} ms: command {op:02X} with {len(data)} data words")
+        if op == POF and data != [0x03]:
+            raise PanelError(f"at {at} ms: a power-off with the data word {data[0]:02X}")
         if op != PON and PON not in self._registers:
             raise PanelError(f"at {at} ms: command {op:02X} without a power-on")
         self._registers[op] = data
@@ -488,8 +532,10 @@ class Screen:
         elif op == POF:
             if DRF not in self._registers:
                 raise PanelError(f"at {at} ms: a power-off without a refresh")
-            self._power_down(at)
-            self._since.append("off")
+            self._settle(at)
+            if not self._running:               # else the panel is busy and ignores it
+                self._power_down(at)
+                self._since.append("off")
 
     def _reset(self, at: int):
         forgotten = PON in self._registers and not self._cut_off

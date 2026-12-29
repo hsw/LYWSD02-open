@@ -20,18 +20,19 @@ answers but holds no valid time (test_rtc.py tests the RTC). On top:
 
 Every update is captured from its eink_init(NULL) to the next one and compared, words,
 resets and timer waits, with the driver alone (test_eink_diff.Ours, a second emulator) for
-the same frame and kind of refresh.
+the same frame and kind of refresh. On all types but A1 each update also has to be complete by
+itself, from the reset to a power-off when the panel is no longer busy (panel.update_faults()).
 
 Scenarios:
   run      POR boot with the boot-guard hint: first update a partial on WF, W2 and W3 and a
            full on LN and A1, the full at the end of the guard window, then minute partials;
            every frame shows the values just measured (late render) and "--:--", drawn with the
            panel type's segment map; on LN and A1 the pins are never
-           released and RST does not move after the last full, on the others they are inputs
-           between updates; DIAG says driven, with the type;
+           released, RST does not move after the last full on A1 and once per update on LN, on
+           the others the pins are inputs between updates; DIAG says driven, with the type;
   plain    no boot-guard hint (no valid image in the other bank): one full refresh first,
            none at the end of the window;
-  busylow  LN, W2, W3 with BUSY low: the same fixed waits, no wake-up source armed, nothing
+  busylow  W2, W3 with BUSY low: the same fixed waits, no wake-up source armed, nothing
            in DIAG's wait counters;
   request  updates requested while a job runs: coalesced into one that follows at once, a
            full one if the guard window ended meanwhile;
@@ -46,6 +47,10 @@ Scenarios:
            updates given up; once BUSY is back the next update is a full, then partials;
   refused  types 4 and 15 and a blank record: no panel pin touched, DIAG says why, the
            measurements go on (all 16 types: fw/app/test);
+  checker  panel.update_faults() itself: it finds a power-off that comes too early, in each
+           pass, a reset, power-on, new image, refresh or power-off that is missing, too many
+           or in the wrong place, a power-off without its data byte and a word on a pin that is
+           an input; and it does not print the bytes of a waveform table;
   einktest EINK_TEST images only (--einktest: nothing else): a test job is refused as not
            ready on LN and A1 and the clock face goes on; on the others it is taken.
 
@@ -64,7 +69,7 @@ from devices import Wave
 from emu_core import ChipReset, dwarf_lookup
 from fwboard import build_id, fcall, is_minimal, our_elf
 from fwstatus import APP_DISP_DRIVEN, APP_DISP_SKIP_NOREC, APP_DISP_SKIP_TYPE
-from panel import PANELS, decode, panel_state
+from panel import A1, LN, PANELS, Tok, decode, panel_state, update_faults
 from test_boot_guard import gatt_write
 from test_eink_diff import Ours, flow
 from test_meas import MEAS_TIMER_MS, Bench
@@ -72,16 +77,17 @@ from test_recovery import PERIPH_T, RESULTS, SURVIVE_MS, check, finish
 
 VERBOSE = "-v" in sys.argv
 
-# LN, A1: no reset between updates, pins stay driven
+# LN, A1: pins stay driven between updates, the first job is a full. A1: no reset before a partial
 KEEPS = tuple(t for t, p in PANELS.items() if p.exact)
 WINDOW_END = PERIPH_T + SURVIVE_MS  # survived mark: end of the boot-guard hint
 FIRST_MINUTE = PERIPH_T + 60_000    # no time in the RTC: 60 s from the peripheral start
 MINUTE = 60_000
 PARTIAL, FULL = 0, 1
 # all waits of an update, ms (BUSY high throughout)
-LENGTH = {0: (2_700, 8_600), 1: (1_700, 3_800), 2: (2_700, 8_600), 3: (2_700, 8_600),
+LENGTH = {0: (2_700, 8_600), 1: (1_700, 3_700), 2: (2_700, 8_600), 3: (2_700, 8_600),
           6: (1_700, 3_700)}
 A1_RETRY_MS, A1_GIVE_UP_MS = 50, 3_000
+WAVE = Wave().rise
 
 
 def record(ptype: int) -> bytes:
@@ -187,12 +193,8 @@ class Clock(Bench):
 
     def undriven(self, k: int) -> list[str]:
         """Words and resets of update k that the panel does not get: a pin is an input."""
-        words = [t for t in self.toks(k) if t.kind in ("cmd", "data")]
-        pulses = [t for t in self.toks(k) if t.kind == "reset"]
-        return ([f"word {i + 1}: {t.pins}" for i, t in enumerate(words)
-                 if t.pins != PANELS[self.ptype].word_pins]
-                + [f"reset {i + 1}: {t.pins}" for i, t in enumerate(pulses)
-                   if "RST" not in t.pins.split()])
+        return [f"{t.kind} at {t.t_us:.0f} us: {t.pins}" for t in self.toks(k)
+                if t.kind in ("cmd", "data", "reset") and not PANELS[self.ptype].gets(t)]
 
     def kinds(self) -> list[tuple[int, int]]:
         """(time, FULL / PARTIAL) of every update: what the driver made of the request."""
@@ -235,6 +237,13 @@ def item(items: list[str], i: int) -> str:
     return {"C ": f"command number {n}", "D ": f"data of command number {n}"}.get(items[i][:2], items[i])
 
 
+def busy_times(ptype: int, full: int) -> list[int]:
+    """How long the panel is busy after each refresh of an update, ms."""
+    if not full:
+        return [WAVE["partial"]]
+    return [WAVE["ln full"]] if ptype == LN else [WAVE["full1"], WAVE["full2"]]
+
+
 def compare(b: Clock, name: str, want: list[tuple[int, int]]):
     """The updates are `want` [(time, kind)], each word for word the driver's."""
     kinds = b.kinds()
@@ -255,6 +264,11 @@ def compare(b: Clock, name: str, want: list[tuple[int, int]]):
     loose = [f"@{u['t']}: {x}" for k, u in enumerate(b.updates) for x in b.undriven(k)]
     check(f"{name}: the panel's pins are driven in every word and reset", not loose,
           "; ".join(loose[:2]))
+    if b.ptype != A1:
+        faults = [f"@{t}: {x}" for k, (t, full) in enumerate(kinds)
+                  for x in update_faults(b.ptype, b.toks(k), busy_times(b.ptype, full))]
+        check(f"{name}: every update from its reset to its power-off, once the panel is no longer busy",
+              not faults, "; ".join(faults[:2]))
     if VERBOSE:
         for k, u in enumerate(b.updates):
             print(f"      update @{u['t']}: " + " ".join(f"{s}@{t}" for t, s, _ in b.steps(k)))
@@ -310,8 +324,10 @@ def scenario_run(ptype: int):
     if keeps:
         evs = b.pin_events(quiet)
         rst = next(p for p, n in b.pins.items() if n == "RST")
-        check(f"{name}: minute updates: RST never moves, no pin changes its mode",
-              evs and not [ev for ev in evs if ev[0] == "mode" or (ev[1], ev[2]) == rst])
+        moves = [ev[3] for ev in evs if ev[0] == "gpio" and (ev[1], ev[2]) == rst and not ev[3]]
+        want = 3 if ptype == LN else 0
+        check(f"{name}: three minute updates: {want} reset pulses, no pin changes its mode",
+              evs and len(moves) == want and not [ev for ev in evs if ev[0] == "mode"], str(moves))
     # late render: the frame sent has the values measured at the start of its own update
     drv, wrong = Driver(ptype).o, []
     for k, u in enumerate(b.updates):
@@ -326,8 +342,8 @@ def scenario_run(ptype: int):
     check(f"{name}: DIAG: display driven, panel type {ptype}",
           dg["display"] == APP_DISP_DRIVEN and dg["panel_type"] == ptype, dg["display_name"])
     waits = dg["busy_end"], dg["cap_end"], dg["not_armed"]
-    check(f"{name}: DIAG counts refresh waits on WF only (BUSY high: none armed)",
-          waits == ((0, 0, 6) if ptype == 0 else (0, 0, 0)) and not b.panel.arm_calls,
+    check(f"{name}: DIAG counts the refresh waits on WF and LN only (BUSY high: none armed)",
+          waits == (0, 0, {0: 6, LN: 5}.get(ptype, 0)) and not b.panel.arm_calls,
           f"{waits}, {b.panel.arm_calls}")
     check(f"{name}: idle at the end", b.idle())
     b.done()
@@ -347,8 +363,7 @@ def scenario_busylow(ptype: int):
     name = f"busylow {label(ptype)}"
     b = Clock(f"busylow-{ptype}", ptype, busy="low")
     b.run(FIRST_MINUTE + 10_000)
-    compare(b, name, [(PERIPH_T, FULL if ptype in KEEPS else PARTIAL), (WINDOW_END, FULL),
-                      (FIRST_MINUTE, PARTIAL)])
+    compare(b, name, [(PERIPH_T, PARTIAL), (WINDOW_END, FULL), (FIRST_MINUTE, PARTIAL)])
     dg = b.r.diag()
     check(f"{name}: no wake-up source armed, DIAG counters 0",
           not b.panel.arm_calls and dg["busy_end"] == dg["cap_end"] == dg["not_armed"] == 0,
@@ -409,8 +424,10 @@ def scenario_timer(ptype: int):
               kinds == [(t + MINUTE, FULL if keeps else PARTIAL), (t + 2 * MINUTE, PARTIAL)],
               str(kinds))
         resets = [b.flow(i).count("RESET") for i in (k + 1, k + 2)]
-        # the others: one from eink_init(NULL), one from the driver's first step
-        check(f"{name}: resets of these two", resets == ([1, 0] if keeps else [2, 2]), str(resets))
+        # LN: one per job, A1: only the full; the others: one from eink_init(NULL), one from the
+        # driver's first step
+        want = [1, 1] if ptype == LN else [1, 0] if keeps else [2, 2]
+        check(f"{name}: resets of these two", resets == want, str(resets))
         k += 3
     b.done()
 
@@ -558,6 +575,59 @@ def scenario_einktest():
         b.done()
 
 
+def scenario_checker():
+    print("\n== the check of a whole update ==")
+    pins = PANELS[LN].word_pins
+
+    def cmd(*b: int) -> list[Tok]:
+        return [Tok("data" if i else "cmd", v, 0, pins=pins) for i, v in enumerate(b)]
+    reset = [Tok("reset", 10.0, 0, pins="CS BS=1 RST SDA SCL")]
+    on, mode, drf, off = cmd(0x04), cmd(0x03, 0x00), cmd(0x12), cmd(0x02, 0x03)
+    old, new, table = cmd(0x1C, *[0xFF] * 18), cmd(0x18, *[0xFF] * 18), [0x5A] * 15
+
+    def one(ms: int, reset=reset, on=on, image=mode + old + new, drf=drf, off=off) -> list[Tok]:
+        """A refresh with the power-off ms after its start."""
+        return [*reset, *on, Tok("wait", 100, 0), *image, *drf, Tok("wait", ms, 0), *off,
+                Tok("wait", 100, 0)]
+    good, two = one(4_100), [2_450, 1_500]
+    order, early = "the panel gets ", "power-off {} ms before the refresh is over".format
+    undriven = [Tok("cmd", 0x02, 0, pins=pins.replace(" SDA", "")), off[1]]
+    for what, toks, rise, want in (
+            ("one refresh", one(1_200), [1_200], []),
+            ("two passes, two resets first", reset + good * 2, two, []),
+            ("the new image before the old one", one(1_200, image=mode + new + old), [1_200], []),
+            ("too early", one(1_100), [1_200], [early(100)]),
+            ("the first of two passes too early", one(100) + good, two, [early(2_350)]),
+            ("both passes too early", one(2_000) + one(1_000), two, [early(450), early(500)]),
+            ("too early, then no data byte", one(100) + one(4_100, off=off[:1]), two, [order]),
+            ("no reset", one(1_200, reset=[]), [1_200], [order]),
+            ("no reset before the second pass", good + one(4_100, reset=[]), two, [order]),
+            ("no power-on", one(1_200, on=[]), [1_200], [order]),
+            ("three resets", reset * 2 + good, [1_200], [order]),
+            ("no settings, no image", one(1_200, image=[]), [1_200], [order]),
+            ("no settings", one(1_200, image=new), [1_200], [order]),
+            ("no image", one(1_200, image=mode), [1_200], [order]),
+            ("only the old image", one(1_200, image=mode + old), [1_200], [order]),
+            ("a byte of the image missing", one(1_200, image=mode + new[:-1]), [1_200], [order]),
+            ("a table sent to 02: its bytes are not in the message",
+             one(1_200, image=mode + cmd(0x02, *table) + new), [1_200],
+             [order + "RESET, 04, 03+1, 02+15, 18+18, 12, 02 03, expected"]),
+            ("no refresh", one(1_200, drf=[]), [1_200], [order]),
+            ("the power-off before the refresh", one(1_200, drf=off, off=drf), [1_200], [order]),
+            ("no power-off", one(1_200, off=[]), [1_200], [order]),
+            ("none after the first of two passes", one(4_100, off=[]) + good, two, [order]),
+            ("another data byte", one(1_200, off=cmd(0x02, 0x02)), [1_200], [order]),
+            ("the power-off sent twice", one(1_200) + off, [1_200], [order]),
+            ("a word after the power-off", one(1_200) + cmd(0x03, 0x00), [1_200], [order]),
+            ("SDA an input in the power-off", one(1_200, off=undriven), [1_200], ["1 words or resets"]),
+            ("a refresh too many", good * 2, [2_900], [order]),
+            ("a refresh too few", good, two, [order]),
+            ("nothing at all", [], [1_200], [order])):
+        got = update_faults(LN, toks, rise)
+        check(f"checker: {what}: {len(want)} fault(s)",
+              len(got) == len(want) and all(g.startswith(w) for g, w in zip(got, want)), str(got))
+
+
 def play(scenario, *args):
     try:
         scenario(*args)
@@ -574,7 +644,7 @@ def main():
     if "--einktest" not in sys.argv:
         for ptype in PANELS:
             scenarios = [scenario_run, scenario_plain]
-            if ptype in (1, 2, 3):
+            if ptype in (2, 3):
                 scenarios.append(scenario_busylow)
             if ptype not in (2, 3):          # to the application the same as WF
                 scenarios += [scenario_request, scenario_timer, scenario_dropped]
@@ -582,6 +652,7 @@ def main():
                 play(scenario, ptype)
         play(scenario_a1busy)
         play(scenario_refused)
+        play(scenario_checker)
     play(scenario_einktest)
     failed = [x for x in RESULTS if not x[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

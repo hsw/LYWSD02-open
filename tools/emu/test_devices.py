@@ -20,15 +20,16 @@ Checks:
   faults   the same two from the boot on and in the middle of a run: no time and no readings,
            the battery is still measured, and all is back at the first minute tick after
            repair(). DIAG's RTC byte says what the start of the peripherals found;
-  busy     the panel's BUSY line: by default every refresh wait of a WF panel ends by it, in
-           the measured times and none by the time limit; the other panel types keep their
-           fixed waits and never arm the wake-up. A boot that finds the line low, because the
-           panel still runs the refresh that a reset interrupted, ends its first job, or gives
-           it up (A1, longer than 3 s) and shows the next one. A refused advertising start is
-           reported before a later change of the line, a reset at the moment of a change
-           loses its message, and a timer due then can still cancel another one. A line that
-           gets stuck later counts from the next refresh on. How the waits end when the line
-           does something else: test_eink_busy.py, on A1 test_eink_panels.py;
+  busy     the panel's BUSY line: by default every refresh wait of a WF or LN panel ends by it,
+           in the times of devices.Wave and none by the time limit; W2, W3 and A1 keep their
+           fixed waits and never arm the wake-up. A power-off does not end a slow refresh. A boot
+           that finds the line low, because the panel still runs the refresh that a reset
+           interrupted, ends its first job, or gives it up (A1, longer than 3 s) and shows the
+           next one. A refused advertising start is reported before a later change of the line, a
+           reset at the moment of a change loses its message, and a timer due then can still
+           cancel another one. A line that gets stuck later counts from the next refresh on. How
+           the waits end when the line does something else: test_eink_busy.py, on A1
+           test_eink_panels.py;
   picture  what panel.Screen reads is what the driver was told to show: every digit in every
            place, temperatures, humidity, every sign on and off, through our renderer and the
            wire. An error in the font or the segment map of the driver would show;
@@ -73,7 +74,8 @@ RTC_FAIL, RTC_OK = 0, 2                 # rtc_state_t
 # ms, partial and full: the refresh waits of WF as measured on the clock; whole updates of the
 # types with fixed waits
 MEASURED = [1_200], [2_450, 1_500]
-FIXED = {LN: (1_700, 3_800), W2: (2_700, 8_600), W3: (2_700, 8_600), A1: (1_700, 3_700)}
+LN_WAITS = [1_200], [2_900]             # LN, not measured: devices.Wave
+FIXED = {W2: (2_700, 8_600), W3: (2_700, 8_600), A1: (1_700, 3_700)}
 RAW_LEN, FRAME_LEN = 30, 17             # eink.h: raw state and frame, bytes
 # ... bytes of the raw state: the time is in 0 to 3; signs that are on or off; the face
 CELL_HINT, CELLS_PERCENT, CELLS_HUMIDITY = 0x04, (0x06, 0x07, 0x08), (0x09, 0x0A)
@@ -313,6 +315,33 @@ def scenario_busy():
     b.u.wave.rise["partial"] = 1
     check("busy: each unit has a wave of its own", Unit("devices-other").wave == Wave())
 
+    b = Bench("busy-ln", ptype=LN)
+    b.r.run_until(3 * MINUTE + 5_000)
+    got = [(j[0][2], waits(j)) for j in jobs(b.r.panel.steps)]
+    want = [(1, LN_WAITS[1])] * 2 + [(0, LN_WAITS[0])] * (len(got) - 2)
+    check("busy: panel type LN: every refresh wait ends on BUSY too, one in a full",
+          len(got) == 5 and got == want and b.shown() and b.refresh_waits() == (5, 0, 0),
+          f"{got}, DIAG {b.refresh_waits()}")
+    finish(b.u)
+
+    b = Bench("busy-late-glitch")
+    b.u.wave.glitch = b.u.wave.rise["partial"] - 20
+    b.r.run_until(PERIPH_T + 100 + 1_200 + 50)  # the pulse would have ended 20 ms ago
+    check("busy: a false pulse 20 ms before the refresh ends: the line stays high after it",
+          b.busy_line() and b.refresh_waits() == (1, 0, 0), f"DIAG {b.refresh_waits()}")
+    finish(b.u)
+
+    b = Bench("busy-slow", ptype=LN)
+    b.u.wave.rise["ln full"] = 4_000
+    drf, low = PERIPH_T + 100, []
+    for t in (3_550, 3_950, 4_050):             # the power-off comes at 3.5 s, no job after it
+        b.r.run_until(drf + t)
+        low.append(not b.busy_line())
+    check("busy: a refresh longer than the time limit goes on after the power-off",
+          b.r.panel.steps[-1][:2] == (drf + 3_600, 3) and low == [True, True, False],
+          f"{b.r.panel.steps}, low {low}")
+    finish(b.u)
+
     for ptype in FIXED:
         b = Bench(f"busy-type{ptype}", ptype=ptype)
         r, m = b.r, b.r.panel
@@ -321,7 +350,7 @@ def scenario_busy():
             r.run_until(t)
             lows += not b.busy_line()
         # the first update, the full one at the end of the boot-guard window, two minutes
-        first = int(ptype in (LN, A1))
+        first = int(ptype == A1)
         want = [(full, FIXED[ptype][full]) for full in (first, 1, 0, 0)]
         got = [(j[0][2], j[-1][0] - j[0][0]) for j in jobs(m.steps)]
         check(f"busy: panel type {ptype}: fixed waits, the wake-up never armed, DIAG counts none",
@@ -676,15 +705,19 @@ def scenario_wire():
     def cs_not_driven(ev):
         ev.insert(0, ("mode", *cs, 0))
 
+    def sda_of_a_peripheral(ev):
+        ev.insert(0, ("mode", *sda, 0x0305))    # an output, but not of the GPIO latch
+
     def reset_not_driven(ev):
         ev[:] = [x for x in ev if x[:3] != ("mode", *rst)]
     # what the panel got before the step: 0 a reset, 1 another one and 04, 2 the settings, the
-    # waveforms, the old image and at the end 18, its 18 data words and 12
+    # waveforms, the old image and at the end 18, its 18 data words and 12, 3 the power-off
     cases = [("a byte of the image is missing", 2, lose(-5), "command 18 with 17 data"),
              ("a byte of a waveform is missing", 2, lose(20), "with 14 data"),
              ("a command is missing", 2, lose(-20), "command 1C with 36 data"),
              ("the power-on is missing", 1, lose(-1), "without a power-on"),
              ("the power-on is sent as data", 1, flip(-1, 0), "data word 04 without a command"),
+             ("another data byte in the power-off", 3, flip(-1, 8), "power-off with the data word 02"),
              ("the refresh is missing", 2, lose(-1), "power-off without a refresh"),
              ("the panel settings are missing", 2, lose(0, 2), "without the settings 00"),
              ("a waveform is missing", 2, lose(29, 16), "without the settings 23"),
@@ -698,6 +731,7 @@ def scenario_wire():
              ("another command", 2, flip(-1, 8), "command 13 with 0"),
              ("an unknown refresh mode", 2, flip(6, 8), "unknown kind"),
              ("CS is not driven", 2, cs_not_driven, "only these pins driven: BS=1"),
+             ("SDA belongs to a peripheral", 2, sda_of_a_peripheral, "driven: CS BS=1 RST=1 SCL"),
              ("RST is not driven", 0, reset_not_driven, "a reset with only"),
              ("a line that is not connected", 2, flip(-19, 1), r"lines \[0\]"),
              ("half a digit", 2, flip(-19 + 109 // 8, 1 + 109 % 8), "hour units: no digit")]
@@ -779,9 +813,23 @@ def scenario_wire():
     got.append(p.screen.seen())
     check("wire: a reset 1 ms before the end of the refresh: the old picture stays, also when the"
           " next update ends before its image", got == [was, was], "; ".join(map(str, got)))
-    p.draw(None, partial - 1, 10_000, **new)
-    check("wire: ... and so it does after a power-off then",
-          p.screen.seen() == was and len(p.screen.updates) == n, str(p.screen.seen()))
+    p.start(**new)
+    for wait in (None, partial - 1, 0):
+        p.step(wait)
+    got = [p.screen.seen()]
+    p.r.now += 1
+    got.append(p.screen.seen())
+    says = ""
+    try:
+        p.draw(**old)
+    except PanelError as ex:
+        says = str(ex)
+    check("wire: a power-off 1 ms before the end of the refresh: the busy panel ignores it, the"
+          " picture changes and the next reset is an error", got == [was, now]
+          and "no power-off before it" in says, f"{'; '.join(map(str, got))}; {says}")
+    p.screen.cut_off()
+    p.draw(**old)
+    n = len(p.screen.updates)
     p.draw(None, partial, **new)
     check("wire: an update that is given up while the refresh runs: the panel goes on alone",
           p.screen.seen() == now and len(p.screen.updates) == n + 1 and p.screen.powered,

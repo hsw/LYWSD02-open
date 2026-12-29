@@ -187,7 +187,7 @@ class Gpio:
     Output levels are the data latch. Listeners get (port, pin, level) on every change of
     a latched level (after a DATA, SET or RESET write); mode writes are reported to
     mode listeners. Reads of Px_DATA return the latch for output pins and `inputs` for
-    input pins."""
+    the others."""
 
     def __init__(self, emu: "Emu"):
         self.emu = emu
@@ -204,8 +204,14 @@ class Gpio:
                 return port, rel
         return None, None
 
+    @staticmethod
+    def drives(mode: int) -> bool:
+        """A pin in this mode (Pxy_MODE) has the level of its latch: it is an output, and its
+        function (bits 0..4) is GPIO, not a peripheral."""
+        return mode & 0x031F == 0x0300
+
     def is_output(self, port: int, pin: int) -> bool:
-        return (self.mode[(port, pin)] & 0x0300) == 0x0300
+        return self.drives(self.mode[(port, pin)])
 
     def _set_latch(self, port: int, new: int):
         old = self.latch[port]

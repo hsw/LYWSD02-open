@@ -41,10 +41,11 @@ stock's with exactly that plane inserted, prev being the frame of the previous u
 (all off after boot, the 12:34 frame after the full). Full refreshes stay identical, and so
 do the timer waits. The number of reset pulses differs, their length must not.
 
-Expected on LN, A1: words, reset pulses and timer waits as stock's, nothing inserted. The
-first job after eink_init(&cfg) is a full refresh even if a partial is asked for. In A1's
-full refresh stock ends the update before the power-down, which a separate timer sends;
-only there the wait after the last word is not compared.
+Expected on A1: words, reset pulses and timer waits as stock's. On LN the same, after our changes
+are made to stock's trace: ln_partial() adds a reset and the old plane, ln_full() drops the
+second pass. On both, the first job after eink_init(&cfg) is a full refresh even if a partial is
+asked for. In A1's full refresh stock ends the update before the power-down, which a separate
+timer sends; only there the wait after the last word is not compared.
 
 Expected on every type: busy-waits before each word, reset and timer wait, the length of the
 reset pulses, of the words and of the SCL phases in them, from the CS edge at the start to the
@@ -65,11 +66,13 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import functools
 import sys
+from dataclasses import replace
 
 from emu_core import SYSRAM_BASE, Emu, dwarf_lookup, load_stock_functions, pack_struct
 from fwboard import ELF_PATH, STOCK_IMG_PATH, build_id, fcall, new_emu, our_elf, elf_payload
-from panel import PANELS, PINS, WIDTHS, Tok, decode, panel_state, shown_frame
+from panel import LN, PANELS, PINS, WIDTHS, Tok, decode, panel_state, shown_frame
 
 VERBOSE = "-v" in sys.argv
 CPU_HZ = 16_000_000
@@ -319,6 +322,31 @@ def with_old_plane(words: list[str], prev: bytes) -> list[str]:
     return words[:i] + ["C 1C"] + [f"D {b:02X}" for b in prev] + ["D FF"] + words[i:]
 
 
+def cmd_at(toks: list[Tok], cmd: int) -> int:
+    return next(i for i, t in enumerate(toks) if (t.kind, t.val) == ("cmd", cmd))
+
+
+# Stock's LN updates with our three departures (fw/drivers/eink/eink.c, step_ln()), made of stock's
+# own tokens, so their times are checked too.
+
+def ln_full(toks: list[Tok]) -> list[Tok]:
+    """A full without the second pass between the wait for the first one and the power-off."""
+    first = cmd_at(toks, 0x12) + 1
+    assert toks[first].kind == "wait" and toks[first].val == 3_500, toks[first].proto()
+    return toks[:first + 1] + toks[cmd_at(toks, 0x02):]
+
+
+def ln_partial(toks: list[Tok], full: list[Tok], prev: bytes) -> list[Tok]:
+    """A partial with the reset of stock's full refresh `full` and its pause before the power-on,
+    and with 1C[~prev, 80] before 18, with the same busy-waits. prev: the frame shown before."""
+    reset = next(t for t in full if t.kind == "reset")
+    on, image = cmd_at(toks, 0x04), cmd_at(toks, 0x18)
+    plane = toks[image:image + 19]
+    old = [replace(t, val=v) for t, v in zip(plane, [0x1C, *(b ^ 0xFF for b in prev), 0x80])]
+    return (toks[:on] + [reset, full[cmd_at(full, 0x04)]] + toks[on + 1:image] + old
+            + toks[image:])
+
+
 def timeline(toks: list[Tok], open_end: bool = False) -> list[tuple[str, float]]:
     """(item, busy-wait us right before it): words, both ends of the resets and timer waits in
     order, neighbouring waits added up. The busy-wait before "RESET" is the length of the
@@ -413,11 +441,13 @@ def timing(ts: list[Tok], to: list[Tok], ws: dict, wo: dict, exact: bool, open_e
 
 
 def compare(title: str, ev_stock, ev_ours, old_plane: bytes | None = None, pins=PINS,
-            exact: bool = False, open_end: bool = False, times: bool = True) -> bool:
+            exact: bool = False, open_end: bool = False, times: bool = True, change=None) -> bool:
     """old_plane: a partial, ours must be stock + 1C[old_plane, FF] before 18. exact: as many
     resets as stock. Times must be stock's on every type (open_end: except a timer wait after
-    the last word) unless times is off."""
+    the last word) unless times is off. change: what to make of stock's tokens first."""
     ts, ws = decode(ev_stock, pins)
+    if change:
+        ts = change(ts)
     to, wo = decode(ev_ours, pins)
     print(f"\n== {title} ==")
     bad = [t for t in ts + to if t.kind == "badword"]
@@ -533,6 +563,12 @@ def compare_type(ptype: int) -> bool:
     ev_sp2 = stock.update(full=False)
     s_frame2 = shown_frame(ptype, words_of(ev_sp2, pins))
 
+    sf_toks = decode(ev_sf, pins)[0]
+    ln = ptype == LN                                # compare(change=) for this type only
+    if ln:
+        print("LN: stock below is stock with a reset and 1C[~prev, 80] in a partial and without the "
+              "second pass of a full")
+
     ours = Ours(ptype)
     o_raw, o_frame = ours.render(12, 34, 201, 58)
     print("\nframe content 12:34, 20.1 C, 58 %, comfortable face, no battery/BLE icon")
@@ -547,24 +583,27 @@ def compare_type(ptype: int) -> bool:
     ok_first = True
     if exact:
         ok_first = compare("first job after eink_init(&cfg), a partial asked for: a full refresh",
-                           ev_sf, ours.update(full=False), pins=pins, exact=True, open_end=ptype == 6)
+                           ev_sf, ours.update(full=False), pins=pins, exact=True, open_end=ptype == 6,
+                           change=ln_full if ln else None)
         ok_first = ok_first and ours.prev() == o_frame
     prev0 = ours.prev()
     ok_p = compare("partial update (minute tick)" + ("" if exact else ", first after boot"), ev_sp,
-                   ours.update(full=False), old_plane=None if exact else prev0, pins=pins, exact=exact)
+                   ours.update(full=False), old_plane=None if exact else prev0, pins=pins, exact=exact,
+                   change=functools.partial(ln_partial, full=sf_toks, prev=prev0) if ln else None)
     print(f"  our prev before: {prev0.hex()} (all off: {prev0 == bytes(17)}), after: "
           f"{'= frame' if ours.prev() == o_frame else ours.prev().hex()}")
     ok_p = ok_p and (exact or prev0 == bytes(17)) and ours.prev() == o_frame
     ok_f = compare("full refresh (:00/:30)", ev_sf, ours.update(full=True), pins=pins, exact=exact,
-                   open_end=ptype == 6)
+                   open_end=ptype == 6, change=ln_full if ln else None)
     ok_f = ok_f and ours.prev() == o_frame
     # a second partial (12:35): our old plane = the 12:34 frame the full left on the panel
     o_raw2, o_frame2 = ours.render(12, 35, 201, 58)
-    ok_p2 = s_frame2 == o_frame2 and o_frame2 != o_frame
-    print(f"\nframe content 12:35: rendered frame {'IDENTICAL' if ok_p2 else 'DIFFERENT'}")
+    same_frame2 = s_frame2 == o_frame2 and o_frame2 != o_frame
+    print(f"\nframe content 12:35: rendered frame {'IDENTICAL' if same_frame2 else 'DIFFERENT'}")
     ok_p2 = compare("partial update after the full (12:35)", ev_sp2, ours.update(full=False),
-                    old_plane=None if exact else o_frame, pins=pins, exact=exact) and ok_p2 \
-        and ours.prev() == o_frame2
+                    old_plane=None if exact else o_frame, pins=pins, exact=exact,
+                    change=functools.partial(ln_partial, full=sf_toks, prev=o_frame) if ln else None)
+    ok_p2 = ok_p2 and same_frame2 and ours.prev() == o_frame2
     ok_c = None
     if not exact:
         # stock boot clear vs our full refresh of an all-off frame (eink_clear semantics)

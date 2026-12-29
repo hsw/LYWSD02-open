@@ -99,8 +99,10 @@ class Wave:
     """What BUSY does: low from the start of a refresh, high `rise` ms later. The default is what
     was measured on a WF clock. PanelBusy looks at it at each refresh, so a test may change it."""
     rise: dict[str, int] = field(             # partial, first and second pass of a full -> ms
-        default_factory=lambda: {"partial": 1_200, "full1": 2_450, "full2": 1_500})
-    glitch: int | None = None                 # high for 50 ms, this long after the start
+        default_factory=lambda: {"partial": 1_200, "full1": 2_450, "full2": 1_500,
+                                 "ln full": 2_900})     # LN: from the battery saver's code
+    glitch: int | None = None                 # a short high pulse, this long after the start; it
+                                              # is over before the kernel runs the message
     stuck: str | None = None                  # "low" or "high": the line does not move
     race: bool = False                        # the timer's callback runs before the message
 
@@ -110,9 +112,12 @@ class PanelBusy:
     and calls fire() and deliver().
 
     The line is high except while a refresh runs: from the job step that starts it until the
-    waveform is over, a power-off or a reset of the panel. W2 and W3 have WF's steps and, not
-    measured, WF's times. LN and A1 have other steps and the firmware does not look during
-    their fixed waits: there the line is high until a test moves it (set_busy()).
+    waveform is over or the panel is reset; a power-off does not move it. This follows the steps
+    of the job, not the wire: that they send the reset, the refresh and the power-off, and when,
+    is for panel.update_faults() to check. W2 and W3 have WF's steps and, not measured, WF's
+    times; LN has one refresh in a full, times from the battery saver. A1 has other steps and the
+    firmware does not look during its fixed waits: there the line is high until a test moves it
+    (set_busy()).
 
     hal_da14585_wake_arm() / _disarm() run for real; the model notes the pin, the polarity and
     the callback. The controller disables itself after one event, as the handler of the SDK
@@ -120,8 +125,11 @@ class PanelBusy:
     TASK_APP as the kernel would."""
 
     def __init__(self, r, wave: Wave, ptype: int):
-        self.r, self.wave = r, wave
-        self.moves = ptype not in (LN, A1)
+        self.r, self.wave, self.ptype = r, wave, ptype
+        self.moves = ptype != A1
+        self.first_pass = "ln full" if ptype == LN else "full1"
+        # the steps that reset the panel, partial and full: one before each pass
+        self.reset_steps = (0,), (0,) if ptype == LN else (0, 3)
         self.armed = False
         self.arm_calls = self.disarm_calls = self.rearms = 0
         self.pol_high = True
@@ -130,7 +138,7 @@ class PanelBusy:
         self.posted = 0                       # messages sent (ke_msg_send_basic), delivered
         self.to_app = 0                       # ... of them addressed to TASK_APP
         self.handled = 0                      # runs of eink_busy_msg()
-        self.refreshing = False
+        self.refreshing = False               # from the start of a refresh to the next reset
         self.first_arm = False                # the next arm is the first one of this refresh
         self.events: list[tuple[int, str]] = []         # pending (t, what)
         self.steps: list[tuple[int, int, int]] = []     # (t, step, full)
@@ -183,8 +191,8 @@ class PanelBusy:
         if not self.moves:
             return
         if step in DRF_STEPS:
-            self._start("partial" if not full else "full1" if step == 1 else "full2")
-        elif self.refreshing:                 # power-off, or the reset of the next job
+            self._start("partial" if not full else self.first_pass if step == 1 else "full2")
+        elif self.refreshing and step in self.reset_steps[full]:
             self.refreshing, self.events = False, []
             if self.wave.stuck is None:
                 self.set_busy(True)
@@ -216,6 +224,8 @@ class PanelBusy:
         self.set_busy(what != "low")
         if what == "glitch":
             self.events.append((r.now + 50, "low"))
+        if what == "rise":
+            self.events.clear()               # the refresh is over, and a glitch with it
         if what == "low" or not (self.armed and self.pol_high):
             return
         self.armed = False                    # no more interrupts until the next arm
